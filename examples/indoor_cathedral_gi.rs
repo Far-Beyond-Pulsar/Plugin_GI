@@ -227,6 +227,7 @@ impl ApplicationHandler for App {
             .with_graph(common::preset())
             .build_with_graphics_context(&mut graphics)
             .expect("Helio renderer");
+        capture.configure(&mut renderer);
         let surface = graphics.surface;
 
         let mat = spawn_material(

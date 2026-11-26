@@ -1,0 +1,102 @@
+# The render regression suite's stored values for this case (`render_regress bless`).
+# tolerance = max(3 x noise, the value's resolution); noise = the largest
+# leave-one-out deviation over the bless runs; `report` values are this machine's only.
+case = "gi_cathedral_probes"
+build = "Build: Pulsar-Native 6ff45d2f7 +changes; plugins/vendor/gi fc36000 +changes. Submodules off their pins: crates/renderer/helio, plugins/vendor/blueprint_editor, plugins/vendor/character, plugins/vendor/gameplay, plugins/vendor/input_plugin"
+runs = 3
+
+[[value]]
+name = "indirect_pt.ratio"
+check = "near"
+reference = 0.8561831859234127
+noise = 0.03710212262417045
+tolerance = 0.11130636787251136
+runs = [
+    0.8603422913692675,
+    0.831448437507299,
+    0.8767588288936712,
+]
+
+[[value]]
+name = "indirect_pt.mre"
+check = "near"
+reference = 0.15566229480436386
+noise = 0.02819367344813936
+tolerance = 0.08458102034441808
+runs = [
+    0.15284084411675553,
+    0.17445807710312342,
+    0.13968796319321267,
+]
+
+[[value]]
+name = "cache_cells"
+check = "near"
+reference = 51015.333333333336
+noise = 43.0
+tolerance = 1020.3066666666667
+runs = [
+    51044.0,
+    51006.0,
+    50996.0,
+]
+
+[[value]]
+name = "gpu_graphics_ms"
+check = "report"
+reference = 5.294433333333333
+noise = 0.018950000000001133
+tolerance = 1.3236083333333333
+runs = [
+    5.3064,
+    5.2818,
+    5.2951,
+]
+
+[[value]]
+name = "gi_light_ms"
+check = "report"
+reference = 0.3683
+noise = 0.0020999999999999353
+tolerance = 0.092075
+runs = [
+    0.3697,
+    0.3676,
+    0.3676,
+]
+
+[[value]]
+name = "indirect.mad"
+check = "below"
+reference = 0.003063198738003127
+noise = 0.0035501359167931417
+tolerance = 0.010650407750379426
+runs = [
+    0.002511943663848794,
+    0.0035501359167931417,
+    0.0031275166333674465,
+]
+
+[[value]]
+name = "indirect.lum_ratio"
+check = "near"
+reference = 1.0
+noise = 0.04219059181690288
+tolerance = 0.12657177545070863
+runs = [
+    1.00556188323557,
+    0.9578094081830971,
+    1.037708926796151,
+]
+
+[[value]]
+name = "indirect.tile_max"
+check = "below"
+reference = 0.01188779881987203
+noise = 0.015052495446677009
+tolerance = 0.04515748634003103
+runs = [
+    0.011450352845713491,
+    0.015052495446677009,
+    0.00916054816722559,
+]
