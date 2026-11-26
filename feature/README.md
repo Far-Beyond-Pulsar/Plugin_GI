@@ -390,14 +390,23 @@ resolve the probes). Frame contracts only (`gather.rs`, `gi_gather.wgsl`):
    frame's surface stops pass it, `frame_surface_stops`: the denoiser's
    normal and plane stops and its walk over the depth between the two) and, where the chosen sample was taken by another receiver (the
    previous frame's, a neighbour's), a visibility ray to it into the stream
-   `gi_pixels_visibility`. The tracers answer. Reservoirs are 36 bytes:
-   the receiver from the eye as the frame holds it (three f32: a sample's
-   weight is taken at its receiver's exact point, and a hit a few ray
-   offsets away changes its geometry term by orders of magnitude for a
-   receiver off by more than a share of the offset, as one packed as a
-   16:16 direction was from some tens of metres: bright discs on voxel
-   ground), the sample as a 16:16 direction and a distance from it, normals
-   in 8:8 octahedral, M and the kept cache luminance as half floats.
+   `gi_pixels_visibility`. The tracers answer. Reservoirs are 48 bytes:
+   the receiver and the sample's point from the eye as the frame holds them
+   (three f32 each: a sample's weight is taken at its receiver's exact
+   point, and a hit a few ray offsets away changes its geometry term by
+   orders of magnitude for a receiver off by more than a share of the
+   offset, as one packed as a 16:16 direction was from some tens of metres),
+   the receiver's normal in 8:8 octahedral and the sample's in 16:16 (the
+   stream's), M, the kept cache luminance as a half float, the light, W, and
+   the geometry term W was taken against. Every reader weighs a reservoir's
+   own sample with that kept term, and a sample moved to another receiver
+   keeps its point, so the target a W was taken against is the one it is
+   read with: at a grazing hit (a ray skimming a voxel step's face, or the
+   receiver's own plane under a shading normal tilted from it, cosines of
+   1e-4) the geometry term is set by its points' and normals' last bits,
+   and a W read against another rounding than its own was off by orders of
+   magnitude, carried from frame to frame by temporal reuse (glowing discs
+   on voxel ground; Helio's `rendering.md`, section 6, "The editor's discs").
 6. **`GiGatherSignalPass`** (`gather_signal`): the chosen sample's estimate
    times what its visibility ray lets through (an occluded reuse gives
    none), the probes' irradiance where the texel has no sample; written

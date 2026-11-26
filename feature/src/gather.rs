@@ -84,7 +84,7 @@ pub const SPATIAL_RADIUS: f32 = 3.0;
 pub const OCCLUSION_START: f32 = 0.002;
 
 /// A reservoir's bytes (`GatherReservoir`).
-pub const RESERVOIR_BYTES: u64 = 36;
+pub const RESERVOIR_BYTES: u64 = 48;
 /// A texel's hit light's bytes (`GatherHitLight`).
 const HIT_LIGHT_BYTES: u64 = 16;
 
@@ -1789,16 +1789,25 @@ mod tests {
         )));
     }
 
-    /// A reservoir packed and unpacked keeps its sample's estimate at its
-    /// receiver (radiance 1: pi times it, the cosine sampling's) however far
-    /// the receiver is from the eye, for a hit three ray offsets away rising
-    /// from the receiver's plane at a third or a thirtieth (a voxel step's
-    /// riser, a corner). With the receiver packed as a direction from the
-    /// eye at 16 bits an axis it was 0.67 at 25 m (a third) and none of it
-    /// from there on (on voxel ground, as often many times it: bright
-    /// discs). Runs the gather's own functions on the GPU.
+    /// A reservoir keeps its sample's estimate at its receiver (radiance 1:
+    /// pi times it, the cosine sampling's) however far the receiver is from
+    /// the eye and however grazing the hit, when kept and when passed around
+    /// a block's receivers frame after frame (the traced pixel's turn, the
+    /// temporal reuse with no new sample): back at the first receiver its
+    /// estimate is the one it started with. Hits three ray offsets away:
+    /// rising from the receiver's plane at a third or a thirtieth to a step's
+    /// riser facing back (a voxel step, a corner), or dipping under that
+    /// plane by a thousandth or a ten-thousandth onto the plane's own face (a
+    /// ray under a shading normal tilted 5 degrees from the voxel face it
+    /// stands on: cosines of 1e-3 and 1e-4 at the hit). With the sample kept
+    /// as a 16-bit direction and distance and a 12-bit normal, and its W
+    /// taken against the values before packing, the grazing hits came back
+    /// at many times their estimate (the editor's glowing discs on voxel
+    /// ground); with the receiver as a direction from the eye the risers
+    /// already lost theirs from 25 m (rendering.md, "Bright discs in the
+    /// editor"). Runs the gather's own functions on the GPU.
     #[test]
-    fn a_packed_reservoir_keeps_its_estimate_at_any_distance() {
+    fn a_reservoir_keeps_its_estimate_at_any_distance_and_angle_as_it_moves() {
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
         let Ok(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
@@ -1809,54 +1818,90 @@ mod tests {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         let kernel = r"
-@group(0) @binding(99) var<storage, read_write> packed_check_out: array<vec4<f32>>;
+@group(0) @binding(99) var<storage, read_write> kept_check_out: array<vec4<f32>>;
 
 @compute @workgroup_size(1)
-fn packed_check(@builtin(global_invocation_id) id: vec3<u32>) {
-    let distance = 2.5 * pow(10.0, f32(id.x / 2u));
-    let x = normalize(vec3<f32>(0.31, -0.42, 0.85)) * distance;
-    let n = normalize(vec3<f32>(0.12, 1.0, 0.07));
-    let along = normalize(cross(n, vec3<f32>(0.0, 0.0, 1.0)));
-    let off = gi_ray_offset(x);
-    var f = no_res();
-    f.valid = true;
-    f.receiver = x;
-    f.normal = n;
-    f.sample = x + (along + select(0.3, 0.03, (id.x & 1u) != 0u) * n) * (3.0 * off);
-    f.sample_normal = -along;
-    f.m = 1.0;
-    f.radiance = scene_pack_radiance(vec3<f32>(1.0));
-    f.weight = PI / geometry(x, n, f);
+fn kept_check(@builtin(global_invocation_id) id: vec3<u32>) {
+    let distance = 2.5 * pow(10.0, f32(id.x / 4u));
+    let kind = id.x % 4u;
     let eye = vec3<f32>(0.0);
-    let packed = res_unpack(res_pack(f, eye), eye);
-    packed_check_out[id.x] = vec4<f32>(distance, geometry(x, n, packed) * packed.weight / PI, off, 0.0);
+    let x = normalize(vec3<f32>(0.31, -0.42, 0.85)) * distance;
+    // The surface's plane, the step's way along it and across it.
+    let up = normalize(vec3<f32>(0.12, 1.0, 0.07));
+    let along = normalize(cross(up, vec3<f32>(0.0, 0.0, 1.0)));
+    let across = normalize(cross(along, up));
+    // The shading normal, 5 degrees toward the step.
+    let n = normalize(up + 0.0875 * along);
+    let a = 3.0 * gi_ray_offset(x);
+    var y = x + along * a + up * a * select(0.3, 0.03, kind == 1u);
+    var sn = -along;
+    if kind >= 2u {
+        y = x + along * a - up * a * select(1e-3, 1e-4, kind == 3u);
+        sn = up;
+    }
+    // The traced pixel's turn: four receivers a pixel apart (a milliradian).
+    let pixel = 1e-3 * distance;
+    let here = res_receiver(x, n, eye);
+    var f = res_sample(here, y, sn, false, eye);
+    f.radiance = scene_pack_radiance(vec3<f32>(1.0));
+    f.m = 1.0;
+    f.weight = PI / f.geometry;
+    let kept = res_unpack(res_pack(temporal_resample(f, no_res(), here, vec3<f32>(0.0), eye, 0.5, 8.0)), eye);
+    let first = kept.geometry * kept.weight / PI;
+    // 64 frames around the four receivers, with no new sample and with a
+    // new sample of no light each frame (the sky's, M growing to 8): its
+    // estimate at the first receiver each time it is back, the most and the
+    // least (a sample a move lost reads 0).
+    var most = array<f32, 2>(0.0, 0.0);
+    var least = array<f32, 2>(1e30, 1e30);
+    for (var c = 0u; c < 2u; c++) {
+        var r = kept;
+        for (var k = 1u; k <= 64u; k++) {
+            let to = res_receiver(x + across * pixel * f32(k % 4u), n, eye);
+            var dark = no_res();
+            if c == 1u {
+                dark = res_sample(to, up, vec3<f32>(0.0), true, eye);
+                dark.m = 1.0;
+                dark.weight = PI / dark.geometry;
+            }
+            r = res_unpack(res_pack(temporal_resample(dark, r, to, vec3<f32>(0.0), eye, 0.5, 8.0)), eye);
+            if k % 4u == 0u {
+                let e = r.geometry * r.weight * luminance(scene_unpack_radiance(r.radiance)) / PI;
+                most[c] = max(most[c], e);
+                least[c] = min(least[c], e);
+            }
+        }
+    }
+    kept_check_out[2u * id.x] = vec4<f32>(distance, first, least[0], most[0]);
+    kept_check_out[2u * id.x + 1u] = vec4<f32>(least[1], most[1], 0.0, 0.0);
 }
 ";
         let source =
             helio_core::shader::resolve_with(include_str!("../shaders/gi_gather.wgsl"), &SNIPPETS)
                 + kernel;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("packed reservoir check"),
+            label: Some("kept reservoir check"),
             source: wgpu::ShaderSource::Wgsl(source),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("packed reservoir check"),
+            label: Some("kept reservoir check"),
             layout: None,
             module: &module,
-            entry_point: Some("packed_check"),
+            entry_point: Some("kept_check"),
             compilation_options: Default::default(),
             cache: None,
         });
-        const CASES: u64 = 8;
+        const CASES: u64 = 16;
+        const ROWS: u64 = 2 * CASES;
         let out = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: CASES * 16,
+            size: ROWS * 16,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let read = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: CASES * 16,
+            size: ROWS * 16,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1875,28 +1920,40 @@ fn packed_check(@builtin(global_invocation_id) id: vec3<u32>) {
             pass.set_bind_group(0, Some(&group), &[]);
             pass.dispatch_workgroups(CASES as u32, 1, 1);
         }
-        encoder.copy_buffer_to_buffer(&out, 0, &read, 0, CASES * 16);
+        encoder.copy_buffer_to_buffer(&out, 0, &read, 0, ROWS * 16);
         queue.submit([encoder.finish()]);
         read.slice(..)
             .map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let rows: Vec<[f32; 4]> =
             bytemuck::cast_slice(&read.slice(..).get_mapped_range().unwrap()).to_vec();
-        for (k, [distance, estimate, offset, _]) in rows.into_iter().enumerate() {
+        let kinds = ["riser 1/3", "riser 1/30", "plane 1e-3", "plane 1e-4"];
+        let mut failed = Vec::new();
+        for (k, pair) in rows.chunks(2).enumerate() {
+            let [distance, first, least, most] = pair[0];
+            let [dark_least, dark_most, _, _] = pair[1];
             eprintln!(
-                "{distance} m (ray offset {offset} m): estimate over the sample's {estimate:.5}"
+                "{distance} m, {}: estimate over the sample's {first:.6} kept; back at its receiver {least:.6} to {most:.6}, with dark samples {dark_least:.6} to {dark_most:.6}",
+                kinds[k % 4]
             );
-            // How far the hit rises from the receiver's plane, and what the
-            // frame's f32 points resolve of that rise there (a few units in
-            // the last place of the distance); the sample's direction from
-            // its receiver is 16 bits an axis (about 3e-5 rad: a thousandth
-            // of the thirtieth's cosine).
-            let rise = if k % 2 == 0 { 0.3 } else { 0.03 } * 3.0 * offset;
-            let bound = 4e-3 + 4.0 * distance * f32::EPSILON / rise;
-            assert!(
-                (estimate - 1.0).abs() < bound,
-                "{distance} m: {estimate} (bound {bound})"
-            );
+            // Kept, the estimate is the sample's but for f32's rounding of
+            // pi over the geometry term and back. Moved and back, the same
+            // arithmetic on the same words: the same estimate, or none where
+            // a move found the sample out of reach (a cosine f32 cannot
+            // resolve there, a reservoir dropped). With samples of no light
+            // the balance heuristic gives the kept one at most what it had.
+            let same = |e: f32| (e - first).abs() <= 1e-5 * first || e == 0.0;
+            if (first - 1.0).abs() > 1e-5
+                || !same(least)
+                || !same(most)
+                || dark_most > first * (1.0 + 1e-5)
+            {
+                failed.push(format!(
+                    "{distance} m {}: kept {first}, back {least}..{most}, with dark {dark_least}..{dark_most}",
+                    kinds[k % 4]
+                ));
+            }
         }
+        assert!(failed.is_empty(), "{failed:?}");
     }
 }

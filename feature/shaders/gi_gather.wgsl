@@ -81,28 +81,49 @@ const GATHER_HAS_PREVIOUS: u32 = 1u;
 const GATHER_REUSE: u32 = 2u;
 const GATHER_TAGS: u32 = 4u;
 
-// A traced texel's reservoir, 36 bytes (`RESERVOIR_BYTES`): the receiver
+// A traced texel's reservoir, 48 bytes (`RESERVOIR_BYTES`): the receiver
 // (the traced pixel's surface) from the eye at the frame's own precision
 // (zero: none; `res_unpack` says why), its normal (8:8) and the luminance of the
 // cache's light at the sample when it was taken (a half: what a re-trace
-// compares); the kept sample as a direction from the receiver (16:16) and a
-// distance (below 0: the sky), its normal (12:12, the side the ray met) and
-// how many samples' worth the reservoir holds (M, 8 bits in 16ths); the light it
-// sends to the receiver (`scene_pack_radiance`) and its unbiased
-// contribution weight W (area measure for a point, solid angle for the sky).
+// compares); the kept sample's point from the eye at the frame's precision
+// too (the sky: its direction), its normal (16:16, the side the ray met, as
+// the stream gives it), how many samples' worth the reservoir holds (M, in
+// 16ths) and whether the sample is the sky; the light it sends to the
+// receiver (`scene_pack_radiance`), its unbiased contribution weight W (area
+// measure for a point, solid angle for the sky) and the geometry term at
+// the receiver that W was taken against (its target, with the light's
+// luminance).
+//
+// A reader takes a reservoir's own target from that kept term, never from
+// its points again, and a sample moved to another receiver keeps its point
+// (`moved`): the target its W was taken against is the one every reader
+// weighs it with. A sample's geometry term at a grazing hit (a ray that skims
+// a voxel step's face, or the receiver's own plane under a shading normal
+// tilted from it: cosines of 1e-4 a few millimetres away) is set by the last
+// bits of its points and normals, so a W taken against one rounding and
+// read against another (a 12-bit normal 3e-4 off an axis, a point rebuilt
+// from a 16-bit direction) was off by orders of magnitude, and temporal
+// reuse carried that from frame to frame, by up to M a frame: glowing discs
+// on voxel ground.
 struct GatherReservoir {
     receiver_x: f32,
     receiver_y: f32,
     receiver_z: f32,
     receiver_normal_y: u32,
-    sample_dir: u32,
-    sample_t: f32,
-    sample_normal_m: u32,
+    sample_x: f32,
+    sample_y: f32,
+    sample_z: f32,
+    sample_normal: u32,
+    m_sky: u32,
     radiance: u32,
     weight: f32,
+    geometry: f32,
 }
 
-// A reservoir unpacked.
+// `GatherReservoir::m_sky`: M in its low 16 bits (16ths), the sky this bit.
+const RES_SKY: u32 = 0x10000u;
+
+// A reservoir unpacked, with the words it keeps (packed again bit for bit).
 struct Res {
     valid: bool,
     sky: bool,
@@ -115,6 +136,14 @@ struct Res {
     cache_y: f32,
     radiance: u32,
     weight: f32,
+    // The geometry term at the receiver W was taken against.
+    geometry: f32,
+    // Kept: the receiver and the sample from the eye (the sky: its
+    // direction), the normals' words.
+    receiver_from_eye: vec3<f32>,
+    sample_from_eye: vec3<f32>,
+    normal_word: u32,
+    sample_normal_word: u32,
 }
 
 // A texel's light at its ray's hit (`gather_hits`, `gather_shadow`): the
@@ -287,24 +316,9 @@ fn pack_unit8(n: vec3<f32>) -> u32 {
     return x | (y << 8u);
 }
 
-// A unit vector in 24 bits (12:12, the low 24 bits of the word): the top 12
-// bits an axis of `scene_pack_unit`'s, rounded.
-fn pack_unit12(n: vec3<f32>) -> u32 {
-    let p = scene_pack_unit(n);
-    let x = min(((p & 0xffffu) + 8u) >> 4u, 4095u);
-    let y = min(((p >> 16u) + 8u) >> 4u, 4095u);
-    return x | (y << 12u);
-}
-
-fn unpack_unit12(p: u32) -> vec3<f32> {
-    let x = p & 0xfffu;
-    let y = (p >> 12u) & 0xfffu;
-    return scene_unpack_unit(((x << 4u) | (x >> 8u)) | (((y << 4u) | (y >> 8u)) << 16u));
-}
-
-// M in 8 bits (16ths, up to 15.94: `M_CAP` is 8).
+// M in 16ths (up to 4095.9: `M_CAP` is 8).
 fn m_bits(m: f32) -> u32 {
-    return u32(clamp(round(m * 16.0), 0.0, 255.0));
+    return u32(clamp(round(m * 16.0), 0.0, 65535.0));
 }
 
 fn unpack_unit8(p: u32) -> vec3<f32> {
@@ -328,48 +342,105 @@ fn half_value(b: u32) -> f32 {
 // of magnitude. A direction at 16 bits an axis is up to 3e-5 of the
 // distance off, past the offset from some tens of metres: the canonical
 // estimate, the history's and a re-trace from the receiver went wrong there
-// (bright discs on voxel ground).
+// (bright discs on voxel ground). The sample's point is kept the same way,
+// for the same reason (reservoir docs).
 fn res_unpack(r: GatherReservoir, eye: vec3<f32>) -> Res {
     var x: Res;
     let v = vec3<f32>(r.receiver_x, r.receiver_y, r.receiver_z);
     // A surface point is never the eye itself (the near plane).
     x.valid = any(v != vec3<f32>(0.0));
     if !x.valid { return x; }
+    x.receiver_from_eye = v;
     x.receiver = eye + v;
-    x.normal = unpack_unit8(r.receiver_normal_y);
+    x.normal_word = r.receiver_normal_y & 0xffffu;
+    x.normal = unpack_unit8(x.normal_word);
     x.cache_y = half_value(r.receiver_normal_y >> 16u);
-    let d = scene_unpack_unit(r.sample_dir);
-    x.sky = r.sample_t < 0.0;
-    x.sample = select(x.receiver + d * r.sample_t, d, x.sky);
-    x.sample_normal = select(unpack_unit12(r.sample_normal_m), vec3<f32>(0.0), x.sky);
-    x.m = f32(r.sample_normal_m >> 24u) / 16.0;
+    x.sky = (r.m_sky & RES_SKY) != 0u;
+    x.sample_from_eye = vec3<f32>(r.sample_x, r.sample_y, r.sample_z);
+    x.sample = select(eye + x.sample_from_eye, x.sample_from_eye, x.sky);
+    x.sample_normal_word = r.sample_normal;
+    x.sample_normal = select(scene_unpack_unit(r.sample_normal), vec3<f32>(0.0), x.sky);
+    x.m = f32(r.m_sky & 0xffffu) / 16.0;
     x.radiance = r.radiance;
     x.weight = r.weight;
+    x.geometry = r.geometry;
     return x;
 }
 
-// `x` packed, its receiver held from eye `eye`.
-fn res_pack(x: Res, eye: vec3<f32>) -> GatherReservoir {
+// `x` packed: the words it keeps, as they are.
+fn res_pack(x: Res) -> GatherReservoir {
     var r: GatherReservoir;
     if !x.valid { return r; }
-    let v = x.receiver - eye;
-    r.receiver_x = v.x;
-    r.receiver_y = v.y;
-    r.receiver_z = v.z;
-    r.receiver_normal_y = pack_unit8(x.normal) | (half_bits(x.cache_y) << 16u);
-    if x.sky {
-        r.sample_dir = scene_pack_unit(x.sample);
-        r.sample_t = -1.0;
-    } else {
-        let s = x.sample - x.receiver;
-        let t = length(s);
-        r.sample_dir = scene_pack_unit(s / max(t, 1e-30));
-        r.sample_t = t;
-    }
-    r.sample_normal_m = select(pack_unit12(x.sample_normal), 0u, x.sky) | (m_bits(x.m) << 24u);
+    r.receiver_x = x.receiver_from_eye.x;
+    r.receiver_y = x.receiver_from_eye.y;
+    r.receiver_z = x.receiver_from_eye.z;
+    r.receiver_normal_y = x.normal_word | (half_bits(x.cache_y) << 16u);
+    r.sample_x = x.sample_from_eye.x;
+    r.sample_y = x.sample_from_eye.y;
+    r.sample_z = x.sample_from_eye.z;
+    r.sample_normal = select(x.sample_normal_word, 0u, x.sky);
+    r.m_sky = m_bits(x.m) | select(0u, RES_SKY, x.sky);
     r.radiance = x.radiance;
     r.weight = x.weight;
+    r.geometry = x.geometry;
     return r;
+}
+
+// A receiver at frame point `x` (normal `n`) as a reservoir keeps it, from
+// eye `eye`: its words, and its point and normal as they unpack.
+fn res_receiver(x: vec3<f32>, n: vec3<f32>, eye: vec3<f32>) -> Res {
+    var r: Res;
+    r.valid = true;
+    r.receiver_from_eye = x - eye;
+    r.receiver = eye + r.receiver_from_eye;
+    r.normal_word = pack_unit8(n);
+    r.normal = unpack_unit8(r.normal_word);
+    return r;
+}
+
+// `r`'s sample's geometry term at `r`'s receiver, from what `r` keeps: for
+// a point, the cosines at both ends over the distance squared (area
+// measure); for the sky, the receiver's cosine (solid angle).
+fn res_geometry(r: Res) -> f32 {
+    if r.sky { return max(dot(r.normal, r.sample_from_eye), 0.0); }
+    let v = r.sample_from_eye - r.receiver_from_eye;
+    let d2 = max(dot(v, v), 1e-12);
+    let w = v * inverseSqrt(d2);
+    let cos_x = dot(r.normal, w);
+    let cos_y = -dot(r.sample_normal, w);
+    if cos_x <= 0.0 || cos_y <= 0.0 { return 0.0; }
+    return cos_x * cos_y / d2;
+}
+
+// `r` (its receiver kept, from eye `eye`) holding the sample at frame point
+// `y` (the sky: unit direction `y`) with face normal `sn`, as it keeps it,
+// and that sample's geometry term there.
+fn res_sample(r: Res, y: vec3<f32>, sn: vec3<f32>, sky: bool, eye: vec3<f32>) -> Res {
+    var x = r;
+    x.sky = sky;
+    x.sample_from_eye = select(y - eye, y, sky);
+    x.sample = select(eye + x.sample_from_eye, y, sky);
+    x.sample_normal_word = select(scene_pack_unit(sn), 0u, sky);
+    x.sample_normal = select(scene_unpack_unit(x.sample_normal_word), vec3<f32>(0.0), sky);
+    x.geometry = res_geometry(x);
+    return x;
+}
+
+// `r`'s sample at receiver `to` (kept, from eye `eye`), its point kept as it
+// is (`shift`: from `r`'s eye to `eye`, zero within a frame), its geometry
+// term there.
+fn moved(r: Res, to: Res, shift: vec3<f32>, eye: vec3<f32>) -> Res {
+    var x = r;
+    x.receiver_from_eye = to.receiver_from_eye;
+    x.receiver = to.receiver;
+    x.normal_word = to.normal_word;
+    x.normal = to.normal;
+    if !r.sky {
+        x.sample_from_eye = r.sample_from_eye + shift;
+        x.sample = eye + x.sample_from_eye;
+    }
+    x.geometry = res_geometry(x);
+    return x;
 }
 
 fn no_res() -> Res {
@@ -899,7 +970,7 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>) {
     } else {
         r = no_res();
     }
-    previous[i] = res_pack(r, gather.previous_eye.xyz);
+    previous[i] = res_pack(r);
     texels[i].y = saturate(confidence);
 }
 
@@ -917,11 +988,13 @@ fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     let at = position_at(vec2<i32>(p));
     texels[i] = vec4<f32>(GATHER_NO_HIT, texels[i].y, 1.0, 0.0);
     if at.w == 0.0 || remapped(vec2<i32>(p)) {
-        reservoirs[i] = res_pack(no_res(), gather.eye.xyz);
+        reservoirs[i] = res_pack(no_res());
         return;
     }
-    let x = at.xyz;
-    let n = helio_gbuffer_normal(textureLoad(gbuf_normal, vec2<i32>(p), 0).xyz);
+    let eye = gather.eye.xyz;
+    let here = res_receiver(at.xyz, helio_gbuffer_normal(textureLoad(gbuf_normal, vec2<i32>(p), 0).xyz), eye);
+    let x = here.receiver;
+    let n = here.normal;
     let answered = gather_answer.x != 0u && gather_answer.y != 0u && rays_in[i].t_max > 0.0;
     // This frame's sample (one sample, M 1, W 1 / pdf: with the cosine
     // density, pi over the geometry term in the sample's measure).
@@ -929,17 +1002,12 @@ fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     if answered {
         let m = met(i);
         let l = hit_radiance(i);
-        f.valid = true;
-        f.receiver = x;
-        f.normal = n;
+        let sky = m.t == 0.0;
+        f = res_sample(here, select(m.point, m.normal, sky), m.normal, sky, eye);
         f.radiance = scene_pack_radiance(l);
         f.cache_y = hit_light[i].cache_y;
         f.m = 1.0;
-        f.sky = m.t == 0.0;
-        f.sample = select(m.point, m.normal, f.sky);
-        f.sample_normal = m.normal;
-        let g = geometry(x, n, f);
-        f.weight = select(0.0, PI / g, g > 0.0);
+        f.weight = select(0.0, PI / f.geometry, f.geometry > 0.0);
         texels[i].x = select(GATHER_NO_HIT, m.t, m.t > 0.0);
     }
     // Where the traced pixel was: the reservoir of the previous block its
@@ -975,46 +1043,55 @@ fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     if !f.valid && !prev.valid {
-        reservoirs[i] = res_pack(no_res(), gather.eye.xyz);
+        reservoirs[i] = res_pack(no_res());
         return;
     }
-    // Generalised RIS over the two domains (this frame's sample at this
-    // receiver, M 1; the previous reservoir at its own receiver, M its own),
-    // each sample weighted by the balance heuristic over both receivers'
-    // target functions (luminance times the geometry term). No visibility
-    // ray: the previous receiver is this surface point's (above).
-    let xp = prev.receiver;
-    let np = prev.normal;
+    reservoirs[i] = res_pack(temporal_resample(f, prev, here, gather.previous_eye.xyz - eye, eye, choice(i, 0u), gather.reuse.x));
+}
+
+// Receiver `here`'s reservoir (kept, from eye `eye`) from this frame's
+// sample `f` (at `here`, M 1, or none) and the previous reservoir `prev` (at
+// its own receiver; `shift` from its eye to `eye`; M at most `m_cap`),
+// choosing with `u` in [0, 1): generalised RIS over the two domains, each
+// sample weighted by the balance heuristic over both receivers' targets
+// (luminance times the geometry term). Each domain's target at its own
+// sample is the one its W was taken against (`Res::geometry`), and the
+// previous sample's at `here` is taken once (`moved`) and kept with the
+// result: a previous sample is then worth at most M times the previous
+// estimate, and a reservoir passed around a block's receivers comes back
+// to the estimate it had. No visibility ray: the previous receiver is this
+// surface point's (`gather_temporal`).
+fn temporal_resample(f: Res, prev: Res, here: Res, shift: vec3<f32>, eye: vec3<f32>, u: f32, m_cap: f32) -> Res {
     let mf = select(0.0, 1.0, f.valid);
+    let mp = select(0.0, prev.m, prev.valid);
     var sum = 0.0;
     var chosen = f;
     var aim = 0.0;
     if f.valid {
         let y = luminance(scene_unpack_radiance(f.radiance));
-        let pc = y * geometry(x, n, f);
-        let pp = select(0.0, y * geometry(xp, np, f), prev.m > 0.0);
-        let w = select(0.0, pc / (pc + prev.m * pp), pc > 0.0) * pc * f.weight;
+        let pc = y * f.geometry;
+        let pp = select(0.0, y * geometry(prev.receiver, prev.normal, f), mp > 0.0);
+        let w = select(0.0, pc / (pc + mp * pp), pc > 0.0) * pc * f.weight;
         sum += w;
         aim = pc;
     }
     if prev.valid {
         let y = luminance(scene_unpack_radiance(prev.radiance));
-        let pc = y * geometry(x, n, prev);
-        let pp = y * geometry(xp, np, prev);
-        let denominator = mf * pc + prev.m * pp;
-        let w = select(0.0, prev.m * pp / denominator, denominator > 0.0) * pc * prev.weight;
+        let shifted = moved(prev, here, shift, eye);
+        let pc = y * shifted.geometry;
+        let pp = y * prev.geometry;
+        let denominator = mf * pc + mp * pp;
+        let w = select(0.0, mp * pp / denominator, denominator > 0.0) * pc * prev.weight;
         sum += w;
-        if choice(i, 0u) * sum < w {
-            chosen = prev;
+        if u * sum < w {
+            chosen = shifted;
             aim = pc;
         }
     }
-    chosen.receiver = x;
-    chosen.normal = n;
     chosen.weight = select(0.0, sum / aim, aim > 0.0);
-    chosen.m = min(mf + prev.m, gather.reuse.x);
-    chosen.valid = true;
-    reservoirs[i] = res_pack(chosen, gather.eye.xyz);
+    chosen.m = min(mf + mp, m_cap);
+    chosen.valid = f.valid || prev.valid;
+    return chosen;
 }
 
 // The texel `b + offset`'s spatial neighbour `k` this frame: points of a
@@ -1035,14 +1112,10 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let own = res_unpack(reservoirs[i], gather.eye.xyz);
     visibility_rays[i] = no_ray();
     if !own.valid { return; }
-    // The receiver's exact surface (the G-buffer's, as `gather_temporal`
-    // took it): the integrand's cosine at the receiver is the sampling's,
-    // where the reservoir's normal is 8 bits an axis (enough for the
-    // resampling's weights, not for an integrand a grazing sample's W
-    // multiplies).
-    let traced_at = vec2<i32>(traced_pixel(id.xy));
-    let x = position_at(traced_at).xyz;
-    let n = helio_gbuffer_normal(textureLoad(gbuf_normal, traced_at, 0).xyz);
+    // The receiver as its reservoir keeps it: the targets the weights here
+    // are taken against are the ones its W was (`Res::geometry`).
+    let x = own.receiver;
+    let n = own.normal;
     let footprint = footprint_at(x);
     // The domains: this texel's temporal reservoir, then its neighbours'
     // that are the same surface within the radius, with nothing the depth
@@ -1065,21 +1138,29 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     // Generalised RIS over the domains, each sample weighted by the balance
     // heuristic over every domain's target function at its own receiver
-    // (luminance cancels in it: the geometry terms alone).
+    // (luminance cancels in it: the geometry terms alone). A domain's target
+    // at its own sample is the one its W was taken against
+    // (`Res::geometry`), and this receiver's at a neighbour's sample is
+    // taken once (`moved`) and is both that domain's weight here and the
+    // estimate's target: a neighbour's sample is then worth at most its M
+    // over this texel's times the neighbour's estimate.
     var sum = 0.0;
     var chosen = 0u;
     var aim = 0.0;
     for (var k = 0u; k < count; k++) {
         let r = domains[k];
         let y = sample_point(r);
+        var here = own.geometry;
+        if k != 0u { here = moved(r, own, vec3<f32>(0.0), gather.eye.xyz).geometry; }
         var own_g = 0.0;
         var all_g = 0.0;
         for (var j = 0u; j < count; j++) {
-            let g = point_geometry(domains[j].receiver, domains[j].normal, y);
+            var g = point_geometry(domains[j].receiver, domains[j].normal, y);
+            if j == k { g = r.geometry; } else if j == 0u { g = here; }
             all_g += domains[j].m * g;
             if j == k { own_g = g; }
         }
-        let pc = luminance(scene_unpack_radiance(r.radiance)) * point_geometry(x, n, y);
+        let pc = luminance(scene_unpack_radiance(r.radiance)) * here;
         let w = select(0.0, r.m * own_g / all_g, all_g > 0.0) * pc * r.weight;
         sum += w;
         if choice(i, 11u + k) * sum < w {
@@ -1088,9 +1169,12 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     let r = domains[chosen];
-    let weight = select(0.0, sum / aim, aim > 0.0);
     let dir = toward(x, r);
-    picks[i] = vec4<f32>(scene_unpack_radiance(r.radiance) * geometry(x, n, r) * weight, bitcast<f32>(scene_pack_unit(dir)));
+    // The estimate: the radiance times the target's geometry term times W
+    // (the sum over the target), which is the radiance times the sum over
+    // its luminance.
+    let radiance = scene_unpack_radiance(r.radiance);
+    picks[i] = vec4<f32>(radiance * select(0.0, sum / max(luminance(radiance), 1e-30), aim > 0.0), bitcast<f32>(scene_pack_unit(dir)));
     // A neighbour's sample is assumed visible by the resampling: a
     // visibility ray from this receiver to it decides (`gather_signal`).
     // The texel's own temporal reservoir was traced from this surface point
