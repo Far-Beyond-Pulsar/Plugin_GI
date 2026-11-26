@@ -64,7 +64,7 @@ pub struct GiIntegratePass {
     readback: Option<(helio_core::gpu_cache::PooledBuffer, Arc<AtomicBool>, bool)>,
     retries: Held,
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
+    pipeline: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
     reads: &'static [&'static str],
 }

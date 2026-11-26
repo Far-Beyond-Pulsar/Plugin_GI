@@ -341,8 +341,8 @@ fn compute(
     layout: &wgpu::PipelineLayout,
     entry: &str,
     constants: &[(&str, f64)],
-) -> wgpu::ComputePipeline {
-    helio_core::shader::create_compute_pipeline(
+) -> helio_core::shader::DeferredCompute {
+    helio_core::shader::create_compute_pipeline_deferred(
         device,
         wgpu::ComputePipelineDescriptor {
             label: Some(entry),
@@ -441,8 +441,8 @@ pub struct GiPass {
     answers: std::sync::Arc<stream::Answers>,
     state: Probes,
     layout: wgpu::BindGroupLayout,
-    reset: wgpu::ComputePipeline,
-    rays: wgpu::ComputePipeline,
+    reset: helio_core::shader::DeferredCompute,
+    rays: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
     /// The frame's statistics and the probe stream's count in them.
     stats: helio_core::FrameStats,
@@ -694,7 +694,7 @@ impl RenderPass for GiPass {
 /// cache finds at each pixel's surface).
 pub struct GiResolvePass {
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
+    pipeline: helio_core::shader::DeferredCompute,
     /// The pixels' gather it resolves, if any.
     gather: Option<ResolveGather>,
     out: Option<(wgpu::Buffer, [u32; 2])>,
@@ -714,7 +714,7 @@ pub struct GiResolvePass {
 struct ResolveGather {
     filtered: helio_frame_api::denoise::Filtered,
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
+    pipeline: helio_core::shader::DeferredCompute,
     /// `resolve_gather` (gi_resolve.wgsl) and the values last written.
     uniform: wgpu::Buffer,
     values: [u32; 4],
