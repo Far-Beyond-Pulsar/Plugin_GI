@@ -1,0 +1,170 @@
+# The GI plugin's render regression cases: Pulsar-Native's `tools/render_regress`
+# (`just render-regress`; Pulsar `.agents/RENDER_REGRESSION.md`) runs each as its
+# own GPU run of a gi-examples executable and measures its frames. `refs/<case>/`
+# holds the stored values (`expect.toml`: reference, noise floor, tolerance) and
+# the reduced reference images; `render_regress bless <case>` refreshes them.
+#
+# Placeholders: {out} the run's folder, {cache} the case's persistent working
+# folder (the bake cache), {repo} the checkout, {plugin} this plugin's folder.
+# The examples' capture switches render at a fixed 1/60 s step
+# (`SurfaceCapture::configure`).
+
+[[case]]
+name = "gi_cathedral_path_traced"
+guards = """
+The reference the cathedral's indirect diffuse is measured against: Helio's
+reference path tracer (helio-pass-reference), its indirect diffuse (debug view
+63) summed over 4800 frames with the scene's rows written once. Refreshed only
+when the path tracer or the scene changes."""
+exe = "indoor_cathedral_gi"
+package = "gi-examples"
+reference_only = true
+runs = 1
+timeout_s = 1800
+env = { HELIO_STILL = "2", HELIO_DEBUG_MODE = "63", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "4800" }
+
+[[case.metric]]
+type = "image"
+id = "indirect"
+frames = "f.png"
+
+[[case]]
+name = "gi_cathedral_probes"
+guards = """
+The interior at GI's `probes` quality (the tier without per-pixel rays):
+indirect diffuse (view 23), 64 frames 16 apart from frame 2000 averaged, against the path
+tracer (ratio, mean relative error) and against its stored image. Catches light
+leaking through the nave's walls into the probes, the probes' estimator's bias
+(r3's 0.75 of the reference before frame 3000), the cache's light lost or
+doubled.
+Not in the gate (run it by name): the spread most likely comes from GI's probe schedule, which follows asynchronous
+read-backs (the held probes' list is used once its map completes), so the
+state at a frame depends on the machine's timing: on a quiet machine three
+runs read 0.831-0.877 of the reference, under load another read 1.046."""
+exe = "indoor_cathedral_gi"
+package = "gi-examples"
+gate = false
+timeout_s = 1200
+env = { HELIO_GI_QUALITY = "probes", HELIO_STILL = "1", HELIO_DEBUG_MODE = "23", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "2000", HELIO_CAPTURE_FRAMES = "64", HELIO_CAPTURE_EVERY = "16", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "path_traced"
+id = "indirect_pt"
+frames = "f_*.png"
+reference = "gi_cathedral_path_traced"
+
+[[case.metric]]
+type = "image"
+id = "indirect"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "cache_cells"
+prefix = "[stats] radiance_cache.cells "
+
+[[case.metric]]
+type = "log"
+id = "gpu_graphics_ms"
+prefix = "[timings] __graph_graphics "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "gi_light_ms"
+prefix = "[timings] GILight "
+report_only = true
+
+[[case]]
+name = "gi_cathedral_default"
+guards = """
+The interior at GI's default quality (per-pixel indirect diffuse, the radiance
+cache, the denoiser): view 23, 64 frames 16 apart from frame 2000 averaged, against the
+path tracer and its stored image. Catches the denoiser losing the mean, the
+gather's reservoir weighed at a receiver other than the one its sample was
+taken at (r3's 1.095 of the reference against 1.024), the cache's cells or its
+hits' share moving.
+Not in the gate (run it by name): the spread most likely comes from GI's probe schedule, which follows asynchronous
+read-backs (the held probes' list is used once its map completes), so the
+state at a frame depends on the machine's timing: on a quiet machine three
+runs read 1.018-1.030 of the reference, under load another read 1.086."""
+exe = "indoor_cathedral_gi"
+package = "gi-examples"
+gate = false
+timeout_s = 1200
+env = { HELIO_STILL = "1", HELIO_DEBUG_MODE = "23", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "2000", HELIO_CAPTURE_FRAMES = "64", HELIO_CAPTURE_EVERY = "16", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "path_traced"
+id = "indirect_pt"
+frames = "f_*.png"
+reference = "gi_cathedral_path_traced"
+
+[[case.metric]]
+type = "image"
+id = "indirect"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "cache_cells"
+prefix = "[stats] radiance_cache.cells "
+
+[[case.metric]]
+type = "log"
+id = "pixel_hits_lit_by_a_cell"
+prefix = "[stats] gi.hits.pixels.cache "
+over = ["[stats] gi.hits.pixels.cache ", "[stats] gi.hits.pixels.absent ", "[stats] gi.hits.pixels.new ", "[stats] gi.hits.pixels.unexplored ", "[stats] gi.hits.pixels.occluded "]
+
+[[case.metric]]
+type = "log"
+id = "gpu_graphics_ms"
+prefix = "[timings] __graph_graphics "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "gather_ms"
+prefix = "[timings] GIGather "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "denoise_ms"
+prefix = "[timings] Denoise "
+report_only = true
+
+[[case]]
+name = "gi_outdoor_default"
+guards = """
+The open mesh scene (a forest by a city under the sky plugin's atmosphere) at
+GI's default quality, the camera swung a radian over the 30 frames before a
+16-frame burst at frame 1200 (young histories, as voxel_craft's pose 12): the
+lit image against its stored image, and the burst's speckles and temporal
+deviation. Catches speckles in the leaf cards' crowns, a denoiser or cache
+fault outdoors where the cathedral has no sky."""
+exe = "outdoor_gi"
+package = "gi-examples"
+timeout_s = 1200
+env = { HELIO_LOOK_AROUND = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "1200", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "pixel_hits_lit_by_a_cell"
+prefix = "[stats] gi.hits.pixels.cache "
+over = ["[stats] gi.hits.pixels.cache ", "[stats] gi.hits.pixels.absent ", "[stats] gi.hits.pixels.new ", "[stats] gi.hits.pixels.unexplored ", "[stats] gi.hits.pixels.occluded "]
+
+[[case.metric]]
+type = "log"
+id = "gpu_graphics_ms"
+prefix = "[timings] __graph_graphics "
+report_only = true
