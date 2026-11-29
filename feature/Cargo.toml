@@ -34,6 +34,8 @@ helio-light-host = { workspace = true }
 helio-mesh-api = { workspace = true }
 helio-mesh-host = { workspace = true }
 helio-pass-mesh-rays = { workspace = true }
+# The reflection tests read the denoiser's radiance output back.
+helio-pass-denoise = { workspace = true }
 helio-vg-build = { workspace = true }
 helio-vg-format = { workspace = true }
 helio-vg-stream = { workspace = true }

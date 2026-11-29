@@ -31,11 +31,14 @@ use helio_feature_api::{
     BuildEnv, Feature, FeatureRegistrar, NodeBuild, NodeDescriptor, ParamDesc,
 };
 use helio_frame_api::lighting::indirect_occlusion::OfferIndirectOcclusion;
-use helio_frame_api::lighting::{inputs_order, InputsOrder};
+use helio_frame_api::lighting::{
+    claim_specular_layer, inputs_order, specular_layers, InputsOrder, SpecularLayers,
+};
 use helio_frame_api::rays::{light_samples, stream};
 use helio_frame_api::view::view_of;
 use helio_frame_api::{FrameNode, Slot};
 
+use crate::reflections::{GiReflectApplyPass, GiReflectLightPass, GiReflectRaysPass};
 use crate::{
     GiIntegratePass, GiLightPass, GiPass, GiResolvePass, GiSettings, GiShadowPass, RadianceCache,
     RadianceCacheFold,
@@ -53,6 +56,7 @@ fn settings(env: &BuildEnv<'_>) -> GiSettings {
 /// The node names (`helio.pass.<name>`).
 const UPDATE: &str = "gi";
 const RESOLVE: &str = "gi_resolve";
+const REFLECTIONS: &str = "gi_reflections";
 
 /// Probe spacings within which the probes do not hold an occluder: their
 /// irradiance at a point blends the probes of its cell, and a probe a
@@ -187,6 +191,9 @@ impl Feature for GiFeature {
         registrar.swappable::<GiResolvePass>();
         registrar.swappable::<RadianceCache>();
         registrar.swappable::<RadianceCacheFold>();
+        registrar.swappable::<GiReflectRaysPass>();
+        registrar.swappable::<GiReflectLightPass>();
+        registrar.swappable::<GiReflectApplyPass>();
         registrar.indirect_occlusion(Arc::new(occlusion_distance));
         registrar.node(
             node(
@@ -224,6 +231,34 @@ impl Feature for GiFeature {
                 },
             )
             .in_slot(Slot::LightingInputs, 0),
+        );
+        registrar.node(
+            node(
+                REFLECTIONS,
+                "GI: Traced Reflections",
+                "Rays from the pixels' specular lobes through every kind's tracer, their hits lit from the radiance cache (off-screen and glowing surfaces included), denoised into an indirect-specular layer the lighting composites; rougher surfaces take the probes' light. Builds nothing where nothing traces rays, for secondary views, or where the lighting does not read specular layers.",
+                |build| {
+                    let Some(config) = settings(build.env).reflection_config() else {
+                        return Ok(());
+                    };
+                    if !resolves(build.env)
+                        || !view_of(build.env).is_primary()
+                        || specular_layers(build.env) != SpecularLayers::Read
+                    {
+                        return Ok(());
+                    }
+                    let Some(layer) = claim_specular_layer(build.env) else {
+                        log::warn!(
+                            "traced reflections are off: screen-space and planar reflections took every specular layer"
+                        );
+                        return Ok(());
+                    };
+                    crate::reflections::build(build, config, layer)
+                },
+            )
+            // After the screen-space publishers: a later layer composites
+            // over an earlier one.
+            .in_slot(Slot::LightingInputs, 2),
         );
     }
 }

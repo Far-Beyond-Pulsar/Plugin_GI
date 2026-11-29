@@ -181,7 +181,7 @@ fn texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
     crate::texture(binding)
 }
 
-fn depth_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn depth_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -194,7 +194,10 @@ fn depth_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn storage_texture(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn storage_texture(
+    binding: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -207,14 +210,14 @@ fn storage_texture(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroup
     }
 }
 
-fn view_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+pub(crate) fn view_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: wgpu::BindingResource::TextureView(view),
     }
 }
 
-fn layout(
+pub(crate) fn layout(
     device: &wgpu::Device,
     label: &str,
     entries: &[wgpu::BindGroupLayoutEntry],
@@ -239,14 +242,14 @@ fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
 
 /// The G-buffer as the frame published it: depth, normal, ORM, and the
 /// surface tags if any (the normal stands in, unread, where none).
-struct GBuffer<'a> {
-    depth: &'a wgpu::TextureView,
-    normal: &'a wgpu::TextureView,
-    orm: &'a wgpu::TextureView,
-    tags: Option<&'a wgpu::TextureView>,
+pub(crate) struct GBuffer<'a> {
+    pub(crate) depth: &'a wgpu::TextureView,
+    pub(crate) normal: &'a wgpu::TextureView,
+    pub(crate) orm: &'a wgpu::TextureView,
+    pub(crate) tags: Option<&'a wgpu::TextureView>,
 }
 
-fn gbuffer<'a>(
+pub(crate) fn gbuffer<'a>(
     registry: &helio_core::ResourceRegistry<'a>,
     depth: &'a wgpu::TextureView,
 ) -> Option<GBuffer<'a>> {
@@ -676,7 +679,7 @@ impl RenderPass for GiGatherPass {
 /// answered a stream in full this frame, written by the first pass that
 /// reads that stream's answers, in its `execute` (after the tracers'),
 /// before any of its dispatches run.
-struct AnswerWord {
+pub(crate) struct AnswerWord {
     buffer: wgpu::Buffer,
     word: u64,
     answers: Arc<stream::Answers>,
@@ -684,7 +687,7 @@ struct AnswerWord {
 }
 
 impl AnswerWord {
-    fn new(buffer: &wgpu::Buffer, word: u64, answers: Arc<stream::Answers>) -> Self {
+    pub(crate) fn new(buffer: &wgpu::Buffer, word: u64, answers: Arc<stream::Answers>) -> Self {
         Self {
             buffer: buffer.clone(),
             word,
@@ -693,7 +696,7 @@ impl AnswerWord {
         }
     }
 
-    fn write(&mut self, queue: &wgpu::Queue) {
+    pub(crate) fn write(&mut self, queue: &wgpu::Queue) {
         let answered = self.answers.complete();
         if self.written != Some(answered) {
             helio_core::upload::write_buffer(
@@ -711,7 +714,7 @@ impl AnswerWord {
 /// probes and trace, the sky (the atmosphere's frame, its radiance table and
 /// that table's sampler) and the radiance cache, with stand-ins for an
 /// absent atmosphere or cache.
-struct HitLighting {
+pub(crate) struct HitLighting {
     no_atmosphere: wgpu::Buffer,
     no_sky_radiance: wgpu::TextureView,
     sky_radiance_sampler: wgpu::Sampler,
@@ -719,7 +722,7 @@ struct HitLighting {
 }
 
 impl HitLighting {
-    fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         let usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
         Self {
             no_atmosphere: buffer(device, "GI gather no atmosphere", SKY_FRAME_BYTES, usage),
@@ -729,7 +732,7 @@ impl HitLighting {
         }
     }
 
-    fn entries() -> [wgpu::BindGroupLayoutEntry; 9] {
+    pub(crate) fn entries() -> [wgpu::BindGroupLayoutEntry; 9] {
         let sky = crate::sky_radiance_layout(22, 39);
         [
             uniform(18, FRAME_BYTES),
@@ -744,9 +747,9 @@ impl HitLighting {
         ]
     }
 
-    const READS: [&'static str; 3] = [GI_FRAME, GI_PROBES, GI_TRACE];
+    pub(crate) const READS: [&'static str; 3] = [GI_FRAME, GI_PROBES, GI_TRACE];
 
-    fn declare(builder: &mut ResourceBuilder) {
+    pub(crate) fn declare(builder: &mut ResourceBuilder) {
         for key in [
             radiance_cache::FRAME,
             radiance_cache::SLOTS,
@@ -757,7 +760,7 @@ impl HitLighting {
     }
 
     /// The bindings, or `None` before GI's update published its frame.
-    fn bind<'a>(
+    pub(crate) fn bind<'a>(
         &'a self,
         registry: &helio_core::ResourceRegistry<'a>,
     ) -> Option<[wgpu::BindGroupEntry<'a>; 9]> {
@@ -807,7 +810,7 @@ impl HitLighting {
 }
 
 /// One compute pass of `groups` workgroups a pipeline, in a GPU scope.
-fn dispatch(
+pub(crate) fn dispatch(
     ctx: &mut PassContext,
     cmds: &mut helio_core::CommandRecorder<'_>,
     scope: &'static str,

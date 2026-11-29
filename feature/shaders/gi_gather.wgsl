@@ -524,17 +524,6 @@ fn gather_near(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_
 
 // ── Rays ────────────────────────────────────────────────────────────────────
 
-// A texel's unit square sample on frame `frame`: Roberts' R2 (the plastic
-// number's powers, a rank-1 lattice over frames) shifted by a hash of the
-// texel, in 32-bit fixed point (exact for any frame number): each texel's
-// directions over successive frames cover its hemisphere evenly, while
-// neighbouring texels stay decorrelated.
-fn texel_sample(texel: u32, frame: u32, stream: u32) -> vec2<f32> {
-    let shift = vec2<u32>(gi_hash(texel ^ stream), gi_hash(texel ^ stream ^ 0x9e3779b9u));
-    let at = shift + frame * vec2<u32>(3242174890u, 2447445414u);
-    return vec2<f32>(at >> vec2<u32>(8u)) / 16777216.0;
-}
-
 // A unit direction cosine-distributed about `n` (the frame BSDF's frame).
 fn cosine_about(n: vec3<f32>, u: vec2<f32>) -> vec3<f32> {
     let frame = bsdf_frame(surface_data(vec3<f32>(1.0), n, 1.0, 0.0, vec3<f32>(0.0)));
@@ -740,7 +729,7 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
             let surface = surfaces[i];
             let footprint = scene_ray_footprint(ray, m.t);
             let space = scene_ray_space(ray);
-            let lit = gi_hit_light(m.point - eye, ray.dir, footprint, surface, space, true, false, true);
+            let lit = gi_hit_light(m.point - eye, ray.dir, footprint, surface, space, true, false, true, false);
             atomicAdd(&w_states[lit.miss], 1u);
             if lit.finer { atomicAdd(&w_states[GI_HIT_FINER], 1u); }
             if lit.claimed { atomicAdd(&w_states[select(GI_HIT_CLAIMED, GI_HIT_CLAIMED_FINER, lit.finer)], 1u); }
@@ -891,8 +880,15 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>) {
         let most = max(before, now);
         let change = select(0.0, abs(now - before) / most, most > 1e-20);
         confidence = select(1.0 - (change - noise) / (1.0 - noise), 1.0, change <= noise);
-        if before > 1e-20 && now > 0.0 {
-            r.radiance = scene_pack_radiance(scene_unpack_radiance(r.radiance) * (now / before));
+        // The sample's light moves by what the cache's did, not by its
+        // ratio: a cell sampled while it was still nearly dark (a new cell
+        // whose first rays missed every lamp) and lit since would multiply
+        // its sample without bound, a flash. By the difference, the sample
+        // is never brighter than it was plus what the cache holds now.
+        let radiance = scene_unpack_radiance(r.radiance);
+        let own = luminance(radiance);
+        if own > 1e-20 {
+            r.radiance = scene_pack_radiance(radiance * (max(own + now - before, 0.0) / own));
         }
         r.cache_y = now;
         r.m *= confidence;

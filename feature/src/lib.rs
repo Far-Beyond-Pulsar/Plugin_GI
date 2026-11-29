@@ -53,6 +53,7 @@ mod feature;
 pub mod gather;
 mod integrate;
 mod light;
+pub mod reflections;
 pub mod settings;
 pub use cache::{CacheConfig, RadianceCache, RadianceCacheFold};
 pub use feature::GiFeature;
@@ -62,7 +63,10 @@ pub use gather::{
 };
 pub use integrate::{GiIntegratePass, Held};
 pub use light::{GiLightPass, GiShadowPass};
-pub use settings::{GiQuality, GiSettings, GI};
+pub use reflections::{
+    reflection_stream, GiReflectApplyPass, GiReflectLightPass, GiReflectRaysPass, ReflectionConfig,
+};
+pub use settings::{GiQuality, GiSettings, ReflectionQuality, GI};
 
 pub use helio_gi_api::{
     eye, Clipmap, GpuFrame, GpuLevel, DEFAULT_FINEST_SPACING, FRAME_BYTES, GI_COMMON_SNIPPET,
@@ -620,7 +624,18 @@ impl GiPass {
     }
 }
 
+/// The frames GI keeps improving after a change: the radiance cache lights a
+/// budget of its cells a frame and holds up to 64 updates a cell, each
+/// refreshed at least every 21 frames or so; ten seconds at 60 Hz bring a new
+/// view's cells most of the way (the rest still refine, unseen once the view
+/// stops drawing).
+const GI_SETTLING_FRAMES: u32 = 600;
+
 impl RenderPass for GiPass {
+    fn settling_frames(&self) -> u32 {
+        GI_SETTLING_FRAMES
+    }
+
     fn name(&self) -> &'static str {
         "GI"
     }

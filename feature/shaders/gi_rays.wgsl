@@ -88,3 +88,14 @@ fn gi_hash(x: u32) -> u32 {
     h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
     return (h >> 22u) ^ h;
 }
+
+// A texel's unit square sample on frame `frame`: Roberts' R2 (the plastic
+// number's powers, a rank-1 lattice over frames) shifted by a hash of the
+// texel, in 32-bit fixed point (exact for any frame number): each texel's
+// directions over successive frames cover its hemisphere evenly, while
+// neighbouring texels stay decorrelated.
+fn texel_sample(texel: u32, frame: u32, stream: u32) -> vec2<f32> {
+    let shift = vec2<u32>(gi_hash(texel ^ stream), gi_hash(texel ^ stream ^ 0x9e3779b9u));
+    let at = shift + frame * vec2<u32>(3242174890u, 2447445414u);
+    return vec2<f32>(at >> vec2<u32>(8u)) / 16777216.0;
+}

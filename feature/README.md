@@ -427,6 +427,20 @@ Constants' derivations: `gather.rs`'s docs and Helio's `rendering.md`,
 section 5, "Indirect diffuse at a pixel" (with the measured cost and error
 of each setting).
 
+## Reflections
+
+`src/reflections.rs`, `shaders/gi_reflect.wgsl`. The node `gi_reflections`
+(after the resolve, primary view, deferred lighting) traces a ray from each
+traced pixel's specular lobe into the stream `gi_reflections`, lights each
+hit with `gi_hit_light` (cache light plus the material's emission), has the
+frame's denoiser filter it as a radiance signal, and publishes an
+indirect-specular layer. Surfaces rougher than the limit take the probes'
+light along their lobe. Settings (`gi` group): `reflections` (off, half:
+default, full) and `reflection_max_roughness` (0.5). It claims a specular
+layer after screen-space and planar reflections; with both on, none is left
+and it logs that it is off. The design and what is open: Helio
+`docs/architecture/rendering.md`, section 6.
+
 ## Costs
 
 2720 probe updates a frame (174k probe rays) and the cache's light by need
