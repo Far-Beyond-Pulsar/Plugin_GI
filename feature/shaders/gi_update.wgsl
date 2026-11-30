@@ -1,5 +1,6 @@
 //!use frame_ray_stream
 //!use gi_common
+//!use frame_hash
 //!use gi_rays
 // The start of the probes' update (README.md, "The frame"): probes that
 // came into the clipmap reset, this frame's probe rays written into the probe

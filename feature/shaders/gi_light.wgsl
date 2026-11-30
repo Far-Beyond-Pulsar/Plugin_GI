@@ -9,6 +9,7 @@
 //!use frame_surface_stops
 //!use gi_common
 //!use gi_sample
+//!use frame_hash
 //!use gi_rays
 //!use gi_hit
 // The light of GI's rays' hits (README.md, "The frame"), once every tracer
@@ -183,7 +184,7 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // A probe's hit lit on the spot while its cell is new (`gi_integrate`'s
     // readiness).
     var waiting = false;
-    let seed = gi_hash(row ^ gi_trace.info.x);
+    let seed = frame_hash(row ^ gi_trace.info.x);
     if live {
         let hit = ray_hits[row];
         if hit.t > 0.0 {
@@ -229,9 +230,9 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
                     // One light sample at the hit, as wide as the ray's
                     // footprint there, from both sides where its far side
                     // takes it and light passes through.
-                    let u = vec2<f32>(f32(gi_hash(seed ^ 0x68e31da4u) >> 8u), f32(gi_hash(seed ^ 0xb5297a4du) >> 8u)) / 16777216.0;
+                    let u = vec2<f32>(f32(frame_hash(seed ^ 0x68e31da4u) >> 8u), f32(frame_hash(seed ^ 0xb5297a4du) >> 8u)) / 16777216.0;
                     let both = (sides & GI_SIDE_FAR) != 0u && any(through > vec3<f32>(0.0));
-                    hit_query = light_query_point(at + eye, footprint, n, both, u, gi_hash(seed), space);
+                    hit_query = light_query_point(at + eye, footprint, n, both, u, frame_hash(seed), space);
                     pending.light = sides;
                     waiting = probe && lit.waiting;
                     want_hit = true;
@@ -244,9 +245,9 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
             // The cell's own direct light: one light sample at its point (the
             // ray's origin), as wide as the cell, on its side.
             let e = radiance_cache_entries[cache_list[r / CACHE_RAYS]];
-            let cs = gi_hash(seed ^ 0x1b873593u);
-            let u = vec2<f32>(f32(gi_hash(cs ^ 0x68e31da4u) >> 8u), f32(gi_hash(cs ^ 0xb5297a4du) >> 8u)) / 16777216.0;
-            cell_query = light_query_point(origin + eye, radiance_cache_size(e.key.tag & 31u), scene_unpack_unit(e.normal), false, u, gi_hash(cs), space);
+            let cs = frame_hash(seed ^ 0x1b873593u);
+            let u = vec2<f32>(f32(frame_hash(cs ^ 0x68e31da4u) >> 8u), f32(frame_hash(cs ^ 0xb5297a4du) >> 8u)) / 16777216.0;
+            cell_query = light_query_point(origin + eye, radiance_cache_size(e.key.tag & 31u), scene_unpack_unit(e.normal), false, u, frame_hash(cs), space);
         }
     }
     pending.rest = scene_pack_radiance(rest);

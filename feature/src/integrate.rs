@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use helio_core::{PassContext, RenderPass, Result as HelioResult};
 use helio_frame_api::rays::stream;
+use helio_frame_api::sampling::HASH_SNIPPET;
 
 use crate::{
     compute, entry, pipeline_layout, storage, uniform, FRAME_BYTES, GI_ANSWERED, GI_COMMON_SNIPPET,
@@ -27,8 +28,12 @@ use crate::{
 };
 
 /// The snippets `gi_integrate.wgsl` is built with.
-pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 3] =
-    [stream::SNIPPET, GI_COMMON_SNIPPET, GI_RAYS_SNIPPET];
+pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
+    stream::SNIPPET,
+    HASH_SNIPPET,
+    GI_COMMON_SNIPPET,
+    GI_RAYS_SNIPPET,
+];
 
 /// Places of the held list: a few frames' updates (the list's way back).
 pub(crate) const HELD: u32 = 4 * MAX_UPDATES;

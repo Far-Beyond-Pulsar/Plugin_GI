@@ -38,6 +38,7 @@ use helio_frame_api::lighting::sky::{
 use helio_frame_api::rays::light_samples::{self, LightBatch, LightBatchBuffers};
 use helio_frame_api::rays::radiance_cache::{self, RadianceCacheFrame};
 use helio_frame_api::rays::stream::{self, Stream, StreamBuffers};
+use helio_frame_api::sampling::HASH_SNIPPET;
 
 use crate::cache::{CACHE_LIST, CACHE_PLAN, CELL_PENDING};
 use crate::{
@@ -47,7 +48,8 @@ use crate::{
 };
 
 /// The snippets `gi_light.wgsl` is built with.
-pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 13] = [
+pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 14] = [
+    HASH_SNIPPET,
     SKY_SNIPPET,
     SKY_RADIANCE_SNIPPET,
     stream::SNIPPET,
