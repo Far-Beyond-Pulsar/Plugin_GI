@@ -121,6 +121,9 @@ const QUALITIES: &[Choice] = &[
 /// GI's settings (a renderer config's `features`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GiSettings {
+    /// Whether GI builds at all. Off, nothing traces, and lighting takes its
+    /// ambient term as without the plugin.
+    pub enabled: bool,
     /// The finest probes' spacing (metres), or `None` for the default
     /// ([`crate::DEFAULT_FINEST_SPACING`], half a metre: rooms, pillars and
     /// furniture, a clipmap reaching 192 m around the eye). A host over open
@@ -159,6 +162,7 @@ pub struct GiSettings {
 impl Default for GiSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             probe_spacing: None,
             cache_slots_log2: None,
             cache_rays: None,
@@ -211,6 +215,13 @@ pub static GI: Group = Group {
                   queries, which the host must enable on its device: its hardware ray query \
                   opt-in)",
     settings: &[
+        toggle(
+            "enabled",
+            "Global Illumination",
+            "Global Illumination",
+            true,
+            "Light bounced between surfaces, and traced reflections. Off, nothing is traced and \n             surfaces take the ambient light alone",
+        ),
         number(
             "probe_spacing",
             "GI Probe Spacing",
@@ -293,6 +304,7 @@ impl GiSettings {
     pub fn from_settings(settings: &Resolved) -> Self {
         debug_assert!(std::ptr::eq(settings.group(), &GI));
         Self {
+            enabled: settings.bool("enabled"),
             probe_spacing: settings.optional("probe_spacing").map(|m| m as f32),
             cache_slots_log2: settings.optional("radiance_cache_slots").map(|n| n as u32),
             cache_rays: settings.optional("radiance_cache_rays").map(|n| n as u32),
@@ -453,5 +465,18 @@ mod tests {
             }
         );
         assert_eq!(GiSettings::default().config().cache, CacheConfig::default());
+    }
+}
+
+#[cfg(test)]
+mod enabled_tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_reaches_the_settings() {
+        let off =
+            GI.resolve(|key| (key == "enabled").then_some(helio_settings::Value::Bool(false)));
+        assert!(GiSettings::from_settings(&GI.defaults()).enabled);
+        assert!(!GiSettings::from_settings(&off).enabled);
     }
 }

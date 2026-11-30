@@ -68,6 +68,9 @@ const OCCLUSION_SPACINGS: f32 = 2.0;
 /// `env`: something traces their rays, the lighting reads it after the
 /// resolve (not forward), and the graph builds both nodes.
 fn resolves(env: &mut BuildEnv<'_>) -> bool {
+    if !settings(env).enabled {
+        return false;
+    }
     inputs_order(env) == InputsOrder::BeforeLighting
         && [UPDATE, RESOLVE]
             .iter()
@@ -119,6 +122,9 @@ fn node(
 /// The probes' update (module docs): its passes and the tracers' between
 /// them.
 fn build_update(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
+    if !settings(build.env).enabled {
+        return Ok(());
+    }
     if stream::traced(build.env) == 0 {
         log::warn!(
             "GI is off: nothing in this graph traces rays (no kind registered a ray tracer this \
