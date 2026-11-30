@@ -168,3 +168,61 @@ type = "log"
 id = "gpu_graphics_ms"
 prefix = "[timings] __graph_graphics "
 report_only = true
+
+[[case]]
+name = "gi_cathedral_reference_direct"
+guards = """
+The reference `gi_cathedral_direct` is measured against: the reference path
+tracer at one bounce (`max_depth` 1: each hit's light sample and its shadow
+ray, no indirect light), its image (debug view 62) summed over 4800 frames
+with the scene's rows written once. Refreshed only when the path tracer, the
+lights' sampler or the scene changes."""
+exe = "indoor_cathedral_gi"
+package = "gi-examples"
+reference_only = true
+runs = 1
+timeout_s = 1800
+env = { HELIO_STILL = "2", HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_MAX_DEPTH = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "4800" }
+
+[[case.metric]]
+type = "image"
+id = "direct"
+frames = "f.png"
+
+[[case]]
+name = "gi_cathedral_direct"
+guards = """
+The cathedral's direct light (the lighting model's debug view 22: every light's
+light at the pixel through its shadow, no indirect light), 16 frames from frame
+2000, against the reference path tracer's direct light and its stored image:
+`gi_cathedral_default`'s indirect diffuse has its direct counterpart. Catches
+the deferred lighting's light loop, its shadows (atlas, contact) and its cuts
+(faint lights, the subsurface leak) moving against the reference: the baseline
+the direct pass of rendering.md section 8 replaces."""
+exe = "indoor_cathedral_gi"
+package = "gi-examples"
+timeout_s = 1200
+env = { HELIO_STILL = "1", HELIO_DEBUG_MODE = "22", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "2000", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "path_traced"
+id = "direct_pt"
+frames = "f_*.png"
+reference = "gi_cathedral_reference_direct"
+
+[[case.metric]]
+type = "image"
+id = "direct"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "gpu_graphics_ms"
+prefix = "[timings] __graph_graphics "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "deferred_light_ms"
+prefix = "[timings] DeferredLight "
+report_only = true
