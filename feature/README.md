@@ -145,8 +145,10 @@ phase, and holds the whole update:
    across). They are packed into the shadow stream (`radiance_cache_shadow`,
    `RayClass::Occlusion`, two a cache ray and one a probe ray at most) from
    row 0, a
-   workgroup's together; a one-invocation dispatch writes the stream's
-   dispatch from the count.
+   workgroup's together, each row asking about its sample's light and
+   naming the hit it leaves (`scene_occlusion_ask`; a cell's ray names no
+   surface); a one-invocation dispatch writes the stream's dispatch from
+   the count.
 7. **The tracers** of the shadow stream: what gets through each, per
    channel.
 8. **`GiIntegratePass`** (`gi_integrate.wgsl`, a workgroup a probe, a lane
@@ -377,7 +379,9 @@ resolve the probes). Frame contracts only (`gather.rs`, `gi_gather.wgsl`):
    answer (`light_samples::sample`).
 4. **`GiGatherShadowPass`** (`gather_shadow`): each sample's light at its
    hit (`gi_hit_direct`), waiting on a shadow ray from the light's side, the
-   rays compacted into the stream `gi_pixels_shadow`. The tracers answer.
+   rays compacted into the stream `gi_pixels_shadow`, each row asking
+   about its sample's light and naming the hit it leaves
+   (`scene_occlusion_ask`). The tracers answer.
 5. **`GiGatherShadePass`**: `gather_validate` (a re-traced sample's cache
    light now against the luminance kept with it: a change beyond the
    cache's own noise, 1/sqrt(32), lowers the confidence written for the
