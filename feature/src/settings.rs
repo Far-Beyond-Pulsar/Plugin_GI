@@ -5,7 +5,7 @@
 //! through it.
 
 use helio_frame_api::denoise::TraceBlock;
-use helio_settings::{choice, integer, number, pick, toggle, Choice, Group, Resolved};
+use helio_settings::{choice, integer, number, pick, toggle, Choice, Group, Resolved, Value};
 
 use crate::cache::{CacheConfig, DEFAULT_CELL_ANGLE, DEFAULT_RAYS, DEFAULT_SLOTS_LOG2};
 use crate::gather::GatherConfig;
@@ -303,55 +303,48 @@ impl GiSettings {
     /// The settings `settings` (of [`GI`]) hold.
     pub fn from_settings(settings: &Resolved) -> Self {
         debug_assert!(std::ptr::eq(settings.group(), &GI));
-        Self {
-            enabled: settings.bool("enabled"),
-            probe_spacing: settings.optional("probe_spacing").map(|m| m as f32),
-            cache_slots_log2: settings.optional("radiance_cache_slots").map(|n| n as u32),
-            cache_rays: settings.optional("radiance_cache_rays").map(|n| n as u32),
-            cache_cell_angle: settings
-                .optional("radiance_cache_cell_angle")
-                .map(|n| n as u32),
-            quality: GiQuality::from_key(settings.text("quality")).unwrap_or(GiQuality::DEFAULT),
-            pixel_reuse: settings.bool("pixel_reuse"),
-            reflections: ReflectionQuality::from_key(settings.text("reflections"))
-                .unwrap_or(ReflectionQuality::DEFAULT),
-            reflection_roughness: settings.number("reflection_max_roughness") as f32,
+        let mut held = Self::default();
+        for setting in GI.settings {
+            held.set(setting.key, settings.get(setting.key));
         }
+        held
     }
-}
 
-impl GiSettings {
     /// These settings with a run's choices over them: `choice(key)` is the
-    /// value an A/B run gives [`GI`]'s setting `key` (`quality`,
-    /// `pixel_reuse`, `radiance_cache_cell_angle`, `reflections`), or `None`
-    /// to keep the host's. A value the setting does not take panics: a run
-    /// that names a choice renders that choice or nothing. An example reads
-    /// its environment through this, so the choices have one list.
+    /// text an A/B run gives [`GI`]'s setting `key`, or `None` to keep the
+    /// host's (`helio_settings::Group::choices`: a text the setting does not
+    /// take panics). An example reads its environment through this, so no
+    /// host lists GI's settings.
     pub fn with_choices(mut self, choice: impl Fn(&str) -> Option<String>) -> Self {
-        let refused = |key: &str, value: &str| -> ! { panic!("gi.{key}: no choice `{value}`") };
-        if let Some(value) = choice("quality") {
-            self.quality =
-                GiQuality::from_key(&value).unwrap_or_else(|| refused("quality", &value));
-        }
-        if let Some(value) = choice("pixel_reuse") {
-            self.pixel_reuse = match value.as_str() {
-                "0" | "false" => false,
-                "1" | "true" => true,
-                _ => refused("pixel_reuse", &value),
-            };
-        }
-        if let Some(value) = choice("radiance_cache_cell_angle") {
-            self.cache_cell_angle = Some(
-                value
-                    .parse()
-                    .unwrap_or_else(|_| refused("radiance_cache_cell_angle", &value)),
-            );
-        }
-        if let Some(value) = choice("reflections") {
-            self.reflections = ReflectionQuality::from_key(&value)
-                .unwrap_or_else(|| refused("reflections", &value));
+        for (key, value) in GI.choices(choice) {
+            self.set(key, &value);
         }
         self
+    }
+
+    /// Sets the field [`GI`]'s setting `key` holds to `value` (a value of
+    /// that setting's kind): the one place a key meets its field.
+    fn set(&mut self, key: &str, value: &Value) {
+        let kind = || -> ! { panic!("gi.{key} does not hold {value:?}") };
+        let flag = || value.bool().unwrap_or_else(|| kind());
+        let number = || value.number().unwrap_or_else(|| kind());
+        let optional = || value.optional().unwrap_or_else(|| kind());
+        let text = || value.text().unwrap_or_else(|| kind());
+        match key {
+            "enabled" => self.enabled = flag(),
+            "probe_spacing" => self.probe_spacing = optional().map(|m| m as f32),
+            "radiance_cache_slots" => self.cache_slots_log2 = optional().map(|n| n as u32),
+            "radiance_cache_rays" => self.cache_rays = optional().map(|n| n as u32),
+            "radiance_cache_cell_angle" => self.cache_cell_angle = optional().map(|n| n as u32),
+            "quality" => self.quality = GiQuality::from_key(text()).unwrap_or(GiQuality::DEFAULT),
+            "pixel_reuse" => self.pixel_reuse = flag(),
+            "reflections" => {
+                self.reflections =
+                    ReflectionQuality::from_key(text()).unwrap_or(ReflectionQuality::DEFAULT)
+            }
+            "reflection_max_roughness" => self.reflection_roughness = number() as f32,
+            other => panic!("gi has no setting `{other}`"),
+        }
     }
 }
 
@@ -375,6 +368,19 @@ mod tests {
         assert_eq!(
             GiSettings::default().with_choices(|_| None),
             GiSettings::default()
+        );
+        // A host's values the run does not name stay the host's.
+        let host = GiSettings {
+            probe_spacing: Some(4.0),
+            ..Default::default()
+        };
+        let chosen = host.with_choices(|key| (key == "enabled").then(|| "false".into()));
+        assert_eq!(
+            chosen,
+            GiSettings {
+                enabled: false,
+                ..host
+            }
         );
     }
 
