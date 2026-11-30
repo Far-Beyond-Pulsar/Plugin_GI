@@ -330,7 +330,9 @@ impl SurfaceCapture {
         self.frame += 1;
         let k = self.frame.wrapping_sub(self.at) / self.every;
         let Some(path) = self.path.clone().filter(|_| {
-            self.frame >= self.at && (self.frame - self.at) % self.every == 0 && k < self.frames
+            self.frame >= self.at
+                && (self.frame - self.at).is_multiple_of(self.every)
+                && k < self.frames
         }) else {
             return false;
         };
