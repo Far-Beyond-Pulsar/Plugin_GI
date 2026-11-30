@@ -760,7 +760,11 @@ fn the_near_field_shrinks_with_the_block() {
         // (the asset pump's budget) and the frames before show nothing lit.
         let near = run.until("the near field", |run| {
             let drawn = run.indirect()?.iter().any(|p| p[3] > 0.0);
-            if drawn { run.near_field() } else { None }
+            if drawn {
+                run.near_field()
+            } else {
+                None
+            }
         });
         let width = (near.len() as f64 / 4.0).sqrt() as usize;
         let side = block.side() as usize;

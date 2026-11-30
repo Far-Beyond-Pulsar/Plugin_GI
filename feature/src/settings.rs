@@ -308,9 +308,63 @@ impl GiSettings {
     }
 }
 
+impl GiSettings {
+    /// These settings with a run's choices over them: `choice(key)` is the
+    /// value an A/B run gives [`GI`]'s setting `key` (`quality`,
+    /// `pixel_reuse`, `radiance_cache_cell_angle`, `reflections`), or `None`
+    /// to keep the host's. A value the setting does not take panics: a run
+    /// that names a choice renders that choice or nothing. An example reads
+    /// its environment through this, so the choices have one list.
+    pub fn with_choices(mut self, choice: impl Fn(&str) -> Option<String>) -> Self {
+        let refused = |key: &str, value: &str| -> ! { panic!("gi.{key}: no choice `{value}`") };
+        if let Some(value) = choice("quality") {
+            self.quality =
+                GiQuality::from_key(&value).unwrap_or_else(|| refused("quality", &value));
+        }
+        if let Some(value) = choice("pixel_reuse") {
+            self.pixel_reuse = match value.as_str() {
+                "0" | "false" => false,
+                "1" | "true" => true,
+                _ => refused("pixel_reuse", &value),
+            };
+        }
+        if let Some(value) = choice("radiance_cache_cell_angle") {
+            self.cache_cell_angle = Some(
+                value
+                    .parse()
+                    .unwrap_or_else(|_| refused("radiance_cache_cell_angle", &value)),
+            );
+        }
+        if let Some(value) = choice("reflections") {
+            self.reflections = ReflectionQuality::from_key(&value)
+                .unwrap_or_else(|| refused("reflections", &value));
+        }
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_runs_choices_go_over_the_hosts() {
+        let chosen = GiSettings::default().with_choices(|key| match key {
+            "quality" => Some("probes".into()),
+            "pixel_reuse" => Some("0".into()),
+            "radiance_cache_cell_angle" => Some("80".into()),
+            "reflections" => Some("off".into()),
+            _ => None,
+        });
+        assert_eq!(chosen.quality, GiQuality::from_key("probes").unwrap());
+        assert!(!chosen.pixel_reuse);
+        assert_eq!(chosen.cache_cell_angle, Some(80));
+        assert_eq!(chosen.reflections, ReflectionQuality::Off);
+        assert_eq!(
+            GiSettings::default().with_choices(|_| None),
+            GiSettings::default()
+        );
+    }
 
     #[test]
     fn host_defaults_are_the_default_settings() {
