@@ -2,6 +2,6 @@
 # tolerance = max(3 x noise, the value's resolution); noise = the largest
 # leave-one-out deviation over the bless runs; `report` values are this machine's only.
 case = "gi_cathedral_reference_direct"
-build = "Build: src-r4 d599a8294 +changes; plugins/vendor/lights 81e7105 +changes; plugins/vendor/meshes 77db867 +changes; plugins/vendor/gi e904525 +changes; plugins/vendor/voxel 7c3b0fe +changes"
+build = "Build: src-r4 67f9dba5d; plugins/vendor/gi c885f62"
 runs = 1
 value = []
