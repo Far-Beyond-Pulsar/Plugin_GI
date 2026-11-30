@@ -112,6 +112,7 @@ use helio_frame_api::rays::radiance_cache::{
     self, RadianceCacheEntry, RadianceCacheFrame, RadianceCacheSlot, ENTRIES, FRAME, LEVELS, SLOTS,
 };
 use helio_frame_api::rays::stream::{self, Stream};
+use helio_frame_api::sampling::HASH_SNIPPET;
 
 use crate::{
     buffer, compute, entry, pipeline_layout, storage, uniform, FRAME_BYTES, GI_ANSWERED,
@@ -253,7 +254,8 @@ impl CacheConfig {
 }
 
 /// The snippets `gi_cache.wgsl` is built with.
-pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
+pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
+    HASH_SNIPPET,
     stream::SNIPPET,
     stream::SURFACE_SNIPPET,
     radiance_cache::SNIPPET,

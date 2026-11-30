@@ -46,6 +46,7 @@ use helio_frame_api::lighting::{
 use helio_frame_api::rays::light_samples::LightBatch;
 use helio_frame_api::rays::radiance_cache;
 use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, SurfaceDetail};
+use helio_frame_api::sampling::HASH_SNIPPET;
 use std::collections::VecDeque;
 
 pub mod cache;
@@ -139,8 +140,12 @@ const RESOLVE_SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
 ];
 
 /// The snippets `gi_update.wgsl` is built with.
-const UPDATE_SNIPPETS: [helio_core::shader::ShaderSnippet; 3] =
-    [stream::SNIPPET, GI_COMMON_SNIPPET, GI_RAYS_SNIPPET];
+const UPDATE_SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
+    stream::SNIPPET,
+    HASH_SNIPPET,
+    GI_COMMON_SNIPPET,
+    GI_RAYS_SNIPPET,
+];
 
 /// The probe rays' WGSL (`gi_rays.wgsl`, `//!use gi_rays`).
 const GI_RAYS_SNIPPET: helio_core::shader::ShaderSnippet =

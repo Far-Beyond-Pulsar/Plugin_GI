@@ -39,6 +39,7 @@ use helio_frame_api::lighting::sky::{
 use helio_frame_api::rays::light_samples::{self, LightBatch, LightBatchBuffers};
 use helio_frame_api::rays::radiance_cache::{self, RadianceCacheFrame};
 use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, SurfaceDetail};
+use helio_frame_api::sampling::HASH_SNIPPET;
 
 use crate::{
     buffer, compute, entry, storage, uniform, FRAME_BYTES, GI_COMMON_SNIPPET, GI_FRAME,
@@ -149,7 +150,8 @@ const REUSE: u32 = 2;
 const TAGS: u32 = 4;
 
 /// The snippets `gi_gather.wgsl` is built with.
-pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 16] = [
+pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 17] = [
+    HASH_SNIPPET,
     SKY_SNIPPET,
     SKY_RADIANCE_SNIPPET,
     stream::SNIPPET,
