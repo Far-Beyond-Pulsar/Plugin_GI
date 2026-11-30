@@ -94,7 +94,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     let ray = rays[id.x];
     if ray.t_max <= 0.0 { return; }
     if tracer.info.y == 1u {
-        var through = scene_occlusion_through(hits[id.x]);
+        var through = vec3<f32>(1.0);
         for (var k = 0u; k < tracer.info.z; k++) {
             let s = shapes[k];
             if !scene_ray_sees_space(ray, u32(s.base.w)) { continue; }
@@ -106,7 +106,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
                 through = vec3<f32>(0.0);
             }
         }
-        hits[id.x] = scene_occlusion(through);
+        hits[id.x] = scene_occlusion(hits[id.x], through);
         return;
     }
     let reach = scene_hit_reach(ray, hits[id.x]);

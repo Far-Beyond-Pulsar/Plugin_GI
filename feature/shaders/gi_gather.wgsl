@@ -857,6 +857,8 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
     let i = id.x;
     var light = GatherHitLight(0u, 0u, GATHER_NONE, 0.0);
     var shadow: SceneRay;
+    // The shadow row's question: the light sampled and the hit left.
+    var asked = SceneHit(0.0, 0u, 0u, 0u);
     var want = false;
     if i < traced.x * traced.y {
         light = hit_light[i];
@@ -870,6 +872,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
                 let t = hits[i].t;
                 let p = ray.origin + ray.dir * t;
                 shadow = gi_shadow_ray(p + direct.side * gi_ray_offset(p), sample, scene_ray_footprint(ray, t), scene_ray_space(ray));
+                asked = scene_occlusion_ask(sample.light, scene_hit_origin(hits[i]));
                 light.light = scene_pack_radiance(direct.light);
                 want = true;
             }
@@ -886,7 +889,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
     if want {
         light.row = w_base + slot;
         shadow_rays[light.row] = shadow;
-        shadow_hits[light.row] = SceneHit(0.0, 0u, 0u, 0u);
+        shadow_hits[light.row] = asked;
     }
     if i < traced.x * traced.y { hit_light[i] = light; }
 }

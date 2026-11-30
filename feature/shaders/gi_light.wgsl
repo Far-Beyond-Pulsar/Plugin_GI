@@ -311,6 +311,10 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
     // Up to two shadow rays: the hit's, then the cell's.
     var first_ray: SceneRay;
     var second_ray: SceneRay;
+    // Their rows' questions: the light sampled and the surface left (a
+    // cell's ray leaves no surface).
+    var first_ask = SceneHit(0.0, 0u, 0u, 0u);
+    var second_ask = SceneHit(0.0, 0u, 0u, 0u);
     var count = 0u;
     if live {
         pending = gi_pending[row];
@@ -328,6 +332,7 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
             if direct.lit {
                 let p = ray.origin + ray.dir * ray_hits[row].t;
                 first_ray = gi_shadow_ray(p + direct.side * gi_ray_offset(p), sample, scene_ray_footprint(ray, ray_hits[row].t), space);
+                first_ask = scene_occlusion_ask(sample.light, scene_hit_origin(ray_hits[row]));
                 pending.light = scene_pack_radiance(direct.light);
                 pending.row = waiting;
                 count = 1u;
@@ -343,7 +348,8 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
                 if any(e > vec3<f32>(0.0)) {
                     // As wide as the cell it stands for.
                     let shadow = gi_shadow_ray(ray.origin, sample, radiance_cache_size(entry.key.tag & 31u), space);
-                    if count == 0u { first_ray = shadow; } else { second_ray = shadow; }
+                    let ask = scene_occlusion_ask(sample.light, 0u);
+                    if count == 0u { first_ray = shadow; first_ask = ask; } else { second_ray = shadow; second_ask = ask; }
                     cell.light = scene_pack_radiance(e);
                     cell.row = count;
                     count += 1u;
@@ -363,11 +369,11 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
     let base = w_base + slot;
     if count > 0u {
         shadow_rays[base] = first_ray;
-        shadow_hits[base] = SceneHit(0.0, 0u, 0u, 0u);
+        shadow_hits[base] = first_ask;
     }
     if count > 1u {
         shadow_rays[base + 1u] = second_ray;
-        shadow_hits[base + 1u] = SceneHit(0.0, 0u, 0u, 0u);
+        shadow_hits[base + 1u] = second_ask;
     }
     if pending.row != GI_NO_ROW && (pending.row & GI_ROW_INDEX) != GI_ROW_INDEX { pending.row += base; }
     if cell.row != GI_NO_ROW { cell.row += base; }
