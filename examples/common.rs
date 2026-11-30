@@ -167,10 +167,13 @@ type PassTimes = (
 
 /// `HELIO_CAPTURE=<png>`: a windowed example saves its frame number
 /// `HELIO_CAPTURE_FRAME` (default 240: probes, shadows and temporal
-/// effects settled) and exits; with `HELIO_CAPTURE_FRAMES=<n>` (default 1)
+/// effects settled; counted from the first frame with no pipeline compile
+/// in flight) and exits; with `HELIO_CAPTURE_FRAMES=<n>` (default 1)
 /// the `n` frames from there, as `<png>` with `_<k>` before its extension
 /// (frames to average, and their per-frame noise: one frame of a stochastic
-/// estimate is noisy). The surface needs [`Self::usage`]. With
+/// estimate is noisy), every `HELIO_CAPTURE_EVERY`-th frame (default 1: a
+/// longer window averages a slow drift of the estimate). The surface needs
+/// [`Self::usage`]. With
 /// `HELIO_CAPTURE_TIMINGS` set it also prints each pass's median GPU time
 /// over the frames from 60 to the capture (the renderer's timing snapshot,
 /// [`Self::timings`]): frames run as the host runs them, pipelined; and the
@@ -180,6 +183,7 @@ pub struct SurfaceCapture {
     path: Option<String>,
     at: u32,
     frames: u32,
+    every: u32,
     frame: u32,
     timings: Option<PassTimes>,
 }
@@ -194,6 +198,11 @@ impl SurfaceCapture {
             path: std::env::var("HELIO_CAPTURE").ok(),
             at,
             frames: std::env::var("HELIO_CAPTURE_FRAMES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1u32)
+                .max(1),
+            every: std::env::var("HELIO_CAPTURE_EVERY")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1u32)
@@ -241,6 +250,16 @@ impl SurfaceCapture {
         }
         for (name, value) in stats.iter().flat_map(|s| s.iter()) {
             println!("[stats] {name} {value}");
+        }
+    }
+
+    /// A capture renders at a fixed step of 1/60 s
+    /// (`Renderer::set_frame_delta_override`): its temporal filters and
+    /// its frame clock advance by the frame, not by wall time, so two runs
+    /// render the same frames (the render regression suite's captures).
+    pub fn configure(&self, renderer: &mut Renderer) {
+        if self.path.is_some() {
+            renderer.set_frame_delta_override(Some(1.0 / 60.0));
         }
     }
 
@@ -301,17 +320,24 @@ impl SurfaceCapture {
         queue: &wgpu::Queue,
         texture: &wgpu::Texture,
     ) -> bool {
+        // Frames count from the first one with no pipeline compile in flight
+        // (`helio_core::compile::in_flight`): a run whose compiles took
+        // longer starts later, and every run captures the same frames of
+        // the same state.
+        if self.frame == 0 && helio_core::compile::in_flight() > 0 {
+            return false;
+        }
         self.frame += 1;
-        let Some(path) = self
-            .path
-            .clone()
-            .filter(|_| (self.at..self.at + self.frames).contains(&self.frame))
-        else {
+        let k = self.frame.wrapping_sub(self.at) / self.every;
+        let Some(path) = self.path.clone().filter(|_| {
+            self.frame >= self.at
+                && (self.frame - self.at).is_multiple_of(self.every)
+                && k < self.frames
+        }) else {
             return false;
         };
-        let last = self.frame + 1 == self.at + self.frames;
+        let last = k + 1 == self.frames;
         let path = if self.frames > 1 {
-            let k = self.frame - self.at;
             match path.rsplit_once('.') {
                 Some((stem, ext)) => format!("{stem}_{k}.{ext}"),
                 None => format!("{path}_{k}"),
@@ -648,25 +674,14 @@ pub fn features() -> helio_feature_api::FeatureSet {
 }
 
 /// The deferred preset with the lighting plugins' features.
-/// GI's settings `settings` with an A/B run's choice of GI over them:
-/// `HELIO_GI_QUALITY` (`probes`, `pixels_16`, `pixels_4`, `pixels_1`: the
-/// `gi` group's `quality`) and `HELIO_GI_PIXEL_REUSE=0` (no sample reuse) and `HELIO_GI_CELL_ANGLE` (the radiance cache's cell angle, milliradians).
-pub fn gi_settings(mut settings: helio_pass_gi::GiSettings) -> helio_pass_gi::GiSettings {
-    if let Ok(quality) = std::env::var("HELIO_GI_QUALITY") {
-        settings.quality = helio_pass_gi::GiQuality::from_key(&quality)
-            .unwrap_or_else(|| panic!("HELIO_GI_QUALITY: no quality `{quality}`"));
-    }
-    if let Ok(reuse) = std::env::var("HELIO_GI_PIXEL_REUSE") {
-        settings.pixel_reuse = reuse != "0";
-    }
-    if let Ok(angle) = std::env::var("HELIO_GI_CELL_ANGLE") {
-        settings.cache_cell_angle = Some(
-            angle
-                .parse()
-                .unwrap_or_else(|_| panic!("HELIO_GI_CELL_ANGLE: not milliradians `{angle}`")),
-        );
-    }
+/// GI's settings `settings` with an A/B run's choices over them
+/// (`helio_pass_gi::GiSettings::with_choices`): `HELIO_GI_<KEY>`, the `gi`
+/// group's setting in capitals (`HELIO_GI_QUALITY=probes`,
+/// `HELIO_GI_PIXEL_REUSE=0`, `HELIO_GI_RADIANCE_CACHE_CELL_ANGLE=80`,
+/// `HELIO_GI_REFLECTIONS=off`).
+pub fn gi_settings(settings: helio_pass_gi::GiSettings) -> helio_pass_gi::GiSettings {
     settings
+        .with_choices(|key| std::env::var(format!("HELIO_GI_{}", key.to_ascii_uppercase())).ok())
 }
 
 pub fn preset() -> helio_presets::PresetGraph {

@@ -8,7 +8,7 @@
 //! foliage, around the eye). Built from the GI examples' helpers alone.
 //!
 //! Example switches (as the cathedral's, `common.rs`): `HELIO_GI_QUALITY`,
-//! `HELIO_GI_CELL_ANGLE`, `HELIO_CAPTURE`, `HELIO_CAPTURE_FRAME`,
+//! `HELIO_GI_RADIANCE_CACHE_CELL_ANGLE`, `HELIO_GI_REFLECTIONS`, `HELIO_CAPTURE`, `HELIO_CAPTURE_FRAME`,
 //! `HELIO_CAPTURE_FRAMES`, `HELIO_CAPTURE_TIMINGS`, `HELIO_DEBUG_MODE`; and
 //! `HELIO_LOOK_AROUND=1`: the camera turns by one radian about up over the
 //! 30 frames before the capture, so a burst is shot just after a look around
@@ -200,6 +200,7 @@ impl ApplicationHandler for App {
             .with_graph(common::preset())
             .build_with_graphics_context(&mut graphics)
             .expect("Helio renderer");
+        capture.configure(&mut renderer);
         let surface = graphics.surface;
         let world = &mut scene_db.world;
 
