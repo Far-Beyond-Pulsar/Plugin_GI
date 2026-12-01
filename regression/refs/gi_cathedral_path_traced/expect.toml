@@ -2,6 +2,6 @@
 # tolerance = max(3 x noise, the value's resolution); noise = the largest
 # leave-one-out deviation over the bless runs; `report` values are this machine's only.
 case = "gi_cathedral_path_traced"
-build = "Build: Pulsar-Native 6ff45d2f7 +changes; plugins/vendor/gi fc36000 +changes. Submodules off their pins: crates/renderer/helio, plugins/vendor/blueprint_editor, plugins/vendor/character, plugins/vendor/gameplay, plugins/vendor/input_plugin"
+build = "Build: src-r4 0e7b0d39d +changes; plugins/vendor/gi e7d718b"
 runs = 1
 value = []

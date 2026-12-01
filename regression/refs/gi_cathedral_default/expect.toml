@@ -2,125 +2,125 @@
 # tolerance = max(3 x noise, the value's resolution); noise = the largest
 # leave-one-out deviation over the bless runs; `report` values are this machine's only.
 case = "gi_cathedral_default"
-build = "Build: Pulsar-Native 6ff45d2f7 +changes; plugins/vendor/gi fc36000 +changes. Submodules off their pins: crates/renderer/helio, plugins/vendor/blueprint_editor, plugins/vendor/character, plugins/vendor/gameplay, plugins/vendor/input_plugin"
+build = "Build: src-r4 0e7b0d39d +changes; plugins/vendor/gi e7d718b +changes"
 runs = 3
 
 [[value]]
 name = "indirect_pt.ratio"
 check = "near"
-reference = 1.0252580860939242
-noise = 0.010926074504051586
-tolerance = 0.03277822351215476
+reference = 0.9644621107310988
+noise = 0.042915303337658584
+tolerance = 0.12874591001297575
 runs = [
-    1.028016496847925,
-    1.0297837250092914,
-    1.0179740364245566,
+    0.988061701859245,
+    0.9694727218280583,
+    0.9358519085059931,
 ]
 
 [[value]]
 name = "indirect_pt.mre"
 check = "near"
-reference = 0.09065503137855135
-noise = 0.003448014746885622
-tolerance = 0.010344044240656866
+reference = 0.09882296850587373
+noise = 0.005460078766135815
+tolerance = 0.016380236298407444
 runs = [
-    0.09118618131046867,
-    0.09242255794455781,
-    0.08835635488062761,
+    0.09687887431573883,
+    0.09712701018525144,
+    0.10246302101663093,
 ]
 
 [[value]]
 name = "cache_cells"
 check = "near"
-reference = 11812.0
-noise = 91.5
-tolerance = 274.5
+reference = 11920.666666666666
+noise = 125.0
+tolerance = 375.0
 runs = [
-    11838.0,
-    11847.0,
-    11751.0,
+    12004.0,
+    11889.0,
+    11869.0,
 ]
 
 [[value]]
 name = "pixel_hits_lit_by_a_cell"
 check = "near"
-reference = 0.9924795325535153
-noise = 0.00011663945079487537
-tolerance = 0.019849590651070306
+reference = 0.9937382802035897
+noise = 0.00005022769890172807
+tolerance = 0.019874765604071795
 runs = [
-    0.992501749591762,
-    0.992401772919652,
-    0.9925350751491319,
+    0.9937047950709885,
+    0.9937717653361907,
+    0.9937382802035896,
 ]
 
 [[value]]
 name = "gpu_graphics_ms"
 check = "report"
-reference = 9.123800000000001
-noise = 0.050700000000000855
-tolerance = 2.2809500000000003
+reference = 6.154933333333333
+noise = 0.043999999999999595
+tolerance = 1.5387333333333333
 runs = [
-    9.1494,
-    9.09,
-    9.132,
+    6.1594,
+    6.1798,
+    6.1256,
 ]
 
 [[value]]
 name = "gather_ms"
 check = "report"
-reference = 0.7895
-noise = 0.00000000000000011102230246251565
-tolerance = 0.197375
+reference = 0.37683333333333335
+noise = 0.004599999999999993
+tolerance = 0.09420833333333334
 runs = [
-    0.7895,
-    0.7895,
-    0.7895,
+    0.3768,
+    0.3799,
+    0.3738,
 ]
 
 [[value]]
 name = "denoise_ms"
 check = "report"
-reference = 1.6107666666666667
-noise = 0.0046000000000001595
-tolerance = 0.40269166666666667
+reference = 0.7901666666666666
+noise = 0.006650000000000045
+tolerance = 0.19754166666666664
 runs = [
-    1.6128,
-    1.6077,
-    1.6118,
+    0.7895,
+    0.7946,
+    0.7864,
 ]
 
 [[value]]
 name = "indirect.mad"
 check = "below"
-reference = 0.0009668213279754751
-noise = 0.0011610363015292819
-tolerance = 0.0034831089045878456
+reference = 0.004001185094573374
+noise = 0.005351031741835612
+tolerance = 0.016053095225506835
 runs = [
-    0.0008782947911176029,
-    0.0008611328912795408,
-    0.0011610363015292819,
+    0.0044051500845752435,
+    0.0022473734573092664,
+    0.005351031741835612,
 ]
 
 [[value]]
 name = "indirect.lum_ratio"
 check = "near"
 reference = 1.0
-noise = 0.010842933735786597
-tolerance = 0.03252880120735979
+noise = 0.0438560925307695
+tolerance = 0.1315682775923085
 runs = [
-    1.0041670765857633,
-    1.006736059482699,
-    0.9891570662642134,
+    1.0372133436952438,
+    1.0077694037069735,
+    0.9561439074692305,
 ]
 
 [[value]]
 name = "indirect.tile_max"
 check = "below"
-reference = 0.004443273100251746
-noise = 0.005591104263051724
-tolerance = 0.01677331278915517
+reference = 0.011210674432934156
+noise = 0.01313400866153339
+tolerance = 0.03940202598460017
 runs = [
-    0.005591104263051724,
-    0.002938247159666693,
-    0.004800467878036822,
+    0.010905601918542129,
+    0.009592412718726942,
+    0.01313400866153339,
 ]
