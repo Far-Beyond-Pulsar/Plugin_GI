@@ -7,7 +7,8 @@
 //! resolve reads them. Its node holds the whole update: GI's stream's
 //! generators (the probes' rays, the radiance cache's), the stream's tracers
 //! (`stream::trace`), the hits' light from the cache and the cache rays'
-//! light batch, the frame's light samplers (`light_samples::sample`), the
+//! light batch, the frame's light choice and the kinds' evaluation of it
+//! (`light_samples::sample`), the
 //! shadow stream's generator, its tracers, the probes' integration and the
 //! cache's fold. GI reads no light kind: what lights its cells comes as
 //! light samples. The resolve

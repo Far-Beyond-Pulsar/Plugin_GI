@@ -125,13 +125,13 @@ phase, and holds the whole update:
    and 0.15 of it below. What it has
    into `gi_pending` (RGB9E5, 16 bytes a ray), the cell's query's row into
    `gi_cell_pending`.
-5. **The light samplers** (`light_samples::sample`): every kind of light
-   that registered a sampler offers one of its lights at each query (the
-   lights' sampler: its point, spot and directional lights, the sun through
-   the air and the clouds' transmittance, `helio-pass-light-sampler`), and
-   the row keeps one, chosen in proportion to what each brings. GI reads no
-   light kind's rows: the sun is one more sample. The sampler's world-space
-   light grid is the sampler's own; nothing in the cache depends on it.
+5. **The frame's light choice** (`light_samples::sample`): the frame's
+   light tree (`helio-pass-light-tree`) chooses one light a query over every
+   kind's published records, and the kind that published it evaluates it
+   (the lights' sampler: its point, spot, shaped and directional lights, the
+   sun through the air and the clouds' transmittance,
+   `helio-pass-light-sampler`). GI reads no light kind's rows: the sun is one
+   more sample; nothing in the cache depends on how the light was chosen.
 6. **`GiShadowPass`** (`gi_shadow`, a workgroup a probe, then a lane a cache
    ray): a hit's sample off its surface on the sides that take it
    (`gi_hit_direct`: `base * radiance * cos / pi` on the side its ray met;
@@ -375,8 +375,8 @@ resolve the probes). Frame contracts only (`gather.rs`, `gi_gather.wgsl`):
    cell's direct light is its point's: near a light it differs across the
    cell far more than its indirect does, and a wide reader's cells are
    wide (the cathedral's indirect read 0.82 and 1.17 of the reference with
-   the cells' direct, 0.98 with the hit's own). The frame's light samplers
-   answer (`light_samples::sample`).
+   the cells' direct, 0.98 with the hit's own). The frame's light tree and
+   the kinds' evaluation answer (`light_samples::sample`).
 4. **`GiGatherShadowPass`** (`gather_shadow`): each sample's light at its
    hit (`gi_hit_direct`), waiting on a shadow ray from the light's side, the
    rays compacted into the stream `gi_pixels_shadow`, each row asking
@@ -461,7 +461,7 @@ and it logs that it is off. The design and what is open: Helio
 cache ray and one a probe ray, 239,616).
 GI's own passes are the generation, the cache's walks and rays, the hits'
 light (cache reads and marks, the light queries), the shadow rays, the
-integration and the fold; the samplers' cost is
+integration and the fold; the light choice's and evaluation's cost is
 theirs, the tracers' theirs. What each scales with: the probes' work with
 the probes updated; the cache's walks with the cells in use; its rays,
 queries, shadow rays and fold with the cells lit (the cap a setting), the
