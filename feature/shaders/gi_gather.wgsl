@@ -11,6 +11,7 @@
 //!use frame_surface_stops
 //!use frame_surface_seen
 //!use frame_denoise_irradiance
+//!use frame_reservoir
 //!use gi_common
 //!use gi_sample
 //!use frame_hash
@@ -307,24 +308,9 @@ fn traced_pixel(b: vec2<u32>) -> vec2<u32> {
 }
 
 // ── Reservoirs ──────────────────────────────────────────────────────────────
-
-// A unit vector in 16 bits (8:8): the top 8 bits an axis of
-// `scene_pack_unit`'s, rounded.
-fn pack_unit8(n: vec3<f32>) -> u32 {
-    let p = scene_pack_unit(n);
-    let x = min(((p & 0xffffu) + 128u) >> 8u, 255u);
-    let y = min(((p >> 16u) + 128u) >> 8u, 255u);
-    return x | (y << 8u);
-}
-
-// M in 16ths (up to 4095.9: `M_CAP` is 8).
-fn m_bits(m: f32) -> u32 {
-    return u32(clamp(round(m * 16.0), 0.0, 65535.0));
-}
-
-fn unpack_unit8(p: u32) -> vec3<f32> {
-    return scene_unpack_unit(((p & 0xffu) * 257u) | ((((p >> 8u) & 0xffu) * 257u) << 16u));
-}
+// The combine, M, the receiver's precision and its normal's packing are the
+// frame's (`frame_reservoir`); a gather sample (a hit's point or the sky)
+// and its target (luminance times the geometry term) are GI's.
 
 fn half_bits(v: f32) -> u32 {
     return pack2x16float(vec2<f32>(v, 0.0)) & 0xffffu;
@@ -354,14 +340,14 @@ fn res_unpack(r: GatherReservoir, eye: vec3<f32>) -> Res {
     x.receiver_from_eye = v;
     x.receiver = eye + v;
     x.normal_word = r.receiver_normal_y & 0xffffu;
-    x.normal = unpack_unit8(x.normal_word);
+    x.normal = reservoir_normal(x.normal_word);
     x.cache_y = half_value(r.receiver_normal_y >> 16u);
     x.sky = (r.m_sky & RES_SKY) != 0u;
     x.sample_from_eye = vec3<f32>(r.sample_x, r.sample_y, r.sample_z);
     x.sample = select(eye + x.sample_from_eye, x.sample_from_eye, x.sky);
     x.sample_normal_word = r.sample_normal;
     x.sample_normal = select(scene_unpack_unit(r.sample_normal), vec3<f32>(0.0), x.sky);
-    x.m = f32(r.m_sky & 0xffffu) / 16.0;
+    x.m = reservoir_m_of(r.m_sky);
     x.radiance = r.radiance;
     x.weight = r.weight;
     x.geometry = r.geometry;
@@ -380,7 +366,7 @@ fn res_pack(x: Res) -> GatherReservoir {
     r.sample_y = x.sample_from_eye.y;
     r.sample_z = x.sample_from_eye.z;
     r.sample_normal = select(x.sample_normal_word, 0u, x.sky);
-    r.m_sky = m_bits(x.m) | select(0u, RES_SKY, x.sky);
+    r.m_sky = reservoir_m_bits(x.m) | select(0u, RES_SKY, x.sky);
     r.radiance = x.radiance;
     r.weight = x.weight;
     r.geometry = x.geometry;
@@ -392,10 +378,10 @@ fn res_pack(x: Res) -> GatherReservoir {
 fn res_receiver(x: vec3<f32>, n: vec3<f32>, eye: vec3<f32>) -> Res {
     var r: Res;
     r.valid = true;
-    r.receiver_from_eye = x - eye;
+    r.receiver_from_eye = reservoir_from_eye(x, eye);
     r.receiver = eye + r.receiver_from_eye;
-    r.normal_word = pack_unit8(n);
-    r.normal = unpack_unit8(r.normal_word);
+    r.normal_word = reservoir_normal_word(n);
+    r.normal = reservoir_normal(r.normal_word);
     return r;
 }
 
@@ -1052,44 +1038,43 @@ fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
 // Receiver `here`'s reservoir (kept, from eye `eye`) from this frame's
 // sample `f` (at `here`, M 1, or none) and the previous reservoir `prev` (at
 // its own receiver; `shift` from its eye to `eye`; M at most `m_cap`),
-// choosing with `u` in [0, 1): generalised RIS over the two domains, each
-// sample weighted by the balance heuristic over both receivers' targets
-// (luminance times the geometry term). Each domain's target at its own
-// sample is the one its W was taken against (`Res::geometry`), and the
-// previous sample's at `here` is taken once (`moved`) and kept with the
-// result: a previous sample is then worth at most M times the previous
-// estimate, and a reservoir passed around a block's receivers comes back
-// to the estimate it had. No visibility ray: the previous receiver is this
-// surface point's (`gather_temporal`).
+// choosing with `u` in [0, 1): the frame's combine (`frame_reservoir`) over
+// the two domains, this frame's sample the canonical one, so pairwise MIS is
+// the balance heuristic over both receivers' targets (luminance times the
+// geometry term). Each domain's target at its own sample is the one its W
+// was taken against (`Res::geometry`), and the previous sample's at `here`
+// is taken once (`moved`) and kept with the result: a previous sample is
+// then worth at most M times the previous estimate, and a reservoir passed
+// around a block's receivers comes back to the estimate it had. No
+// visibility ray: the previous receiver is this surface point's
+// (`gather_temporal`).
 fn temporal_resample(f: Res, prev: Res, here: Res, shift: vec3<f32>, eye: vec3<f32>, u: f32, m_cap: f32) -> Res {
     let mf = select(0.0, 1.0, f.valid);
     let mp = select(0.0, prev.m, prev.valid);
-    var sum = 0.0;
-    var chosen = f;
-    var aim = 0.0;
+    // One other domain where the previous reservoir is there.
+    let k = select(0.0, 1.0, prev.valid);
+    let share = select(1.0, reservoir_pair_share(mf, mp, k, mf + mp), prev.valid);
+    var c = reservoir_combine();
+    var shifted = prev;
     if f.valid {
         let y = luminance(scene_unpack_radiance(f.radiance));
         let pc = y * f.geometry;
         let pp = select(0.0, y * geometry(prev.receiver, prev.normal, f), mp > 0.0);
-        let w = select(0.0, pc / (pc + mp * pp), pc > 0.0) * pc * f.weight;
-        sum += w;
-        aim = pc;
+        let m = select(1.0, reservoir_pairwise(mf, pc, mp, pp, share), prev.valid);
+        c = reservoir_add(c, 0u, m * pc * f.weight, pc, mf, 0.0);
     }
     if prev.valid {
         let y = luminance(scene_unpack_radiance(prev.radiance));
-        let shifted = moved(prev, here, shift, eye);
+        shifted = moved(prev, here, shift, eye);
         let pc = y * shifted.geometry;
         let pp = y * prev.geometry;
-        let denominator = mf * pc + mp * pp;
-        let w = select(0.0, mp * pp / denominator, denominator > 0.0) * pc * prev.weight;
-        sum += w;
-        if u * sum < w {
-            chosen = shifted;
-            aim = pc;
-        }
+        let m = reservoir_pairwise(mp, pp, mf, pc, share);
+        c = reservoir_add(c, 1u, m * pc * prev.weight, pc, mp, u);
     }
-    chosen.weight = select(0.0, sum / aim, aim > 0.0);
-    chosen.m = min(mf + mp, m_cap);
+    var chosen = f;
+    if c.chosen == 1u { chosen = shifted; }
+    chosen.weight = reservoir_weight(c);
+    chosen.m = reservoir_m(c, m_cap);
     chosen.valid = f.valid || prev.valid;
     return chosen;
 }
@@ -1136,38 +1121,42 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
             count += 1u;
         }
     }
-    // Generalised RIS over the domains, each sample weighted by the balance
-    // heuristic over every domain's target function at its own receiver
-    // (luminance cancels in it: the geometry terms alone). A domain's target
-    // at its own sample is the one its W was taken against
-    // (`Res::geometry`), and this receiver's at a neighbour's sample is
-    // taken once (`moved`) and is both that domain's weight here and the
+    // The frame's combine (`frame_reservoir`) over the domains, the texel's
+    // own temporal reservoir the canonical one, weighted by pairwise MIS over
+    // the targets (luminance times the geometry term; a sample's luminance is
+    // the same at every receiver, so it cancels in each pair). A domain's
+    // target at its own sample is the one its W was taken against
+    // (`Res::geometry`), and this receiver's at a neighbour's sample is taken
+    // once (`moved`) and is both that domain's weight here and the
     // estimate's target: a neighbour's sample is then worth at most its M
     // over this texel's times the neighbour's estimate.
-    var sum = 0.0;
-    var chosen = 0u;
-    var aim = 0.0;
-    for (var k = 0u; k < count; k++) {
-        let r = domains[k];
-        let y = sample_point(r);
-        var here = own.geometry;
-        if k != 0u { here = moved(r, own, vec3<f32>(0.0), gather.eye.xyz).geometry; }
-        var own_g = 0.0;
-        var all_g = 0.0;
-        for (var j = 0u; j < count; j++) {
-            var g = point_geometry(domains[j].receiver, domains[j].normal, y);
-            if j == k { g = r.geometry; } else if j == 0u { g = here; }
-            all_g += domains[j].m * g;
-            if j == k { own_g = g; }
-        }
-        let pc = luminance(scene_unpack_radiance(r.radiance)) * here;
-        let w = select(0.0, r.m * own_g / all_g, all_g > 0.0) * pc * r.weight;
-        sum += w;
-        if choice(i, 11u + k) * sum < w {
-            chosen = k;
-            aim = pc;
-        }
+    let others = f32(count - 1u);
+    var total = 0.0;
+    for (var j = 0u; j < count; j++) { total += domains[j].m; }
+    let own_y = sample_point(own);
+    let own_luminance = luminance(scene_unpack_radiance(own.radiance));
+    var c = reservoir_combine();
+    // The canonical sample's weight: a share of each pair's, against that
+    // neighbour's receiver's target at it.
+    var own_m = select(0.0, 1.0, count == 1u);
+    for (var j = 1u; j < count; j++) {
+        let share = reservoir_pair_share(own.m, domains[j].m, others, total);
+        let g = point_geometry(domains[j].receiver, domains[j].normal, own_y);
+        own_m += reservoir_pairwise(own.m / others, own_luminance * own.geometry, domains[j].m, own_luminance * g, share);
     }
+    let own_pc = own_luminance * own.geometry;
+    c = reservoir_add(c, 0u, own_m * own_pc * own.weight, own_pc, own.m, choice(i, 11u));
+    for (var k = 1u; k < count; k++) {
+        let r = domains[k];
+        let y = luminance(scene_unpack_radiance(r.radiance));
+        let pc = y * moved(r, own, vec3<f32>(0.0), gather.eye.xyz).geometry;
+        let share = reservoir_pair_share(own.m, r.m, others, total);
+        let m = reservoir_pairwise(r.m, y * r.geometry, own.m / others, pc, share);
+        c = reservoir_add(c, k, m * pc * r.weight, pc, r.m, choice(i, 11u + k));
+    }
+    let chosen = c.chosen;
+    let sum = c.sum;
+    let aim = c.target_here;
     let r = domains[chosen];
     let dir = toward(x, r);
     // The estimate: the radiance times the target's geometry term times W
