@@ -591,6 +591,9 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
         if cell.row != GI_NO_ROW {
             direct += scene_unpack_radiance(cell.light) * scene_occlusion_through(shadow_hits[cell.row]);
         }
+        // What the ray met of a sampled light, by its share: the cell's
+        // direct light (pi times a cosine ray's radiance is irradiance).
+        direct += BSDF_PI * scene_unpack_radiance(cell.emitted);
     }
     // Every ray started in a solid: the cell's point is no longer on a free
     // surface (the surface it was taken on was replaced: terrain streamed in

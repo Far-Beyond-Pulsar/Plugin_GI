@@ -18,7 +18,9 @@
 //! (every cache ray's, a probe's lit on the spot) and for each cache ray's
 //! cell's point into GI's light batch ([`crate::light_batch`]), compacted
 //! from row 0. The samplers then choose one light a query (the sun is one
-//! more of them).
+//! more of them). It also asks, for each cache ray, the density the cell's
+//! light technique gives the ray's direction ([`crate::pdf_batch`]: a ray
+//! that met an emitter some sampler samples).
 //!
 //! [`GiShadowPass`]: each sample's light, a hit's off its surface on the
 //! sides that take it (`gi_hit_direct`: Lambertian on the side its ray met,
@@ -28,14 +30,18 @@
 //! from); the shadow rays packed into the shadow stream from row 0, a
 //! workgroup's rows together. A last one-invocation dispatch writes the
 //! stream's dispatch from its count and counts it into the frame's
-//! statistics.
+//! statistics. A cache ray's hit on a sampled light and its cell's light
+//! sample are weighted against each other (the balance heuristic), both the
+//! cell's direct light.
 
 use helio_core::{PassContext, RenderPass, Result as HelioResult};
 use helio_frame_api::lighting::sky::{
     sky_radiance_sampler, sky_radiance_stand_in, SKY_FRAME, SKY_FRAME_BYTES, SKY_RADIANCE,
     SKY_RADIANCE_SNIPPET, SKY_SNIPPET,
 };
-use helio_frame_api::rays::light_samples::{self, LightBatch, LightBatchBuffers};
+use helio_frame_api::rays::light_samples::{
+    self, LightBatch, LightBatchBuffers, LightPdfBatch, LightPdfBatchBuffers,
+};
 use helio_frame_api::rays::radiance_cache::{self, RadianceCacheFrame};
 use helio_frame_api::rays::stream::{self, Stream, StreamBuffers};
 use helio_frame_api::sampling::HASH_SNIPPET;
@@ -98,6 +104,9 @@ const CACHE_HIT_STATS: [&str; crate::HIT_STATES.len()] = [
     "CACHE_HIT_STAT_8",
 ];
 
+/// `CachePending`'s bytes (`gi_rays.wgsl`).
+const CELL_PENDING_BYTES: u64 = 20;
+
 /// The cache's bindings both passes declare (17..23 of `gi_light.wgsl`).
 fn cache_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
     [
@@ -117,6 +126,8 @@ pub struct GiLightPass {
     rays: Stream,
     batch: LightBatch,
     lights: LightBatchBuffers,
+    pdf_batch: LightPdfBatch,
+    pdfs: LightPdfBatchBuffers,
     pending: wgpu::Buffer,
     cells: wgpu::Buffer,
     cache_cells: u32,
@@ -148,6 +159,8 @@ impl GiLightPass {
             storage(13, false),
             storage(14, false),
             storage(16, false),
+            storage(25, false),
+            storage(26, false),
         ];
         entries.extend(crate::sky_radiance_layout(4, 24));
         entries.extend(cache_entries());
@@ -159,6 +172,7 @@ impl GiLightPass {
         let pipeline_layout = crate::pipeline_layout(device, "GI light", &layout);
         let rays = crate::gi_stream(config);
         let batch = crate::light_batch(&config.cache);
+        let pdf_batch = crate::pdf_batch(config);
         let uniform_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
         // Without the pixels' gather the probes claim the cells they read
         // (`gi_light.wgsl`'s `GI_PROBES_CLAIM`).
@@ -199,6 +213,7 @@ impl GiLightPass {
             ),
             layout,
             lights: LightBatchBuffers::new(device, &batch),
+            pdfs: LightPdfBatchBuffers::new(device, &pdf_batch),
             pending: buffer(
                 device,
                 "GI pending light",
@@ -208,7 +223,7 @@ impl GiLightPass {
             cells: buffer(
                 device,
                 "GI cell pending light",
-                u64::from(config.cache.rays) * 16,
+                u64::from(config.cache.rays) * CELL_PENDING_BYTES,
                 wgpu::BufferUsages::STORAGE,
             ),
             cache_cells: config.cache.cells(),
@@ -232,9 +247,13 @@ impl GiLightPass {
                 batch.header,
                 batch.queries,
                 batch.samples,
+                pdf_batch.header,
+                pdf_batch.queries,
+                pdf_batch.densities,
             ]),
             rays,
             batch,
+            pdf_batch,
         }
     }
 }
@@ -331,13 +350,16 @@ impl RenderPass for GiLightPass {
                     entry(21, list),
                     entry(22, &self.cells),
                     entry(23, rays),
+                    entry(25, &self.pdfs.header),
+                    entry(26, &self.pdfs.queries),
                 ],
             },
         );
         let mut cmds = ctx.graphics_cmds();
-        // The batch's count, from 0, and no samples yet.
+        // The batch's count, from 0, and no samples yet; no densities yet.
         cmds.clear_buffer(&self.lights.header, 0, None);
         self.lights.clear(&mut cmds);
+        self.pdfs.clear(&mut cmds);
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("GI light"),
             timestamp_writes: None,
@@ -357,6 +379,7 @@ impl RenderPass for GiLightPass {
         frame.write_buffer_binding(GI_PENDING, &self.pending, "GILight");
         frame.write_buffer_binding(CELL_PENDING, &self.cells, "GILight");
         self.lights.publish(&self.batch, frame, "GILight");
+        self.pdfs.publish(&self.pdf_batch, frame, "GILight");
     }
 }
 
@@ -365,6 +388,7 @@ pub struct GiShadowPass {
     rays: Stream,
     shadows: Stream,
     batch: LightBatch,
+    pdf_batch: LightPdfBatch,
     cache_cells: u32,
     /// The shadow stream's answers, started each frame.
     answers: std::sync::Arc<stream::Answers>,
@@ -380,12 +404,14 @@ pub struct GiShadowPass {
 
 impl GiShadowPass {
     /// The pass, counting its shadow rays into `stats`, the shadow stream's
-    /// answers `answers`.
+    /// answers `answers`; `met`, the samplers whose lights GI's rays meet
+    /// (`light_samples::pdf`'s answer for [`crate::pdf_batch`]).
     pub fn new(
         device: &wgpu::Device,
         config: &GiConfig,
         stats: &helio_core::FrameStats,
         answers: std::sync::Arc<stream::Answers>,
+        met: u32,
     ) -> Self {
         let mut entries = vec![
             uniform(0, FRAME_BYTES),
@@ -398,6 +424,7 @@ impl GiShadowPass {
             storage(11, false),
             storage(15, true),
             storage(16, false),
+            storage(27, true),
         ];
         entries.extend(cache_entries());
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -410,8 +437,10 @@ impl GiShadowPass {
         let mut constants =
             stats.slot_constants(&[("GI_SHADOW_STAT", &format!("rays.{}", shadows.name))]);
         constants.push(("CACHE_CELLS", f64::from(config.cache.cells())));
+        constants.push(("GI_LIGHTS_MET", f64::from(met)));
         let rays = crate::gi_stream(config);
         let batch = crate::light_batch(&config.cache);
+        let pdf_batch = crate::pdf_batch(config);
         let mut reads = vec![
             GI_FRAME,
             GI_TRACE,
@@ -420,6 +449,7 @@ impl GiShadowPass {
             rays.rays,
             rays.hits,
             batch.samples,
+            pdf_batch.densities,
             radiance_cache::FRAME,
             radiance_cache::ENTRIES,
             CACHE_PLAN,
@@ -451,6 +481,7 @@ impl GiShadowPass {
             rays,
             shadows,
             batch,
+            pdf_batch,
             answers,
         }
     }
@@ -481,6 +512,7 @@ impl RenderPass for GiShadowPass {
             Some(hits),
             Some(surfaces),
             Some(samples),
+            Some(densities),
             Some(cache_frame),
             Some(slots),
             Some(entries),
@@ -495,6 +527,7 @@ impl RenderPass for GiShadowPass {
             binding(self.rays.hits),
             self.rays.surfaces.and_then(binding),
             binding(self.batch.samples),
+            binding(self.pdf_batch.densities),
             binding(radiance_cache::FRAME),
             binding(radiance_cache::SLOTS),
             binding(radiance_cache::ENTRIES),
@@ -521,6 +554,7 @@ impl RenderPass for GiShadowPass {
                     entry(11, pending),
                     entry(15, samples),
                     entry(16, &self.stats),
+                    entry(27, densities),
                     entry(17, cache_frame),
                     entry(18, slots),
                     entry(19, entries),

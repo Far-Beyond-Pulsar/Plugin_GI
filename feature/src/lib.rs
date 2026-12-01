@@ -43,7 +43,7 @@ use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as
 use helio_frame_api::lighting::{
     VIEW_REMAPS, VIEW_REMAPS_BYTES, VIEW_REMAP_SPACES, VIEW_REMAP_SPACES_BYTES,
 };
-use helio_frame_api::rays::light_samples::LightBatch;
+use helio_frame_api::rays::light_samples::{LightBatch, LightPdfBatch};
 use helio_frame_api::rays::radiance_cache;
 use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, SurfaceDetail};
 use helio_frame_api::sampling::HASH_SNIPPET;
@@ -107,6 +107,13 @@ pub fn shadow_stream(cache: &CacheConfig) -> Stream {
 /// packed from 0 (the light pass writes the count on the GPU).
 pub fn light_batch(cache: &CacheConfig) -> LightBatch {
     LightBatch::new("radiance_cache", MAX_RAYS + 2 * cache.rays)
+}
+
+/// The density questions about the cache rays' hits (a row a cache ray,
+/// from 0): what the cell's light technique gives each ray's direction, so
+/// a hit on a light both techniques find is counted once (`gi_light.wgsl`).
+pub fn pdf_batch(config: &GiConfig) -> LightPdfBatch {
+    LightPdfBatch::new("radiance_cache", config.cache.rays, gi_stream(config))
 }
 
 /// GI's own graph keys between its passes: this frame's update and reset

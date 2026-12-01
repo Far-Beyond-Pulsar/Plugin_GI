@@ -160,11 +160,15 @@ fn build_update(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         .graph
         .add_pass(Box::new(GiLightPass::new(&device, &config, &stats)));
     light_samples::sample(build, &crate::light_batch(&config.cache))?;
+    // The samplers whose lights GI's rays meet answer the cache rays' hits'
+    // densities (`gi_light.wgsl`).
+    let met = light_samples::pdf(build, &crate::pdf_batch(&config))?;
     build.graph.add_pass(Box::new(GiShadowPass::new(
         &device,
         &config,
         &stats,
         answers[1].clone(),
+        met,
     )));
     stream::trace(build, &shadows)?;
     build.graph.add_pass(Box::new(GiIntegratePass::new(
