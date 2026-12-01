@@ -61,8 +61,9 @@ fn with_nothing_to_trace_gi_builds_nothing() {
 
 /// The node is GI's stream's generators (the probes' rays, the radiance
 /// cache's), its tracers, the hits' light (the cache's light batch's
-/// generator), the light samplers (the lights': the grid built once, then
-/// the batch), the shadow stream's generator, its tracers, the probes'
+/// generator), the frame's light choice (the lights' records and the tree
+/// built once, then the batch's choice and the lights' evaluation), the
+/// shadow stream's generator, its tracers, the probes'
 /// integration and the cache's fold, in that order.
 #[test]
 fn the_node_traces_both_streams_between_its_passes() {
@@ -76,8 +77,10 @@ fn the_node_traces_both_streams_between_its_passes() {
             "RadianceCache",
             "AnalyticTracer",
             "GILight",
-            "LightSampleGrid",
-            "LightSamples",
+            "LightRecords",
+            "LightTree",
+            "LightChoose",
+            "LightEvaluate",
             "GIShadow",
             "AnalyticTracer",
             "GIIntegrate",

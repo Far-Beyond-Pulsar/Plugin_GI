@@ -21,9 +21,9 @@
 //!    claimer otherwise); a light
 //!    query at each cache ray's hit and at its cell into the cache's light
 //!    batch ([`light_batch`]).
-//! 5. The frame's light samplers answer it (`light_samples::sample`): one
-//!    light a query, from every kind of light that registered a sampler (the
-//!    sun among them).
+//! 5. The frame answers it (`light_samples::sample`): one light a query,
+//!    chosen by the frame's light tree over every kind's lights (the sun
+//!    among them) and evaluated by the kind that published it.
 //! 6. [`GiShadowPass`]: each cache ray's light samples, waiting on shadow
 //!    rays, into the shadow stream ([`shadow_stream`]).
 //! 7. The tracers answer that (what gets through each).
@@ -101,7 +101,7 @@ pub fn shadow_stream(cache: &CacheConfig) -> Stream {
     )
 }
 
-/// GI's stream's hits asking the frame's light samplers for one light each:
+/// GI's stream's hits asking the frame for one light sample each:
 /// a cache ray's at its hit and at its cell, a probe ray's hit the cache has
 /// no light for (lit on the spot); as many queries as that this frame,
 /// packed from 0 (the light pass writes the count on the GPU).
