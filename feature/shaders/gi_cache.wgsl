@@ -389,9 +389,10 @@ fn cache_end() {
     cache_args[5] = 1u;
     cache_args[6] = 1u;
     let count = frame_gi.updated * GI_RAYS + rays;
-    gi_header[0] = (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP;
-    gi_header[1] = 1u;
-    gi_header[2] = 1u;
+    let gi_header_groups = ray_stream_groups(count);
+    gi_header[0] = gi_header_groups.x;
+    gi_header[1] = gi_header_groups.y;
+    gi_header[2] = gi_header_groups.z;
     gi_header[3] = count;
     atomicAdd(&stats[CACHE_STAT_CELLS], atomicLoad(&cache_plan[PLAN_KEPT]));
     atomicAdd(&stats[CACHE_STAT_NEW], atomicLoad(&cache_plan[PLAN_NEW]));

@@ -764,14 +764,14 @@ var<workgroup> w_states: array<atomic<u32>, GI_HIT_STATES>;
 
 // A workgroup of 64 texels: each one's hit's light (module docs), its light
 // queries in one block of the batch.
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     if li == 0u { atomicStore(&w_rows, 0u); }
     if li < GI_HIT_STATES { atomicStore(&w_states[li], 0u); }
     workgroupBarrier();
     let traced = traced_size();
     let n = traced.x * traced.y;
-    let i = id.x;
+    let i = ray_stream_row(id);
     var light = GatherHitLight(0u, 0u, GATHER_NONE, 0.0);
     var query: LightQuery;
     var want = false;
@@ -827,20 +827,21 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
 @compute @workgroup_size(1)
 fn gather_hits_header() {
     let count = atomicLoad(&light_header[3]);
-    atomicStore(&light_header[0], (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP);
-    atomicStore(&light_header[1], 1u);
-    atomicStore(&light_header[2], 1u);
+    let light_header_groups = ray_stream_groups(count);
+    atomicStore(&light_header[0], light_header_groups.x);
+    atomicStore(&light_header[1], light_header_groups.y);
+    atomicStore(&light_header[2], light_header_groups.z);
 }
 
 // A workgroup of 64 texels: each one's light sample's light at its hit,
 // waiting on a shadow ray from the side the light is on, the shadow rays in
 // one block of the stream.
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     if li == 0u { atomicStore(&w_rows, 0u); }
     workgroupBarrier();
     let traced = traced_size();
-    let i = id.x;
+    let i = ray_stream_row(id);
     var light = GatherHitLight(0u, 0u, GATHER_NONE, 0.0);
     var shadow: SceneRay;
     // The shadow row's question: the light sampled and the hit left.
@@ -884,9 +885,10 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
 @compute @workgroup_size(1)
 fn gather_shadow_header() {
     let count = atomicLoad(&shadow_header[3]);
-    atomicStore(&shadow_header[0], (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP);
-    atomicStore(&shadow_header[1], 1u);
-    atomicStore(&shadow_header[2], 1u);
+    let shadow_header_groups = ray_stream_groups(count);
+    atomicStore(&shadow_header[0], shadow_header_groups.x);
+    atomicStore(&shadow_header[1], shadow_header_groups.y);
+    atomicStore(&shadow_header[2], shadow_header_groups.z);
     atomicAdd(&stats[GATHER_SHADOW_STAT], count);
 }
 

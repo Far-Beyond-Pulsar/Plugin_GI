@@ -90,8 +90,9 @@ fn meet(s: Shape, o: vec3<f32>, d: vec3<f32>) -> Meet {
 
 @compute @workgroup_size(64)
 fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= header.count { return; }
-    let ray = rays[id.x];
+    let row = ray_stream_row(id);
+    if row >= header.count { return; }
+    let ray = rays[row];
     if ray.t_max <= 0.0 { return; }
     if tracer.info.y == 1u {
         var through = vec3<f32>(1.0);
@@ -106,10 +107,10 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
                 through = vec3<f32>(0.0);
             }
         }
-        hits[id.x] = scene_occlusion(hits[id.x], through);
+        hits[row] = scene_occlusion(hits[row], through);
         return;
     }
-    let reach = scene_hit_reach(ray, hits[id.x]);
+    let reach = scene_hit_reach(ray, hits[row]);
     var best = none();
     var at = 0u;
     for (var k = 0u; k < tracer.info.z; k++) {
@@ -123,8 +124,8 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if best.t < 0.0 { return; }
     let s = shapes[at];
-    hits[id.x] = scene_nearest(tracer.info.x, best.t, best.inside, at, 0u, 0u);
+    hits[row] = scene_nearest(tracer.info.x, best.t, best.inside, at, 0u, 0u);
     let transmission = select(0.0, s.b.w, u32(s.a.w) == 2u);
     let surface = surface_data(s.base.rgb, best.n, 1.0, 0.0, s.emissive.rgb);
-    surfaces[id.x] = scene_surface_pack(surface_with_transmission(surface, s.base.rgb * transmission), best.n);
+    surfaces[row] = scene_surface_pack(surface_with_transmission(surface, s.base.rgb * transmission), best.n);
 }

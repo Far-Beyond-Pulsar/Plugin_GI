@@ -812,6 +812,13 @@ impl HitLighting {
     }
 }
 
+/// The dispatch over `n` stream rows (the frame's wrap into y), for a kernel
+/// reading its row by `ray_stream_row`.
+fn stream_rows(n: u32) -> [u32; 2] {
+    let [x, y, _] = stream::groups(n);
+    [x, y]
+}
+
 /// One compute pass of `groups` workgroups a pipeline, in a GPU scope.
 pub(crate) fn dispatch(
     ctx: &mut PassContext,
@@ -1014,7 +1021,7 @@ impl RenderPass for GiGatherHitsPass {
             &mut cmds,
             "GI gather: hits",
             &group,
-            &[(&self.hits, [n.div_ceil(64), 1]), (&self.header, [1, 1])],
+            &[(&self.hits, stream_rows(n)), (&self.header, [1, 1])],
         );
         Ok(())
     }
@@ -1187,7 +1194,7 @@ impl RenderPass for GiGatherShadowPass {
             &mut cmds,
             "GI gather: shadow",
             &group,
-            &[(&self.shadow, [n.div_ceil(64), 1]), (&self.header, [1, 1])],
+            &[(&self.shadow, stream_rows(n)), (&self.header, [1, 1])],
         );
         Ok(())
     }

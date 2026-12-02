@@ -307,13 +307,15 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
 @compute @workgroup_size(1)
 fn gi_light_header() {
     let count = atomicLoad(&light_header[3]);
-    atomicStore(&light_header[0], (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP);
-    atomicStore(&light_header[1], 1u);
-    atomicStore(&light_header[2], 1u);
+    let light_header_groups = ray_stream_groups(count);
+    atomicStore(&light_header[0], light_header_groups.x);
+    atomicStore(&light_header[1], light_header_groups.y);
+    atomicStore(&light_header[2], light_header_groups.z);
     let asked = cache_rays_count();
-    atomicStore(&pdf_header[0], (asked + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP);
-    atomicStore(&pdf_header[1], 1u);
-    atomicStore(&pdf_header[2], 1u);
+    let pdf_header_groups = ray_stream_groups(asked);
+    atomicStore(&pdf_header[0], pdf_header_groups.x);
+    atomicStore(&pdf_header[1], pdf_header_groups.y);
+    atomicStore(&pdf_header[2], pdf_header_groups.z);
     atomicStore(&pdf_header[3], asked);
 }
 
@@ -433,8 +435,9 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
 @compute @workgroup_size(1)
 fn gi_shadow_header() {
     let count = atomicLoad(&shadow_header[3]);
-    atomicStore(&shadow_header[0], (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP);
-    atomicStore(&shadow_header[1], 1u);
-    atomicStore(&shadow_header[2], 1u);
+    let shadow_header_groups = ray_stream_groups(count);
+    atomicStore(&shadow_header[0], shadow_header_groups.x);
+    atomicStore(&shadow_header[1], shadow_header_groups.y);
+    atomicStore(&shadow_header[2], shadow_header_groups.z);
     atomicAdd(&stats[GI_SHADOW_STAT], count);
 }
