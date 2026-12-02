@@ -11,6 +11,7 @@
 //!use frame_denoise_irradiance
 //!use gi_common
 //!use gi_sample
+//!use frame_hash
 //!use gi_rays
 //!use gi_hit
 // Traced reflections (README.md, "Reflections"): a ray a block of internal

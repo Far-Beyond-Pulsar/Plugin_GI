@@ -194,7 +194,10 @@ impl ApplicationHandler for App {
             .with_feature(common::gi_settings(helio_pass_gi::GiSettings {
                 probe_spacing: Some(1.0),
                 ..Default::default()
-            }));
+            }))
+            // `HELIO_REFERENCE_<KEY>`: the reference path tracer's settings by a
+            // run's choices.
+            .with_feature(helio_capture::reference_settings(Default::default()));
         let mut scene_db = new_scene_db_with_gpu_mirror(&device, &queue);
         let mut renderer = RendererBuilder::new(config, scene_db_handle(&scene_db))
             .with_graph(common::preset())

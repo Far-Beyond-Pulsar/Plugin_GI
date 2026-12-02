@@ -1,0 +1,90 @@
+# The render regression suite's stored values for this case (`render_regress bless`).
+# tolerance = max(3 x noise, the value's resolution); noise = the largest
+# leave-one-out deviation over the bless runs; `report` values are this machine's only.
+case = "gi_cathedral_direct"
+build = "Build: w4 450bfc084 +changes; plugins/vendor/meshes f7a7e83 +changes; plugins/vendor/gi bfabf20 +changes. Submodules off their pins: crates/renderer/helio, plugins/vendor/voxel"
+runs = 3
+
+[[value]]
+name = "direct_pt.ratio"
+check = "near"
+reference = 1.010527712047459
+noise = 0.0
+tolerance = 0.002
+runs = [
+    1.010527712047459,
+    1.010527712047459,
+    1.010527712047459,
+]
+
+[[value]]
+name = "direct_pt.mre"
+check = "near"
+reference = 0.023265511556084487
+noise = 0.0
+tolerance = 0.002
+runs = [
+    0.023265511556084487,
+    0.023265511556084487,
+    0.023265511556084487,
+]
+
+[[value]]
+name = "gpu_graphics_ms"
+check = "report"
+reference = 12.0293
+noise = 0.38760000000000083
+tolerance = 3.007325
+runs = [
+    12.1836,
+    12.1334,
+    11.7709,
+]
+
+[[value]]
+name = "deferred_light_ms"
+check = "report"
+reference = 1.1493
+noise = 0.0020999999999999908
+tolerance = 0.287325
+runs = [
+    1.15,
+    1.15,
+    1.1479,
+]
+
+[[value]]
+name = "direct.mad"
+check = "below"
+reference = 0.0
+noise = 0.0
+tolerance = 0.000980392156862745
+runs = [
+    0.0,
+    0.0,
+    0.0,
+]
+
+[[value]]
+name = "direct.lum_ratio"
+check = "near"
+reference = 1.0
+noise = 0.0
+tolerance = 0.002
+runs = [
+    1.0,
+    1.0,
+    1.0,
+]
+
+[[value]]
+name = "direct.tile_max"
+check = "below"
+reference = 0.0
+noise = 0.0
+tolerance = 0.00392156862745098
+runs = [
+    0.0,
+    0.0,
+    0.0,
+]

@@ -5,6 +5,7 @@
 //!use frame_surface
 //!use frame_bsdf
 //!use gi_common
+//!use frame_hash
 //!use gi_rays
 // GI's radiance cache (README.md, "The radiance cache"): the frame's
 // `frame_radiance_cache` contract, published, kept and lit here.
@@ -412,8 +413,8 @@ fn cache_end() {
 // within its stratum by the cell and the frame.
 fn cell_dir(slot: u32, k: u32, n: vec3<f32>) -> vec3<f32> {
     let frame_number = radiance_cache_frame.origin_z.w;
-    let seed = gi_hash(slot * 0x9e3779b9u ^ frame_number * 0x85ebca6bu);
-    let j = vec2<f32>(f32(gi_hash(seed ^ (k * 0x68e31da4u)) >> 8u), f32(gi_hash(seed ^ (k * 0xb5297a4du + 1u)) >> 8u)) / 16777216.0;
+    let seed = frame_hash(slot * 0x9e3779b9u ^ frame_number * 0x85ebca6bu);
+    let j = vec2<f32>(f32(frame_hash(seed ^ (k * 0x68e31da4u)) >> 8u), f32(frame_hash(seed ^ (k * 0xb5297a4du + 1u)) >> 8u)) / 16777216.0;
     var u: vec2<f32>;
     if k < 2u {
         // The way's eighth, centred on its axis (`radiance_cache_along`).
@@ -590,6 +591,9 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
         if cell.row != GI_NO_ROW {
             direct += scene_unpack_radiance(cell.light) * scene_occlusion_through(shadow_hits[cell.row]);
         }
+        // What the ray met of a sampled light, by its share: the cell's
+        // direct light (pi times a cosine ray's radiance is irradiance).
+        direct += BSDF_PI * scene_unpack_radiance(cell.emitted);
     }
     // Every ray started in a solid: the cell's point is no longer on a free
     // surface (the surface it was taken on was replaced: terrain streamed in

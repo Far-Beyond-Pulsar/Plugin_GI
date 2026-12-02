@@ -1,0 +1,7 @@
+# The render regression suite's stored values for this case (`render_regress bless`).
+# tolerance = max(3 x noise, the value's resolution); noise = the largest
+# leave-one-out deviation over the bless runs; `report` values are this machine's only.
+case = "gi_cathedral_reference_direct"
+build = "Build: w4 450bfc084 +changes; plugins/vendor/meshes f7a7e83 +changes; plugins/vendor/gi bfabf20; plugins/vendor/lights 19c3c55; plugins/vendor/voxel 8063677. Submodules off their pins: crates/renderer/helio, plugins/vendor/voxel"
+runs = 1
+value = []

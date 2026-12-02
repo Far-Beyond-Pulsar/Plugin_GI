@@ -19,9 +19,11 @@ log = { workspace = true }
 [dev-dependencies]
 pollster = "=0.4.0"
 # The tests light GI's hits through the lights' sampler (a kind's sampler
-# offered through the frame's light samples), from light rows.
+# offered through the frame's light samples, its lights chosen by the frame's
+# light tree), from light rows.
 helio-light-api = { workspace = true }
 helio-pass-light-sampler = { workspace = true }
+helio-pass-light-tree = { workspace = true }
 # The probe tests trace GI's streams with an analytic tracer of their own
 # (no kind). The graph tests: mesh and virtual-geometry scenes over Helio's
 # presets plus this feature, traced by the meshes' tracer

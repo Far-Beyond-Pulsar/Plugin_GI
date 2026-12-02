@@ -1,5 +1,6 @@
 //!use frame_ray_stream
 //!use gi_common
+//!use frame_hash
 //!use gi_rays
 // This frame's probe rays into their probes (README.md, "The frame"): a
 // workgroup a probe, a lane a ray. A ray's radiance is what `gi_light` left

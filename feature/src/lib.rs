@@ -21,9 +21,9 @@
 //!    claimer otherwise); a light
 //!    query at each cache ray's hit and at its cell into the cache's light
 //!    batch ([`light_batch`]).
-//! 5. The frame's light samplers answer it (`light_samples::sample`): one
-//!    light a query, from every kind of light that registered a sampler (the
-//!    sun among them).
+//! 5. The frame answers it (`light_samples::sample`): one light a query,
+//!    chosen by the frame's light tree over every kind's lights (the sun
+//!    among them) and evaluated by the kind that published it.
 //! 6. [`GiShadowPass`]: each cache ray's light samples, waiting on shadow
 //!    rays, into the shadow stream ([`shadow_stream`]).
 //! 7. The tracers answer that (what gets through each).
@@ -43,9 +43,10 @@ use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as
 use helio_frame_api::lighting::{
     VIEW_REMAPS, VIEW_REMAPS_BYTES, VIEW_REMAP_SPACES, VIEW_REMAP_SPACES_BYTES,
 };
-use helio_frame_api::rays::light_samples::LightBatch;
+use helio_frame_api::rays::light_samples::{LightBatch, LightPdfBatch};
 use helio_frame_api::rays::radiance_cache;
 use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, SurfaceDetail};
+use helio_frame_api::sampling::HASH_SNIPPET;
 use std::collections::VecDeque;
 
 pub mod cache;
@@ -100,12 +101,19 @@ pub fn shadow_stream(cache: &CacheConfig) -> Stream {
     )
 }
 
-/// GI's stream's hits asking the frame's light samplers for one light each:
+/// GI's stream's hits asking the frame for one light sample each:
 /// a cache ray's at its hit and at its cell, a probe ray's hit the cache has
 /// no light for (lit on the spot); as many queries as that this frame,
 /// packed from 0 (the light pass writes the count on the GPU).
 pub fn light_batch(cache: &CacheConfig) -> LightBatch {
     LightBatch::new("radiance_cache", MAX_RAYS + 2 * cache.rays)
+}
+
+/// The density questions about the cache rays' hits (a row a cache ray,
+/// from 0): what the cell's light technique gives each ray's direction, so
+/// a hit on a light both techniques find is counted once (`gi_light.wgsl`).
+pub fn pdf_batch(config: &GiConfig) -> LightPdfBatch {
+    LightPdfBatch::new("radiance_cache", config.cache.rays, gi_stream(config))
 }
 
 /// GI's own graph keys between its passes: this frame's update and reset
@@ -139,8 +147,12 @@ const RESOLVE_SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
 ];
 
 /// The snippets `gi_update.wgsl` is built with.
-const UPDATE_SNIPPETS: [helio_core::shader::ShaderSnippet; 3] =
-    [stream::SNIPPET, GI_COMMON_SNIPPET, GI_RAYS_SNIPPET];
+const UPDATE_SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
+    stream::SNIPPET,
+    HASH_SNIPPET,
+    GI_COMMON_SNIPPET,
+    GI_RAYS_SNIPPET,
+];
 
 /// The probe rays' WGSL (`gi_rays.wgsl`, `//!use gi_rays`).
 const GI_RAYS_SNIPPET: helio_core::shader::ShaderSnippet =

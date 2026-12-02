@@ -7,7 +7,8 @@
 //! resolve reads them. Its node holds the whole update: GI's stream's
 //! generators (the probes' rays, the radiance cache's), the stream's tracers
 //! (`stream::trace`), the hits' light from the cache and the cache rays'
-//! light batch, the frame's light samplers (`light_samples::sample`), the
+//! light batch, the frame's light choice and the kinds' evaluation of it
+//! (`light_samples::sample`), the
 //! shadow stream's generator, its tracers, the probes' integration and the
 //! cache's fold. GI reads no light kind: what lights its cells comes as
 //! light samples. The resolve
@@ -159,11 +160,15 @@ fn build_update(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         .graph
         .add_pass(Box::new(GiLightPass::new(&device, &config, &stats)));
     light_samples::sample(build, &crate::light_batch(&config.cache))?;
+    // The samplers whose lights GI's rays meet answer the cache rays' hits'
+    // densities (`gi_light.wgsl`).
+    let met = light_samples::pdf(build, &crate::pdf_batch(&config))?;
     build.graph.add_pass(Box::new(GiShadowPass::new(
         &device,
         &config,
         &stats,
         answers[1].clone(),
+        met,
     )));
     stream::trace(build, &shadows)?;
     build.graph.add_pass(Box::new(GiIntegratePass::new(

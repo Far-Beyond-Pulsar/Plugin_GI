@@ -69,12 +69,16 @@ struct GiPending {
 // (`GiPending::rest` and `light`); `unlit` 1 where the cache had no light
 // for that hit (the bounced part leaves the ray out: the probes' irradiance
 // there would carry light across what the cells keep apart, a thin card's
-// lit top into the shade under it).
+// lit top into the shade under it); `emitted` what the ray's hit emits of a
+// light the cell's light sample may draw too (an emitter a sampler samples),
+// its share by multiple importance sampling against that sample's density
+// (`scene_pack_radiance`): the cell's direct light, not its indirect.
 struct CachePending {
     light: u32,
     row: u32,
     bounced: u32,
     unlit: u32,
+    emitted: u32,
 }
 
 // How far a ray leaving frame point `p` starts off its surface: a few ulps
@@ -83,19 +87,13 @@ fn gi_ray_offset(p: vec3<f32>) -> f32 {
     return 0.002 + 4e-6 * max(abs(p.x), max(abs(p.y), abs(p.z)));
 }
 
-fn gi_hash(x: u32) -> u32 {
-    var h = x * 747796405u + 2891336453u;
-    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
-    return (h >> 22u) ^ h;
-}
-
 // A texel's unit square sample on frame `frame`: Roberts' R2 (the plastic
 // number's powers, a rank-1 lattice over frames) shifted by a hash of the
 // texel, in 32-bit fixed point (exact for any frame number): each texel's
 // directions over successive frames cover its hemisphere evenly, while
 // neighbouring texels stay decorrelated.
 fn texel_sample(texel: u32, frame: u32, stream: u32) -> vec2<f32> {
-    let shift = vec2<u32>(gi_hash(texel ^ stream), gi_hash(texel ^ stream ^ 0x9e3779b9u));
+    let shift = vec2<u32>(frame_hash(texel ^ stream), frame_hash(texel ^ stream ^ 0x9e3779b9u));
     let at = shift + frame * vec2<u32>(3242174890u, 2447445414u);
     return vec2<f32>(at >> vec2<u32>(8u)) / 16777216.0;
 }

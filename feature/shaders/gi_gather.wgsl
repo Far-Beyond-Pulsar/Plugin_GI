@@ -13,6 +13,7 @@
 //!use frame_denoise_irradiance
 //!use gi_common
 //!use gi_sample
+//!use frame_hash
 //!use gi_rays
 //!use gi_hit
 // Indirect diffuse at a pixel (README.md, "The pixels' gather"): one ray a
@@ -809,7 +810,7 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
             // Its direct light: a light sample of its own, two-sided where
             // light passes through it.
             let s = scene_surface_unpack(surface);
-            let seed = gi_hash(i ^ gather.info.y * 0x9e3779b9u);
+            let seed = frame_hash(i ^ gather.info.y * 0x9e3779b9u);
             let u = texel_sample(i, gather.info.y, 1u);
             let both = any(surface_transmission(s) > vec3<f32>(0.0));
             query = light_query_point(m.point, footprint, s.normal, both, u, seed, space);
@@ -856,6 +857,8 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
     let i = id.x;
     var light = GatherHitLight(0u, 0u, GATHER_NONE, 0.0);
     var shadow: SceneRay;
+    // The shadow row's question: the light sampled and the hit left.
+    var asked = SceneHit(0.0, 0u, 0u, 0u);
     var want = false;
     if i < traced.x * traced.y {
         light = hit_light[i];
@@ -869,6 +872,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
                 let t = hits[i].t;
                 let p = ray.origin + ray.dir * t;
                 shadow = gi_shadow_ray(p + direct.side * gi_ray_offset(p), sample, scene_ray_footprint(ray, t), scene_ray_space(ray));
+                asked = scene_occlusion_ask(sample.light, scene_hit_origin(hits[i]));
                 light.light = scene_pack_radiance(direct.light);
                 want = true;
             }
@@ -885,7 +889,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
     if want {
         light.row = w_base + slot;
         shadow_rays[light.row] = shadow;
-        shadow_hits[light.row] = SceneHit(0.0, 0u, 0u, 0u);
+        shadow_hits[light.row] = asked;
     }
     if i < traced.x * traced.y { hit_light[i] = light; }
 }
@@ -972,7 +976,7 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // A random number in [0, 1) for texel `i`'s choice `k` this frame.
 fn choice(i: u32, k: u32) -> f32 {
-    return f32(gi_hash(gi_hash(i ^ (k * 0x85ebca6bu)) ^ gather.info.y * 0x27d4eb2fu) >> 8u) / 16777216.0;
+    return f32(frame_hash(frame_hash(i ^ (k * 0x85ebca6bu)) ^ gather.info.y * 0x27d4eb2fu) >> 8u) / 16777216.0;
 }
 
 @compute @workgroup_size(8, 8)
