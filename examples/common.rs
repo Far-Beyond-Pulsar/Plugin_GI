@@ -443,6 +443,15 @@ pub fn gi_settings(settings: helio_pass_gi::GiSettings) -> helio_pass_gi::GiSett
         .with_choices(|key| std::env::var(format!("HELIO_GI_{}", key.to_ascii_uppercase())).ok())
 }
 
+/// The lights' direct pass's settings with an A/B run's choices over the
+/// defaults (`helio_light_api::DirectSettings::with_choices`):
+/// `HELIO_DIRECT_<KEY>` (`HELIO_DIRECT_CANDIDATES=16`).
+pub fn direct_settings() -> helio_light_api::DirectSettings {
+    helio_light_api::DirectSettings::default().with_choices(|key| {
+        std::env::var(format!("HELIO_DIRECT_{}", key.to_ascii_uppercase())).ok()
+    })
+}
+
 pub fn preset() -> helio_presets::PresetGraph {
     helio_mesh_host::presets::with(helio_presets::Preset::Deferred, &features())
 }

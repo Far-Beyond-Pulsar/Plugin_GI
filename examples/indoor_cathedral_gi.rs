@@ -220,6 +220,7 @@ impl ApplicationHandler for App {
                 ..Default::default()
             })
             .with_feature(common::gi_settings(Default::default()))
+            .with_feature(common::direct_settings())
             // `HELIO_REFERENCE_<KEY>`: the reference path tracer's settings by a
             // run's choices (`max_depth` 1: the direct-light reference).
             .with_feature(helio_capture::reference_settings(Default::default()));
