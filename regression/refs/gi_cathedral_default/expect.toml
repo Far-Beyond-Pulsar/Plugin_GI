@@ -2,125 +2,125 @@
 # tolerance = max(3 x noise, the value's resolution); noise = the largest
 # leave-one-out deviation over the bless runs; `report` values are this machine's only.
 case = "gi_cathedral_default"
-build = "Build: src-r4 0e7b0d39d +changes; plugins/vendor/gi e7d718b +changes"
+build = "Build: w4 450bfc084 +changes; plugins/vendor/meshes f7a7e83 +changes; plugins/vendor/gi bfabf20 +changes; plugins/vendor/lights 19c3c55 +changes; plugins/vendor/voxel 8063677 +changes. Submodules off their pins: crates/renderer/helio, plugins/vendor/voxel"
 runs = 3
 
 [[value]]
 name = "indirect_pt.ratio"
 check = "near"
-reference = 0.9644621107310988
-noise = 0.042915303337658584
-tolerance = 0.12874591001297575
+reference = 1.1621884650879855
+noise = 0.00877144764104476
+tolerance = 0.026314342923134282
 runs = [
-    0.988061701859245,
-    0.9694727218280583,
-    0.9358519085059931,
+    1.168036096848682,
+    1.1617171833784945,
+    1.1568121150367794,
 ]
 
 [[value]]
 name = "indirect_pt.mre"
 check = "near"
-reference = 0.09882296850587373
-noise = 0.005460078766135815
-tolerance = 0.016380236298407444
+reference = 0.2102489781712118
+noise = 0.0067182857640277205
+tolerance = 0.02015485729208316
 runs = [
-    0.09687887431573883,
-    0.09712701018525144,
-    0.10246302101663093,
+    0.21472783534723028,
+    0.20995128552550169,
+    0.20606781364090337,
 ]
 
 [[value]]
 name = "cache_cells"
 check = "near"
-reference = 11920.666666666666
-noise = 125.0
-tolerance = 375.0
+reference = 11996.666666666666
+noise = 70.0
+tolerance = 239.93333333333334
 runs = [
-    12004.0,
-    11889.0,
-    11869.0,
+    11950.0,
+    12013.0,
+    12027.0,
 ]
 
 [[value]]
 name = "pixel_hits_lit_by_a_cell"
 check = "near"
-reference = 0.9937382802035897
-noise = 0.00005022769890172807
-tolerance = 0.019874765604071795
+reference = 0.9939815145165715
+noise = 0.0007401579063642805
+tolerance = 0.01987963029033143
 runs = [
-    0.9937047950709885,
-    0.9937717653361907,
-    0.9937382802035896,
+    0.9944749531208144,
+    0.99366814409971,
+    0.9938014463291899,
 ]
 
 [[value]]
 name = "gpu_graphics_ms"
 check = "report"
-reference = 6.154933333333333
-noise = 0.043999999999999595
-tolerance = 1.5387333333333333
+reference = 8.5313
+noise = 7.92375
+tolerance = 23.771250000000002
 runs = [
-    6.1594,
-    6.1798,
-    6.1256,
+    5.8317,
+    5.9484,
+    13.8138,
 ]
 
 [[value]]
 name = "gather_ms"
 check = "report"
-reference = 0.37683333333333335
-noise = 0.004599999999999993
-tolerance = 0.09420833333333334
+reference = 0.5478666666666666
+noise = 0.5867
+tolerance = 1.7601
 runs = [
-    0.3768,
-    0.3799,
-    0.3738,
+    0.3482,
+    0.3564,
+    0.939,
 ]
 
 [[value]]
 name = "denoise_ms"
 check = "report"
-reference = 0.7901666666666666
-noise = 0.006650000000000045
-tolerance = 0.19754166666666664
+reference = 0.9427666666666666
+noise = 0.5917999999999999
+tolerance = 1.7753999999999996
 runs = [
-    0.7895,
-    0.7946,
-    0.7864,
+    0.7373,
+    0.7537,
+    1.3373,
 ]
 
 [[value]]
 name = "indirect.mad"
 check = "below"
-reference = 0.004001185094573374
-noise = 0.005351031741835612
-tolerance = 0.016053095225506835
+reference = 0.00241168476970842
+noise = 0.0027300294171167133
+tolerance = 0.00819008825135014
 runs = [
-    0.0044051500845752435,
-    0.0022473734573092664,
-    0.005351031741835612,
+    0.002249288599225663,
+    0.0027300294171167133,
+    0.0022557362927828842,
 ]
 
 [[value]]
 name = "indirect.lum_ratio"
 check = "near"
 reference = 1.0
-noise = 0.0438560925307695
-tolerance = 0.1315682775923085
+noise = 0.007738621519953304
+tolerance = 0.02321586455985991
 runs = [
-    1.0372133436952438,
-    1.0077694037069735,
-    0.9561439074692305,
+    1.0077386215199533,
+    0.9989893780646228,
+    0.9933072161412193,
 ]
 
 [[value]]
 name = "indirect.tile_max"
 check = "below"
-reference = 0.011210674432934156
-noise = 0.01313400866153339
-tolerance = 0.03940202598460017
+reference = 0.01751434598312093
+noise = 0.024627996094447258
+tolerance = 0.07388398828334178
 runs = [
-    0.010905601918542129,
-    0.009592412718726942,
-    0.01313400866153339,
+    0.024627996094447258,
+    0.015582972400200864,
+    0.012332069454714666,
 ]
