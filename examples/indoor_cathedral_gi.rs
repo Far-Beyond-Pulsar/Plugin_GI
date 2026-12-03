@@ -24,9 +24,9 @@
 mod common;
 
 use common::{
-    box_mesh, make_material, new_scene_db_with_gpu_mirror, plane_mesh, point_light,
-    scene_db_handle, spawn_indoor_cathedral_sky, spawn_light, spawn_material, spawn_mesh,
-    spawn_object, update_light, SceneRays, SurfaceCapture,
+    SceneRays, SurfaceCapture, box_mesh, make_material, new_scene_db_with_gpu_mirror, plane_mesh,
+    point_light, scene_db_handle, spawn_indoor_cathedral_sky, spawn_light, spawn_material,
+    spawn_mesh, spawn_object, update_light,
 };
 use helio::{
     Camera, HelioAction, HelioCommandBridge, HelioGraphicsConfig, HelioGraphicsContext, Renderer,
@@ -37,8 +37,8 @@ use helio_pass_perf_overlay::PerfOverlayMode;
 use pulsar_scenedb::{Entity, SceneDb};
 
 use std::io::{self, BufRead};
-use std::sync::mpsc::Receiver;
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 
 use winit::{
     application::ApplicationHandler,
@@ -182,15 +182,18 @@ impl ApplicationHandler for App {
             return;
         }
 
-        let window = Arc::new(
-            event_loop
-                .create_window(
-                    Window::default_attributes()
-                        .with_title("Helio – Indoor Cathedral")
-                        .with_inner_size(winit::dpi::LogicalSize::new(1280u32, 720u32)),
-                )
-                .expect("window"),
-        );
+        let w = std::env::var("HELIO_WINDOW_WIDTH")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok());
+        let h = std::env::var("HELIO_WINDOW_HEIGHT")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok());
+        let attrs = Window::default_attributes().with_title("Helio – Indoor Cathedral");
+        let attrs = match (w, h) {
+            (Some(w), Some(h)) => attrs.with_inner_size(winit::dpi::PhysicalSize::new(w, h)),
+            _ => attrs.with_inner_size(winit::dpi::LogicalSize::new(1280u32, 720u32)),
+        };
+        let window = Arc::new(event_loop.create_window(attrs).expect("window"));
 
         let capture = SurfaceCapture::from_env();
         let size = window.inner_size();
