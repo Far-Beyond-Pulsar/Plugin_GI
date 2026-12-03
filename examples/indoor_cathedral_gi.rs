@@ -24,9 +24,9 @@
 mod common;
 
 use common::{
-    SceneRays, SurfaceCapture, box_mesh, make_material, new_scene_db_with_gpu_mirror, plane_mesh,
-    point_light, scene_db_handle, spawn_indoor_cathedral_sky, spawn_light, spawn_material,
-    spawn_mesh, spawn_object, update_light,
+    box_mesh, make_material, new_scene_db_with_gpu_mirror, plane_mesh, point_light,
+    scene_db_handle, spawn_indoor_cathedral_sky, spawn_light, spawn_material, spawn_mesh,
+    spawn_object, update_light, SceneRays, SurfaceCapture,
 };
 use helio::{
     Camera, HelioAction, HelioCommandBridge, HelioGraphicsConfig, HelioGraphicsContext, Renderer,
@@ -37,8 +37,8 @@ use helio_pass_perf_overlay::PerfOverlayMode;
 use pulsar_scenedb::{Entity, SceneDb};
 
 use std::io::{self, BufRead};
-use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 
 use winit::{
     application::ApplicationHandler,
