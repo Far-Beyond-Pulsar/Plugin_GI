@@ -79,8 +79,8 @@ const GI_SIDE_NEAR: u32 = 1u;
 const GI_SIDE_FAR: u32 = 2u;
 
 // What a hit sends back along its ray of the cache's light (`gi_hit_light`):
-// `reflected`, what it reflects of the irradiance on the side its ray met and
-// lets through of its far side's; `emitted`, what it emits; `answered`, the
+// `reflected`, what it reflects diffusely of the irradiance on the side its
+// ray met and lets through of its far side's; `emitted`, what it emits; `answered`, the
 // cache lit every side that reflects or lets light through; `waiting`, a
 // side that does took the probes' while its cell is new (`GiHitCell`);
 // `own`, the sides whose direct light the reader takes from a light sample
@@ -99,10 +99,15 @@ struct GiHitLight {
 
 // The light a hit at eye-relative `at` sends back along its ray's unit
 // direction `dir` (`footprint` wide there: the cache's level it reads,
-// `radiance_cache_level_at`): a Lambertian surface `surface` (a stream's
-// row) lit by the cache on the side the ray met, plus its transmission share
-// of the far side's cell (two-sided leaves), and what it emits
-// (`gi_hit_cell`). Where
+// `radiance_cache_level_at`): surface `surface` (a stream's row) lit by the
+// cache on the side the ray met, plus its transmission share of the far
+// side's cell (two-sided leaves), and what it emits (`gi_hit_cell`). It
+// reflects the near side's light by its base colour, a Lambertian stand-in
+// for the whole surface (a metal's specular light too, as Lumen folds
+// specular into its diffuse bounce), or, for a reader that takes the
+// specular lobe apart (`specular_apart`: a reflection's hit), by its diffuse
+// lobe's reflectance alone (`bsdf_diffuse_reflectance`: none for a metal).
+// Where
 // the cache has no light for a side, the hit is lit on the spot: its
 // indirect light by why (`GiHitCell`) and, for
 // a reader that lights such a side itself (`own_light`), its own light
@@ -115,16 +120,20 @@ struct GiHitLight {
 // what lets light through (a voxel of leaves: a cell seated there would
 // start its rays in it). The far side's cells are the ones rays from that
 // side make.
-fn gi_hit_light(at: vec3<f32>, dir: vec3<f32>, footprint: f32, surface: SceneSurface, space: u32, indirect_only: bool, own_light: bool, mark: bool, filtered: bool) -> GiHitLight {
+fn gi_hit_light(at: vec3<f32>, dir: vec3<f32>, footprint: f32, surface: SceneSurface, space: u32, indirect_only: bool, own_light: bool, mark: bool, filtered: bool, specular_apart: bool) -> GiHitLight {
     let s = scene_surface_unpack(surface);
     let face = scene_surface_face(surface);
     let side = select(face, -face, dot(face, dir) > 0.0);
     let through = surface_transmission(s);
-    let front = gi_hit_cell(at, side, s.normal, space, footprint, mark, filtered);
-    let dark = all(s.albedo.rgb == vec3<f32>(0.0));
+    var albedo = s.albedo.rgb;
+    if specular_apart { albedo = bsdf_diffuse_reflectance(s, abs(dot(s.normal, dir))); }
+    let dark = all(albedo == vec3<f32>(0.0));
+    // A side that reflects nothing diffusely claims no cell for it (a metal
+    // in a reflection).
+    let front = gi_hit_cell(at, side, s.normal, space, footprint, mark && !(specular_apart && dark), filtered && !dark);
     var lit = GiHitLight(vec3<f32>(0.0), s.emissive, front.found || dark, front.waiting && !dark, 0u, front.miss, front.finer, front.claimed);
     if !dark {
-        lit.reflected = s.albedo.rgb * (front.indirect + select(vec3<f32>(0.0), front.direct, !indirect_only));
+        lit.reflected = albedo * (front.indirect + select(vec3<f32>(0.0), front.direct, !indirect_only));
         if own_light && !front.found { lit.own |= GI_SIDE_NEAR; }
     }
     if any(through > vec3<f32>(0.0)) {

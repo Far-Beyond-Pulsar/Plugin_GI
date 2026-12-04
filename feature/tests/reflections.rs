@@ -40,7 +40,12 @@ fn mean(texels: &[f32], valid: impl Fn(f32) -> bool) -> (f32, usize) {
 /// Renders a furnace of walls of roughness `roughness` with reflections at
 /// `quality` until the denoised reflections settle, then checks the samples
 /// and the filtered result against the furnace's radiance.
-fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
+fn furnace_reflects_its_radiance(
+    quality: ReflectionQuality,
+    roughness: f32,
+    metallic: f32,
+    bounces: u32,
+) {
     let Some(adapter) = adapter() else {
         return;
     };
@@ -58,11 +63,12 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
     .unwrap();
     let (device, queue) = (Arc::new(device), Arc::new(queue));
     let mut scene = scene_db(&device, &queue);
-    furnace_of(&mut scene.world, 0.5, 1.0, roughness);
+    furnace_of(&mut scene.world, 0.5, 1.0, roughness, metallic);
     let config =
         RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(GiSettings {
             reflections: quality,
             reflection_roughness: 0.6,
+            reflection_bounces: bounces,
             ..Default::default()
         });
     let mut renderer =
@@ -111,7 +117,8 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
     loop {
         assert!(
             start.elapsed() < GUARD,
-            "{quality:?} at roughness {roughness}: did not settle ({:?})",
+            "{quality:?} at roughness {roughness}, metallic {metallic}, {bounces} bounces: \
+             did not settle ({:?})",
             history.iter().rev().take(8).collect::<Vec<_>>()
         );
         scene.world.flush_gpu_mirror(&queue);
@@ -160,6 +167,22 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
         .and_then(GiReflectLightPass::signal_textures)
         .unwrap();
     let (sample, samples) = mean(&read_texture(&device, &queue, &signal[0]), |w| w >= 0.0);
+    // Every path of a closed box of smooth walls goes on at every bounce
+    // asked for, and no stream holds more than the paths that do.
+    let stats = renderer.frame_stats().latest();
+    for bounce in 1..=3 {
+        let rays = stats
+            .get(&format!("rays.gi_reflections_bounce_{bounce}"))
+            .unwrap_or(0);
+        if bounce <= bounces {
+            assert!(
+                rays <= samples as u64 && rays >= samples as u64 * 99 / 100,
+                "bounce {bounce}: {rays} rays of {samples} paths"
+            );
+        } else {
+            assert_eq!(rays, 0, "bounce {bounce} was not asked for");
+        }
+    }
     // Per pixel: how far the filtered result is from the right answer.
     let error = filtered
         .chunks(4)
@@ -168,7 +191,8 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
         .sum::<f32>()
         / lit as f32;
     eprintln!(
-        "{quality:?} roughness {roughness}: samples {sample} ({samples}), filtered {value} \
+        "{quality:?} roughness {roughness} metallic {metallic} bounces {bounces}: samples \
+         {sample} ({samples}), filtered {value} \
          ({lit} pixels, mean per-pixel error {error})"
     );
     assert!(
@@ -183,15 +207,25 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
 
 #[test]
 fn a_smooth_furnace_reflects_its_radiance() {
-    furnace_reflects_its_radiance(ReflectionQuality::Half, 0.08);
+    furnace_reflects_its_radiance(ReflectionQuality::Half, 0.08, 0.0, 1);
 }
 
 #[test]
 fn a_glossy_furnace_reflects_its_radiance() {
-    furnace_reflects_its_radiance(ReflectionQuality::Half, 0.35);
+    furnace_reflects_its_radiance(ReflectionQuality::Half, 0.35, 0.0, 1);
+}
+
+/// A metal's hit has no diffuse light: all it sends back besides what it
+/// emits is its specular lobe's, from the further rays and, past the last,
+/// the probes.
+#[test]
+fn a_metal_furnace_reflects_its_radiance_through_its_bounces() {
+    for bounces in [0, 1, 3] {
+        furnace_reflects_its_radiance(ReflectionQuality::Half, 0.08, 1.0, bounces);
+    }
 }
 
 #[test]
 fn full_resolution_reflections_reflect_the_furnace_s_radiance() {
-    furnace_reflects_its_radiance(ReflectionQuality::Full, 0.2);
+    furnace_reflects_its_radiance(ReflectionQuality::Full, 0.2, 0.0, 1);
 }

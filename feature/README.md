@@ -440,12 +440,22 @@ of each setting).
 
 `src/reflections.rs`, `shaders/gi_reflect.wgsl`. The node `gi_reflections`
 (after the resolve, primary view, deferred lighting) traces a ray from each
-traced pixel's specular lobe into the stream `gi_reflections`, lights each
-hit with `gi_hit_light` (cache light plus the material's emission), has the
-frame's denoiser filter it as a radiance signal, and publishes an
-indirect-specular layer. Surfaces rougher than the limit take the probes'
-light along their lobe. Settings (`gi` group): `reflections` (off, half:
-default, full) and `reflection_max_roughness` (0.5). It claims a specular
+traced pixel's specular lobe into the stream `gi_reflections` and follows
+it. A hit sends back the radiance cache's light as its diffuse lobe reflects
+it (`gi_hit_light`, specular apart: none for a metal), its material's
+emission, and what its specular lobe reflects (the split sum, as the
+lighting composites a pixel): from a further ray while the hit is smoother
+than the limit and the path has bounces left (streams
+`gi_reflections_bounce_1..3`, a pass and the tracers each; a bounce's
+stream holds the rays of the paths that go on and nothing else, packed on the
+GPU, and is dispatched indirectly), else from the
+probes along the lobe. The frame's denoiser filters the paths as a radiance
+signal, published as an indirect-specular layer. Surfaces rougher than the
+limit take the probes' light along their lobe. Settings (`gi` group):
+`reflections` (off, half: default, full), `reflection_max_roughness` (0.5)
+and `reflection_bounces` (0 to 3, default 0: opt-in). Memory a traced pixel: 32
+bytes of path, and 84 a bounce (its stream and rows); work a bounce follows
+the paths that go on. It claims a specular
 layer after screen-space and planar reflections; with both on, none is left
 and it logs that it is off. The design and what is open: Helio
 `docs/architecture/rendering.md`, section 6.

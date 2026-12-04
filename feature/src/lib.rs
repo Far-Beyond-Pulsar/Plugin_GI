@@ -64,7 +64,8 @@ pub use gather::{
 pub use integrate::{GiIntegratePass, Held};
 pub use light::{GiLightPass, GiShadowPass};
 pub use reflections::{
-    reflection_stream, GiReflectApplyPass, GiReflectLightPass, GiReflectRaysPass, ReflectionConfig,
+    reflection_stream, GiReflectApplyPass, GiReflectBouncePass, GiReflectLightPass,
+    GiReflectRaysPass, ReflectionConfig, MAX_REFLECTION_BOUNCES,
 };
 pub use settings::{GiQuality, GiSettings, ReflectionQuality, GI};
 

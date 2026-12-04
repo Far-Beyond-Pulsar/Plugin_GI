@@ -9,7 +9,7 @@ use helio_settings::{choice, integer, number, pick, toggle, Choice, Group, Resol
 
 use crate::cache::{CacheConfig, DEFAULT_CELL_ANGLE, DEFAULT_RAYS, DEFAULT_SLOTS_LOG2};
 use crate::gather::GatherConfig;
-use crate::reflections::ReflectionConfig;
+use crate::reflections::{ReflectionConfig, MAX_REFLECTION_BOUNCES};
 use crate::GiConfig;
 
 /// What GI's indirect diffuse at a pixel is ([`GiSettings::quality`]).
@@ -110,6 +110,11 @@ const REFLECTIONS: &[Choice] = &[
 /// blend to the probes starts at three quarters of this).
 pub const DEFAULT_REFLECTION_ROUGHNESS: f32 = 0.5;
 
+/// The rays a reflection's path goes on with by default after the pixel's own:
+/// none, as each costs up to another ray a traced pixel; a host that wants
+/// reflections within reflections asks for them.
+pub const DEFAULT_REFLECTION_BOUNCES: u32 = 0;
+
 /// [`GiQuality`]'s choices, cheapest first.
 const QUALITIES: &[Choice] = &[
     choice("probes", "Probes only"),
@@ -157,6 +162,9 @@ pub struct GiSettings {
     pub reflections: ReflectionQuality,
     /// The roughest surface that traces a reflection ray (0.1 to 1).
     pub reflection_roughness: f32,
+    /// The rays a reflection's path goes on with after the pixel's own, from
+    /// surfaces smooth enough to trace (0 to [`MAX_REFLECTION_BOUNCES`]).
+    pub reflection_bounces: u32,
 }
 
 impl Default for GiSettings {
@@ -171,6 +179,7 @@ impl Default for GiSettings {
             pixel_reuse: true,
             reflections: ReflectionQuality::DEFAULT,
             reflection_roughness: DEFAULT_REFLECTION_ROUGHNESS,
+            reflection_bounces: DEFAULT_REFLECTION_BOUNCES,
         }
     }
 }
@@ -181,6 +190,7 @@ impl GiSettings {
         self.reflections.block().map(|block| ReflectionConfig {
             block,
             max_roughness: self.reflection_roughness.clamp(0.1, 1.0),
+            bounces: self.reflection_bounces.min(MAX_REFLECTION_BOUNCES),
         })
     }
 
@@ -296,6 +306,16 @@ pub static GI: Group = Group {
             "The roughest surface that traces a reflection ray; rougher surfaces take the GI \
              probes' light",
         ),
+        integer(
+            "reflection_bounces",
+            "Reflection Bounces",
+            "Reflections",
+            (0, MAX_REFLECTION_BOUNCES as i64),
+            DEFAULT_REFLECTION_BOUNCES as i64,
+            "How many more rays a reflection follows from the reflective surfaces it meets, so \
+             they show what they reflect; past the last, they take the GI probes' light. Each \
+             costs up to another ray a traced pixel",
+        ),
     ],
 };
 
@@ -343,6 +363,7 @@ impl GiSettings {
                     ReflectionQuality::from_key(text()).unwrap_or(ReflectionQuality::DEFAULT)
             }
             "reflection_max_roughness" => self.reflection_roughness = number() as f32,
+            "reflection_bounces" => self.reflection_bounces = number() as u32,
             other => panic!("gi has no setting `{other}`"),
         }
     }
@@ -404,6 +425,10 @@ mod tests {
         let config = GiSettings::default().reflection_config().unwrap();
         assert_eq!(config.block, TraceBlock::Four);
         assert_eq!(config.max_roughness, DEFAULT_REFLECTION_ROUGHNESS);
+        assert_eq!(config.bounces, DEFAULT_REFLECTION_BOUNCES);
+        let chosen = GiSettings::default()
+            .with_choices(|key| (key == "reflection_bounces").then(|| "3".into()));
+        assert_eq!(chosen.reflection_config().unwrap().bounces, 3);
         let off = GiSettings {
             reflections: ReflectionQuality::Off,
             ..Default::default()

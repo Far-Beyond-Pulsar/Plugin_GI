@@ -206,7 +206,7 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
                 let n = s.normal;
                 let footprint = width + spread * hit.t;
                 let through = surface_transmission(s);
-                let lit = gi_hit_light(at, dir, footprint, surface, space, !probe, probe, probe && GI_PROBES_CLAIM, false);
+                let lit = gi_hit_light(at, dir, footprint, surface, space, !probe, probe, probe && GI_PROBES_CLAIM, false, false);
                 atomicAdd(&w_states[lit.miss], 1u);
                 if (lit.own & GI_SIDE_FAR) != 0u { atomicAdd(&w_states[GI_HIT_FAR_OWN], 1u); }
                 if lit.finer { atomicAdd(&w_states[GI_HIT_FINER], 1u); }
