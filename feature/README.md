@@ -452,8 +452,13 @@ GPU, and is dispatched indirectly), else from the
 probes along the lobe. The frame's denoiser filters the paths as a radiance
 signal, published as an indirect-specular layer. Surfaces rougher than the
 limit take the probes' light along their lobe. Settings (`gi` group):
-`reflections` (off, half: default, full), `reflection_max_roughness` (0.5)
-and `reflection_bounces` (0 to 3, default 0: opt-in). Memory a traced pixel: 32
+`reflections` (off, half: default, full), `reflection_max_roughness` (0.5),
+`reflection_bounces` (0 to 3, default 0: opt-in) and `reflection_screen_hits`
+(default on: a ray's hit that the last frame showed takes that pixel's lit
+colour from the frame's history and its path ends there; the hit is as sharp
+and as fully lit as on screen, with the camera's glints on glossy surfaces,
+and every other hit is lit from the cache; Helio's
+`docs/architecture/rendering.md`, r4). Memory a traced pixel: 32
 bytes of path, and 84 a bounce (its stream and rows); work a bounce follows
 the paths that go on. It claims a specular
 layer after screen-space and planar reflections; with both on, none is left

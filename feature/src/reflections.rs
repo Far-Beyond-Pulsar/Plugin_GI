@@ -1,7 +1,9 @@
 //! Traced reflections (`gi_reflect.wgsl`, README.md "Reflections"; Helio's
 //! `docs/architecture/rendering.md`, r4): a ray a block of internal pixels
 //! along a direction drawn from the pixel's specular lobe, through the
-//! frame's ray streams with its material in full, its hit's diffuse light
+//! frame's ray streams with its material in full. A hit the last frame showed
+//! takes its lit colour there (`history::PREVIOUS_LIT`,
+//! [`ReflectionConfig::screen_hits`]); any other, its diffuse light
 //! from the frame's radiance cache as GI lights a hit and its specular light
 //! from a further ray while the surface is smooth (up to
 //! [`ReflectionConfig::bounces`] more, then the probes'), filtered by the
@@ -22,7 +24,9 @@
 //! pixels' own rays and with the paths that go on for every bounce after: a
 //! bounce's stream holds those alone, packed, and its tracers and its reader
 //! dispatch indirectly over them. Nothing scales with the scene. A ray, its
-//! material at the hit and a cache read each; surfaces rougher than the
+//! material at the hit and a cache read each (a hit taken from the screen:
+//! four reads of the last frame in the cache's place, no further ray);
+//! surfaces rougher than the
 //! traced limit cost no ray, and a path goes on only from a hit smooth enough
 //! to trace. Memory a traced pixel: 32 bytes of path, a stream a bounce (80
 //! bytes) and 4 bytes a bounce of its rows' texels.
@@ -72,6 +76,9 @@ pub struct ReflectionConfig {
     /// smooth enough to trace (0 to [`MAX_REFLECTION_BOUNCES`]); past the
     /// last, a hit's specular lobe takes the probes' light.
     pub bounces: u32,
+    /// Whether a hit the last frame showed takes that pixel's lit colour in
+    /// place of being lit (and ends its path there).
+    pub screen_hits: bool,
 }
 
 impl ReflectionConfig {
@@ -102,6 +109,9 @@ struct GpuReflectFrame {
     tuning: [f32; 4],
     forward: [f32; 4],
     eye: [f32; 4],
+    /// The camera's view-projection (jittered), which places a hit on the
+    /// last frame.
+    view_proj: [f32; 16],
 }
 
 const FRAME_BYTES: u64 = std::mem::size_of::<GpuReflectFrame>() as u64;
@@ -359,6 +369,7 @@ impl RenderPass for GiReflectRaysPass {
             ],
             forward: [forward[0], forward[1], forward[2], 0.0],
             eye: [eye[0], eye[1], eye[2], 0.0],
+            view_proj: camera.view_proj,
         };
         Ok(())
     }
@@ -416,9 +427,112 @@ struct HitReader {
     answer: AnswerWord,
     answer_buffer: wgpu::Buffer,
     lighting: HitLighting,
+    seen: LastFrame,
+    /// [`ReflectionConfig::screen_hits`].
+    screen_hits: bool,
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
+}
+
+/// What a hit reads of the last frame (`reflect_seen`, gi_reflect.wgsl): its
+/// lit colour, its guides and the reprojection to it. A frame without all four
+/// (a view's first, a host without history, screen hits off) binds one texel
+/// of depth 0, which holds no hit.
+struct LastFrame {
+    nothing: wgpu::TextureView,
+    nothing_depth: wgpu::TextureView,
+    no_reprojection: wgpu::Buffer,
+}
+
+impl LastFrame {
+    fn new(device: &wgpu::Device) -> Self {
+        // Zero, as wgpu makes a texture nothing wrote.
+        let texel = |format| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("GI reflect no last frame"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        Self {
+            nothing: texel(history::PREVIOUS_LIT_FORMAT.to_wgpu()),
+            nothing_depth: texel(history::PREVIOUS_DEPTH_FORMAT.to_wgpu()),
+            no_reprojection: buffer(
+                device,
+                "GI reflect no reprojection",
+                history::HistoryReprojection::BYTES,
+                wgpu::BufferUsages::UNIFORM,
+            ),
+        }
+    }
+
+    fn entries() -> [wgpu::BindGroupLayoutEntry; 4] {
+        [
+            texture(28),
+            texture(29),
+            texture(30),
+            uniform(31, history::HistoryReprojection::BYTES),
+        ]
+    }
+
+    fn declare(builder: &mut ResourceBuilder) {
+        for key in [
+            history::PREVIOUS_LIT,
+            history::PREVIOUS_DEPTH,
+            history::PREVIOUS_NORMAL,
+        ] {
+            builder.read_optional(key);
+        }
+    }
+
+    fn bind<'a>(
+        &'a self,
+        registry: &helio_core::ResourceRegistry<'a>,
+        screen_hits: bool,
+    ) -> [wgpu::BindGroupEntry<'a>; 4] {
+        let view = |name: &'static str| registry.texture_view(helio_core::ResourceKey::new(name));
+        let held = if screen_hits {
+            match (
+                view(history::PREVIOUS_LIT),
+                view(history::PREVIOUS_DEPTH),
+                view(history::PREVIOUS_NORMAL),
+                registry.buffer_binding(history::REPROJECTION),
+            ) {
+                (Some(lit), Some(depth), Some(normal), Some(reprojection)) => {
+                    Some((lit, depth, normal, reprojection))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match held {
+            Some((lit, depth, normal, reprojection)) => [
+                view_entry(28, lit),
+                view_entry(29, depth),
+                view_entry(30, normal),
+                entry(31, reprojection),
+            ],
+            None => [
+                view_entry(28, &self.nothing),
+                view_entry(29, &self.nothing_depth),
+                view_entry(30, &self.nothing),
+                entry(31, &self.no_reprojection),
+            ],
+        }
+    }
 }
 
 impl HitReader {
@@ -430,6 +544,7 @@ impl HitReader {
         bounce: u32,
         (stream, texels): (Stream, &'static str),
         answers: Arc<stream::Answers>,
+        screen_hits: bool,
         outputs: &[wgpu::BindGroupLayoutEntry],
     ) -> Self {
         let mut entries = vec![
@@ -443,6 +558,7 @@ impl HitReader {
         ];
         entries.extend_from_slice(outputs);
         entries.extend(HitLighting::entries());
+        entries.extend(LastFrame::entries());
         let (layout, pipeline) = kernel(
             device,
             entry_point,
@@ -459,6 +575,8 @@ impl HitReader {
             answer: AnswerWord::new(&answer_buffer, 0, answers),
             answer_buffer,
             lighting: HitLighting::new(device),
+            seen: LastFrame::new(device),
+            screen_hits,
             layout,
             pipeline,
             cache: helio_core::gpu_cache::GpuCache::new(),
@@ -520,6 +638,7 @@ impl HitReader {
         ];
         entries.extend_from_slice(outputs);
         entries.extend(lit);
+        entries.extend(self.seen.bind(ctx.registry, self.screen_hits));
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
@@ -554,6 +673,7 @@ impl GiReflectBouncePass {
         bounce: u32,
         stream: (Stream, &'static str),
         answers: Arc<stream::Answers>,
+        screen_hits: bool,
         out: PathRays,
     ) -> Self {
         // A pass's name keys its pipelines and timings: one a bounce.
@@ -568,6 +688,7 @@ impl GiReflectBouncePass {
             bounce,
             stream,
             answers,
+            screen_hits,
             &[storage(7, false), storage(9, false)],
         );
         let (finish_layout, finish) = kernel(
@@ -612,6 +733,7 @@ impl RenderPass for GiReflectBouncePass {
 
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
         HitLighting::declare(builder);
+        LastFrame::declare(builder);
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -686,8 +808,17 @@ impl GiReflectLightPass {
         bounce: u32,
         stream: (Stream, &'static str),
         answers: Arc<stream::Answers>,
+        screen_hits: bool,
     ) -> Self {
-        let hits = HitReader::new(device, "reflect_last", bounce, stream, answers, &[]);
+        let hits = HitReader::new(
+            device,
+            "reflect_last",
+            bounce,
+            stream,
+            answers,
+            screen_hits,
+            &[],
+        );
         let (layout, pipeline) = kernel(
             device,
             "reflect_light",
@@ -740,6 +871,7 @@ impl RenderPass for GiReflectLightPass {
 
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
         HitLighting::declare(builder);
+        LastFrame::declare(builder);
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
@@ -990,7 +1122,14 @@ pub(crate) fn build(
 ) -> Result<(), String> {
     // The denoiser reads the frame's history; asked for here so its
     // publisher's passes come before the denoiser's.
-    history::request(build, Need::Pixels)?;
+    history::request(
+        build,
+        if config.screen_hits {
+            Need::Lit
+        } else {
+            Need::Pixels
+        },
+    )?;
     let signal = config.signal();
     let frame = build.env.frame;
     let traced = signal.traced_size([frame.internal_width.max(1), frame.internal_height.max(1)]);
@@ -1015,6 +1154,7 @@ pub(crate) fn build(
             bounce,
             (stream, texels),
             answers,
+            config.screen_hits,
             out,
         )));
         (stream, texels, answers) = (next, next_texels, next_answers);
@@ -1026,6 +1166,7 @@ pub(crate) fn build(
         bounces,
         (stream, texels),
         answers,
+        config.screen_hits,
     )));
     let filtered = denoise::filter(build, &signal)?;
     build.graph.add_pass(Box::new(GiReflectApplyPass::new(
