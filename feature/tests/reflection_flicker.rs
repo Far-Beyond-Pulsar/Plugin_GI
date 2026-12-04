@@ -89,99 +89,148 @@ fn flashes(frames: &[Vec<f32>]) -> f32 {
     flashed as f32 / pixels as f32
 }
 
-fn burst(roughness: f32) -> Option<[(f32, f32); 2]> {
-    let adapter = adapter()?;
-    let features = required_wgpu_features(helio::usable_adapter_features(&adapter));
-    if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
-        eprintln!("no ray queries: skipped");
-        return None;
-    }
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: features,
-        required_limits: required_wgpu_limits(adapter.limits()),
-        experimental_features: required_experimental_features(features),
-        ..Default::default()
-    }))
-    .unwrap();
-    let (device, queue) = (Arc::new(device), Arc::new(queue));
-    let mut scene = scene_db(&device, &queue);
-    lamp_room(&mut scene.world, roughness);
-    let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
-        .with_feature(GiSettings::default());
-    let mut renderer =
-        RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
-            .with_graph(helio_mesh_host::presets::with(
-                helio_presets::Preset::Deferred,
-                &helio_feature_api::FeatureSet::new().with(helio_pass_gi::GiFeature),
-            ))
-            .with_external_device()
-            .build(
-                device.clone(),
-                queue.clone(),
-                SIZE,
-                SIZE,
-                config.surface_format,
-            );
-    let target = device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: SIZE,
-                height: SIZE,
-                depth_or_array_layers: 1,
+/// The lamp room rendered with the default settings (`screen_hits` as
+/// given): a renderer, and the denoised reflections' luminance of a frame.
+struct Room {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    scene: pulsar_scenedb::SceneDb,
+    renderer: helio::Renderer,
+    target: wgpu::TextureView,
+    rays: SceneDbRayTracing,
+    start: Instant,
+}
+
+impl Room {
+    /// `None` without ray queries.
+    fn new(roughness: f32, screen_hits: bool) -> Option<Self> {
+        let adapter = adapter()?;
+        let features = required_wgpu_features(helio::usable_adapter_features(&adapter));
+        if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+            eprintln!("no ray queries: skipped");
+            return None;
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: features,
+            required_limits: required_wgpu_limits(adapter.limits()),
+            experimental_features: required_experimental_features(features),
+            ..Default::default()
+        }))
+        .unwrap();
+        let (device, queue) = (Arc::new(device), Arc::new(queue));
+        let mut scene = scene_db(&device, &queue);
+        lamp_room(&mut scene.world, roughness);
+        let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(
+            GiSettings {
+                reflection_screen_hits: screen_hits,
+                ..Default::default()
             },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: config.surface_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        })
-        .create_view(&Default::default());
-    let camera = Camera::perspective_look_at(
-        Vec3::new(-3.5, 1.4, 3.5),
-        Vec3::new(2.0, 0.6, -2.0),
-        Vec3::Y,
-        1.2,
-        1.0,
-        0.1,
-        100.0,
-    );
-    let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
-    let start = Instant::now();
-    let (mut rendered, mut reflections, mut diffuse) = (0usize, Vec::new(), Vec::new());
-    while reflections.len() < BURST {
-        assert!(
-            start.elapsed() < Duration::from_secs(300),
-            "no burst in time"
         );
-        scene.world.flush_gpu_mirror(&queue);
-        rays.prepare(&scene.world).unwrap();
-        rays.publish(&mut renderer);
-        renderer.render(&camera, &target).unwrap();
-        let Some(textures) = renderer
+        let renderer =
+            RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
+                .with_graph(helio_mesh_host::presets::with(
+                    helio_presets::Preset::Deferred,
+                    &helio_feature_api::FeatureSet::new().with(helio_pass_gi::GiFeature),
+                ))
+                .with_external_device()
+                .build(
+                    device.clone(),
+                    queue.clone(),
+                    SIZE,
+                    SIZE,
+                    config.surface_format,
+                );
+        let target = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: config.surface_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
+        Some(Self {
+            device,
+            queue,
+            scene,
+            renderer,
+            target,
+            rays,
+            start: Instant::now(),
+        })
+    }
+
+    /// Renders a frame from the view `angle` degrees round the point looked
+    /// at; whether the denoiser had run.
+    fn render(&mut self, angle: f32) -> bool {
+        assert!(
+            self.start.elapsed() < Duration::from_secs(600),
+            "the lamp room did not finish in time"
+        );
+        let target = Vec3::new(2.0, 0.6, -2.0);
+        let eye = target
+            + glam::Quat::from_rotation_y(angle.to_radians())
+                * (Vec3::new(-3.5, 1.4, 3.5) - target);
+        let camera = Camera::perspective_look_at(eye, target, Vec3::Y, 1.2, 1.0, 0.1, 100.0);
+        self.scene.world.flush_gpu_mirror(&self.queue);
+        self.rays.prepare(&self.scene.world).unwrap();
+        self.rays.publish(&mut self.renderer);
+        self.renderer.render(&camera, &self.target).unwrap();
+        self.renderer
             .find_pass::<RadianceDenoisePass>()
             .and_then(RadianceDenoisePass::textures)
-        else {
-            continue;
-        };
-        rendered += 1;
-        if rendered <= WARM {
-            continue;
+            .is_some()
+    }
+
+    /// Renders until `frames` frames of the view at `angle` have denoised.
+    fn hold(&mut self, angle: f32, frames: usize) {
+        let mut rendered = 0;
+        while rendered < frames {
+            rendered += usize::from(self.render(angle));
         }
-        reflections.push(
-            read_texture(&device, &queue, &textures[0])
-                .chunks(4)
-                .map(|t| (t[0] + t[1] + t[2]) / 3.0)
-                .collect::<Vec<f32>>(),
-        );
-        let resolve = renderer.find_pass::<GiResolvePass>().unwrap();
-        diffuse.push(
-            indirect(&read(&device, &queue, resolve.irradiance().unwrap()))
-                .iter()
-                .map(|p| (p[0] + p[1] + p[2]) / 3.0)
-                .collect::<Vec<f32>>(),
-        );
+    }
+
+    fn reflections(&self) -> Vec<f32> {
+        let textures = self
+            .renderer
+            .find_pass::<RadianceDenoisePass>()
+            .and_then(RadianceDenoisePass::textures)
+            .unwrap();
+        read_texture(&self.device, &self.queue, &textures[0])
+            .chunks(4)
+            .map(|t| (t[0] + t[1] + t[2]) / 3.0)
+            .collect()
+    }
+
+    fn diffuse(&self) -> Vec<f32> {
+        let resolve = self.renderer.find_pass::<GiResolvePass>().unwrap();
+        indirect(&read(
+            &self.device,
+            &self.queue,
+            resolve.irradiance().unwrap(),
+        ))
+        .iter()
+        .map(|p| (p[0] + p[1] + p[2]) / 3.0)
+        .collect()
+    }
+}
+
+fn burst(roughness: f32) -> Option<[(f32, f32); 2]> {
+    let mut room = Room::new(roughness, true)?;
+    room.hold(0.0, WARM);
+    let (mut reflections, mut diffuse) = (Vec::new(), Vec::new());
+    while reflections.len() < BURST {
+        room.hold(0.0, 1);
+        reflections.push(room.reflections());
+        diffuse.push(room.diffuse());
     }
     eprintln!(
         "FLASHES roughness {roughness}: reflections {:.4}, indirect diffuse {:.4}",
@@ -194,6 +243,75 @@ fn burst(roughness: f32) -> Option<[(f32, f32); 2]> {
         measured[0].0, measured[0].1, measured[1].0, measured[1].1
     );
     Some(measured)
+}
+
+/// The frames of a camera move.
+const MOVE: usize = 32;
+/// How often the move is repeated (the rays differ each time).
+const MOVES: usize = 6;
+
+/// The reflections at the end of a camera move against the still view they
+/// become there, as a share of that view's mean: how far a moving frame is
+/// from the right one (`error`), and how much of it differs from move to move
+/// (`shimmer`: each pixel's deviation over the moves).
+fn moving(roughness: f32, screen_hits: bool, turn: f32) -> Option<(f32, f32)> {
+    let mut room = Room::new(roughness, screen_hits)?;
+    room.hold(0.0, WARM);
+    let end = MOVE as f32 * turn;
+    let moved: Vec<Vec<f32>> = (0..MOVES)
+        .map(|_| {
+            room.hold(0.0, 200);
+            for frame in 1..=MOVE {
+                room.hold(frame as f32 * turn, 1);
+            }
+            room.reflections()
+        })
+        .collect();
+    room.hold(end, 300);
+    let mut still = vec![0.0f32; moved[0].len()];
+    for _ in 0..BURST {
+        room.hold(end, 1);
+        for (s, v) in still.iter_mut().zip(room.reflections()) {
+            *s += v / BURST as f32;
+        }
+    }
+    let mean = still.iter().sum::<f32>() / still.len() as f32;
+    let error = moved
+        .iter()
+        .map(|f| {
+            f.iter()
+                .zip(&still)
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+        })
+        .sum::<f32>()
+        / (MOVES * still.len()) as f32
+        / mean;
+    let (shimmer, level) = flicker(&moved);
+    // How much darker or brighter a moving frame is than the still one.
+    let bias = level / mean - 1.0;
+    eprintln!(
+        "MOVING roughness {roughness} turn {turn} screen hits {screen_hits}: error {error:.4}, shimmer {shimmer:.4}, bias {bias:+.4} (still mean {mean:.4})"
+    );
+    Some((error, shimmer))
+}
+
+#[test]
+fn moving_reflections_of_a_small_bright_lamp_stay_close_to_still_ones() {
+    // No turn: the measure's floor. 0.3 degrees a frame moves the image by
+    // under a pixel.
+    for roughness in [0.1, 0.3] {
+        for turn in [0.0, 0.3] {
+            let Some((error, _)) = moving(roughness, true, turn) else {
+                return;
+            };
+            // 0.25 measured at roughness 0.1 turning, 0.11 at 0.3.
+            assert!(
+                error < 0.35,
+                "roughness {roughness}, {turn} degrees a frame: moving reflections are {error} of their mean from still ones"
+            );
+        }
+    }
 }
 
 #[test]

@@ -45,6 +45,7 @@ fn furnace_reflects_its_radiance(
     roughness: f32,
     metallic: f32,
     bounces: u32,
+    screen_hits: bool,
 ) {
     let Some(adapter) = adapter() else {
         return;
@@ -69,6 +70,7 @@ fn furnace_reflects_its_radiance(
             reflections: quality,
             reflection_roughness: 0.6,
             reflection_bounces: bounces,
+            reflection_screen_hits: screen_hits,
             ..Default::default()
         });
     let mut renderer =
@@ -168,13 +170,25 @@ fn furnace_reflects_its_radiance(
         .unwrap();
     let (sample, samples) = mean(&read_texture(&device, &queue, &signal[0]), |w| w >= 0.0);
     // Every path of a closed box of smooth walls goes on at every bounce
-    // asked for, and no stream holds more than the paths that do.
+    // asked for, and no stream holds more than the paths that do; a path
+    // whose hit the screen showed ends there, so with screen hits the first
+    // stream holds only the rest.
     let stats = renderer.frame_stats().latest();
     for bounce in 1..=3 {
         let rays = stats
             .get(&format!("rays.gi_reflections_bounce_{bounce}"))
             .unwrap_or(0);
-        if bounce <= bounces {
+        if screen_hits && bounce == 1 {
+            assert!(
+                rays > 0 && rays < samples as u64 * 3 / 4,
+                "{rays} rays of {samples} paths go on past what the screen showed"
+            );
+        } else if screen_hits {
+            assert!(
+                rays < samples as u64 * 3 / 4,
+                "bounce {bounce}: {rays} rays"
+            );
+        } else if bounce <= bounces {
             assert!(
                 rays <= samples as u64 && rays >= samples as u64 * 99 / 100,
                 "bounce {bounce}: {rays} rays of {samples} paths"
@@ -191,8 +205,8 @@ fn furnace_reflects_its_radiance(
         .sum::<f32>()
         / lit as f32;
     eprintln!(
-        "{quality:?} roughness {roughness} metallic {metallic} bounces {bounces}: samples \
-         {sample} ({samples}), filtered {value} \
+        "{quality:?} roughness {roughness} metallic {metallic} bounces {bounces} screen hits \
+         {screen_hits}: samples {sample} ({samples}), filtered {value} \
          ({lit} pixels, mean per-pixel error {error})"
     );
     assert!(
@@ -207,12 +221,12 @@ fn furnace_reflects_its_radiance(
 
 #[test]
 fn a_smooth_furnace_reflects_its_radiance() {
-    furnace_reflects_its_radiance(ReflectionQuality::Half, 0.08, 0.0, 1);
+    furnace_reflects_its_radiance(ReflectionQuality::Half, 0.08, 0.0, 1, false);
 }
 
 #[test]
 fn a_glossy_furnace_reflects_its_radiance() {
-    furnace_reflects_its_radiance(ReflectionQuality::Half, 0.35, 0.0, 1);
+    furnace_reflects_its_radiance(ReflectionQuality::Half, 0.35, 0.0, 1, false);
 }
 
 /// A metal's hit has no diffuse light: all it sends back besides what it
@@ -221,11 +235,21 @@ fn a_glossy_furnace_reflects_its_radiance() {
 #[test]
 fn a_metal_furnace_reflects_its_radiance_through_its_bounces() {
     for bounces in [0, 1, 3] {
-        furnace_reflects_its_radiance(ReflectionQuality::Half, 0.08, 1.0, bounces);
+        furnace_reflects_its_radiance(ReflectionQuality::Half, 0.08, 1.0, bounces, false);
     }
 }
 
 #[test]
 fn full_resolution_reflections_reflect_the_furnace_s_radiance() {
-    furnace_reflects_its_radiance(ReflectionQuality::Full, 0.2, 0.0, 1);
+    furnace_reflects_its_radiance(ReflectionQuality::Full, 0.2, 0.0, 1, false);
+}
+
+/// Hits the last frame showed take its lit colour: the furnace's radiance
+/// still (the walls show it, their own reflections in it), and a metal's too,
+/// with no further ray from them.
+#[test]
+fn reflections_of_what_the_screen_showed_have_its_light() {
+    for (roughness, metallic) in [(0.08, 0.0), (0.35, 0.0), (0.08, 1.0)] {
+        furnace_reflects_its_radiance(ReflectionQuality::Half, roughness, metallic, 1, true);
+    }
 }

@@ -8,6 +8,7 @@
 //!use frame_light_samples
 //!use frame_radiance_cache
 //!use frame_surface_stops
+//!use frame_history
 //!use frame_denoise_irradiance
 //!use gi_common
 //!use gi_sample
@@ -19,7 +20,9 @@
 // ask for, into the frame's denoiser's radiance signal; then the frame's
 // indirect-specular layer at every pixel.
 //
-// What a hit sends back (`reflect_segment`): the radiance cache's light on
+// What a hit sends back (`reflect_segment`): where the last frame showed that
+// surface, the lit colour it had on screen (`reflect_seen`), and the path
+// ends there. Elsewhere: the radiance cache's light on
 // the surface the ray met, as its diffuse lobe reflects it (none for a
 // metal, `gi_hit`), what it emits (its own material's), and what its
 // specular lobe reflects (the split sum, as the lighting composites a
@@ -55,6 +58,8 @@ struct ReflectFrame {
     tuning: vec4<f32>,
     forward: vec4<f32>,
     eye: vec4<f32>,
+    // The camera's view-projection (jittered).
+    view_proj: mat4x4<f32>,
 }
 
 // The surface tags are bound; the radiance read by `reflect_apply` is the
@@ -120,6 +125,16 @@ struct ReflectPath {
 @group(0) @binding(24) var<storage, read_write> radiance_cache_slots: array<RadianceCacheSlot>;
 @group(0) @binding(25) var<storage, read_write> radiance_cache_entries: array<RadianceCacheEntry>;
 @group(0) @binding(26) var<storage, read> rays_in: array<SceneRay>;
+// The last frame: its lit colour, its guides and the reprojection to it
+// (`helio_frame_api::history`); one texel of depth 0 where a frame has none.
+@group(0) @binding(28) var previous_lit: texture_2d<f32>;
+@group(0) @binding(29) var previous_depth: texture_2d<f32>;
+@group(0) @binding(30) var previous_normal: texture_2d<f32>;
+@group(0) @binding(31) var<uniform> history_reprojection: HistoryReprojection;
+
+// The share of the screen, from its border, over which a hit goes from its
+// own lighting to the screen's colour, so nothing switches at the edge.
+const REFLECT_SEEN_EDGE: f32 = 0.04;
 
 struct Receiver {
     x: vec3<f32>,
@@ -212,6 +227,36 @@ struct ReflectSegment {
     next: SceneRay,
 }
 
+// The light the surface a ray met at frame point `point` sent the camera the
+// last frame (rgb), and how far it stands for the hit (a: 0 where that frame
+// did not show it). Shown: the side the ray met faces the eye, the point was
+// inside the last frame's image and its pixels there held the same surface.
+// It is the light toward the camera, not toward the ray: exact for what
+// scatters or glows, and for a gloss the camera's glints. Reflections it held
+// come with it, so a reflection of a reflection needs no further ray.
+fn reflect_seen(point: vec3<f32>, direction: vec3<f32>, surface: SceneSurface, space: u32) -> vec4<f32> {
+    if space != reflect_frame.info.w { return vec4<f32>(0.0); }
+    let face = scene_surface_face(surface);
+    if dot(face, reflect_frame.eye.xyz - point) * dot(face, direction) >= 0.0 { return vec4<f32>(0.0); }
+    let size = vec2<f32>(textureDimensions(previous_lit));
+    let at = history_point(history_reprojection, reflect_frame.view_proj, point, size);
+    if at.depth <= 0.0 { return vec4<f32>(0.0); }
+    let uv = at.previous / size;
+    let border = min(uv, 1.0 - uv);
+    let edge = saturate(min(border.x, border.y) / REFLECT_SEEN_EDGE);
+    if edge <= 0.0 { return vec4<f32>(0.0); }
+    let n = bsdf_facing(scene_surface_unpack(surface), face, -direction).normal;
+    let taps = history_point_taps(at, n, reflect_frame.tuning.y, previous_depth, previous_normal);
+    let weight = history_taps_weight(taps);
+    if weight <= 0.0 { return vec4<f32>(0.0); }
+    var colour = vec3<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        if taps.weights[i] > 0.0 { colour += textureLoad(previous_lit, history_tap(taps, i), 0).rgb * taps.weights[i]; }
+    }
+    // Half the footprint on the surface stands for it in full.
+    return vec4<f32>(colour / weight, saturate(2.0 * weight) * edge);
+}
+
 // Row `i`'s ray `ray`, answered, of texel `texel`'s path. `more`: the path
 // has a bounce left.
 fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegment {
@@ -227,6 +272,13 @@ fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegm
     let at = point - eye;
     let footprint = scene_ray_footprint(ray, hit.t);
     let space = scene_ray_space(ray);
+    let seen = reflect_seen(point, ray.dir, surfaces[i], space);
+    if seen.a >= 1.0 {
+        out.light = seen.rgb;
+        return out;
+    }
+    // The rest of the way: the hit lit here.
+    let own = 1.0 - seen.a;
     let lit = gi_hit_light(at, ray.dir, footprint, surfaces[i], space, false, false, true, true, true);
     out.light = lit.reflected + lit.emitted;
     // What the specular lobe makes of light arriving along it (the split
@@ -236,7 +288,10 @@ fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegm
     let s = bsdf_facing(scene_surface_unpack(surfaces[i]), face, v);
     let split = bsdf_environment_split_sum(max(dot(s.normal, v), 0.0), s.roughness);
     let lobe = max(s.specular_f0 * split.x + split.y, vec3<f32>(0.0));
-    if all(lobe == vec3<f32>(0.0)) { return out; }
+    if all(lobe == vec3<f32>(0.0)) {
+        out.light = out.light * own + seen.rgb * seen.a;
+        return out;
+    }
     var share = 0.0;
     if more { share = reflect_traced_share(s.roughness); }
     if share < 1.0 {
@@ -248,6 +303,8 @@ fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegm
         out.next = reflect_ray(point, side, s, v,
             texel_sample(texel, reflect_frame.info.y, 8u + REFLECT_BOUNCE), footprint, scene_ray_spread(ray), space);
     }
+    out.light = out.light * own + seen.rgb * seen.a;
+    out.throughput *= own;
     return out;
 }
 

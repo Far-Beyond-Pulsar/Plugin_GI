@@ -165,6 +165,9 @@ pub struct GiSettings {
     /// The rays a reflection's path goes on with after the pixel's own, from
     /// surfaces smooth enough to trace (0 to [`MAX_REFLECTION_BOUNCES`]).
     pub reflection_bounces: u32,
+    /// Whether a reflection ray's hit that the last frame showed takes that
+    /// pixel's lit colour (README.md, "Reflections").
+    pub reflection_screen_hits: bool,
 }
 
 impl Default for GiSettings {
@@ -180,6 +183,7 @@ impl Default for GiSettings {
             reflections: ReflectionQuality::DEFAULT,
             reflection_roughness: DEFAULT_REFLECTION_ROUGHNESS,
             reflection_bounces: DEFAULT_REFLECTION_BOUNCES,
+            reflection_screen_hits: true,
         }
     }
 }
@@ -191,6 +195,7 @@ impl GiSettings {
             block,
             max_roughness: self.reflection_roughness.clamp(0.1, 1.0),
             bounces: self.reflection_bounces.min(MAX_REFLECTION_BOUNCES),
+            screen_hits: self.reflection_screen_hits,
         })
     }
 
@@ -316,6 +321,16 @@ pub static GI: Group = Group {
              they show what they reflect; past the last, they take the GI probes' light. Each \
              costs up to another ray a traced pixel",
         ),
+        toggle(
+            "reflection_screen_hits",
+            "Reflect On-Screen Surfaces",
+            "Reflections",
+            true,
+            "A reflection of a surface the screen showed takes its lit colour from the last \
+             frame: as sharp and as fully lit as on screen, reflections and glow in it included, \
+             and cheaper than lighting the hit. Its glints are the ones the camera saw. Off, \
+             every hit is lit from the radiance cache",
+        ),
     ],
 };
 
@@ -364,6 +379,7 @@ impl GiSettings {
             }
             "reflection_max_roughness" => self.reflection_roughness = number() as f32,
             "reflection_bounces" => self.reflection_bounces = number() as u32,
+            "reflection_screen_hits" => self.reflection_screen_hits = flag(),
             other => panic!("gi has no setting `{other}`"),
         }
     }
