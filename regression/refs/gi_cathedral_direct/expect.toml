@@ -2,55 +2,55 @@
 # tolerance = max(3 x noise, the value's resolution); noise = the largest
 # leave-one-out deviation over the bless runs; `report` values are this machine's only.
 case = "gi_cathedral_direct"
-build = "Build: w4 450bfc084 +changes; plugins/vendor/meshes f7a7e83 +changes; plugins/vendor/gi bfabf20 +changes. Submodules off their pins: crates/renderer/helio, plugins/vendor/voxel"
+build = "Build: w1 d67457259 +changes; plugins/vendor/lights d105794 +changes; plugins/vendor/meshes aba4f2d; plugins/vendor/gi 7b23b2d +changes"
 runs = 3
 
 [[value]]
 name = "direct_pt.ratio"
 check = "near"
-reference = 1.010527712047459
-noise = 0.0
+reference = 1.1145801325001805
+noise = 0.0000000000000002220446049250313
 tolerance = 0.002
 runs = [
-    1.010527712047459,
-    1.010527712047459,
-    1.010527712047459,
+    1.1145801325001805,
+    1.1145801325001805,
+    1.1145801325001805,
 ]
 
 [[value]]
 name = "direct_pt.mre"
 check = "near"
-reference = 0.023265511556084487
+reference = 0.040459718718774434
 noise = 0.0
 tolerance = 0.002
 runs = [
-    0.023265511556084487,
-    0.023265511556084487,
-    0.023265511556084487,
+    0.040459718718774434,
+    0.040459718718774434,
+    0.040459718718774434,
 ]
 
 [[value]]
 name = "gpu_graphics_ms"
 check = "report"
-reference = 12.0293
-noise = 0.38760000000000083
-tolerance = 3.007325
+reference = 11.453800000000001
+noise = 0.041999999999999815
+tolerance = 2.8634500000000003
 runs = [
-    12.1836,
-    12.1334,
-    11.7709,
+    11.4258,
+    11.4688,
+    11.4668,
 ]
 
 [[value]]
 name = "deferred_light_ms"
 check = "report"
-reference = 1.1493
-noise = 0.0020999999999999908
-tolerance = 0.287325
+reference = nan
+noise = 0.0
+tolerance = 0.0
 runs = [
-    1.15,
-    1.15,
-    1.1479,
+    nan,
+    nan,
+    nan,
 ]
 
 [[value]]

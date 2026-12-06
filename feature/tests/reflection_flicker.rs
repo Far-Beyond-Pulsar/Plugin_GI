@@ -160,7 +160,7 @@ fn burst(roughness: f32) -> Option<[(f32, f32); 2]> {
         rays.publish(&mut renderer);
         renderer.render(&camera, &target).unwrap();
         let Some(textures) = renderer
-            .find_pass::<RadianceDenoisePass>()
+            .find_pass_matching::<RadianceDenoisePass>(|p| p.signal().name == "gi_reflections")
             .and_then(RadianceDenoisePass::textures)
         else {
             continue;

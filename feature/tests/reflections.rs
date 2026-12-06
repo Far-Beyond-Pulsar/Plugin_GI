@@ -119,13 +119,13 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
         rays.publish(&mut renderer);
         renderer.render(&camera, &target).unwrap();
         let Some([_, _]) = renderer
-            .find_pass::<RadianceDenoisePass>()
+            .find_pass_matching::<RadianceDenoisePass>(|p| p.signal().name == "gi_reflections")
             .and_then(RadianceDenoisePass::textures)
         else {
             continue;
         };
         let denoised = renderer
-            .find_pass::<RadianceDenoisePass>()
+            .find_pass_matching::<RadianceDenoisePass>(|p| p.signal().name == "gi_reflections")
             .and_then(RadianceDenoisePass::textures)
             .unwrap();
         let (value, lit) = mean(&read_texture(&device, &queue, &denoised[0]), |w| w > 0.0);
@@ -145,7 +145,7 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
     }
 
     let denoised = renderer
-        .find_pass::<RadianceDenoisePass>()
+        .find_pass_matching::<RadianceDenoisePass>(|p| p.signal().name == "gi_reflections")
         .and_then(RadianceDenoisePass::textures)
         .unwrap();
     let filtered = read_texture(&device, &queue, &denoised[0]);
