@@ -250,6 +250,7 @@ impl GiLightPass {
                 pdf_batch.header,
                 pdf_batch.queries,
                 pdf_batch.densities,
+                pdf_batch.radiances,
             ]),
             rays,
             batch,
@@ -425,6 +426,7 @@ impl GiShadowPass {
             storage(15, true),
             storage(16, false),
             storage(27, true),
+            storage(28, true),
         ];
         entries.extend(cache_entries());
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -450,6 +452,7 @@ impl GiShadowPass {
             rays.hits,
             batch.samples,
             pdf_batch.densities,
+            pdf_batch.radiances,
             radiance_cache::FRAME,
             radiance_cache::ENTRIES,
             CACHE_PLAN,
@@ -513,6 +516,7 @@ impl RenderPass for GiShadowPass {
             Some(surfaces),
             Some(samples),
             Some(densities),
+            Some(radiances),
             Some(cache_frame),
             Some(slots),
             Some(entries),
@@ -528,6 +532,7 @@ impl RenderPass for GiShadowPass {
             self.rays.surfaces.and_then(binding),
             binding(self.batch.samples),
             binding(self.pdf_batch.densities),
+            binding(self.pdf_batch.radiances),
             binding(radiance_cache::FRAME),
             binding(radiance_cache::SLOTS),
             binding(radiance_cache::ENTRIES),
@@ -555,6 +560,7 @@ impl RenderPass for GiShadowPass {
                     entry(15, samples),
                     entry(16, &self.stats),
                     entry(27, densities),
+                    entry(28, radiances),
                     entry(17, cache_frame),
                     entry(18, slots),
                     entry(19, entries),

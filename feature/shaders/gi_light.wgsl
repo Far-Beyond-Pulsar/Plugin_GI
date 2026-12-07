@@ -89,6 +89,7 @@
 @group(0) @binding(25) var<storage, read_write> pdf_header: array<atomic<u32>, 4>;
 @group(0) @binding(26) var<storage, read_write> pdf_queries: array<LightPdfQuery>;
 @group(0) @binding(27) var<storage, read> densities: array<f32>;
+@group(0) @binding(28) var<storage, read> radiances: array<vec4<f32>>;
 
 override GI_SHADOW_STAT: u32 = 0u;
 // Whether the probes claim and mark the cells their hits read: where there
@@ -354,11 +355,14 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
         if !probe {
             cell_normal = scene_unpack_unit(radiance_cache_entries[cache_list[r / CACHE_RAYS]].normal);
             // Its hit on a light the cell's sample may draw: the hit's
-            // emission is the cell's direct light, by its share.
+            // emission is the cell's direct light, by its share (taking the
+            // sampler's linear `f32` radiance directly when owned).
             let drawn = densities[r];
+            let rad_ans = radiances[r];
             if drawn > 0.0 {
                 let w = light_mis_balance(max(dot(cell_normal, ray.dir), 0.0) / BSDF_PI, drawn);
-                cell.emitted = scene_pack_radiance(scene_unpack_radiance(pending.rest) * w);
+                let emitted = select(scene_unpack_radiance(pending.rest), rad_ans.xyz, rad_ans.w > 0.0);
+                cell.emitted = scene_pack_radiance(emitted * w);
                 pending.rest = 0u;
             }
         }
