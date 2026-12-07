@@ -44,7 +44,7 @@
 // - `reflect_apply` (a pixel): the layer. Smooth surfaces take the filtered
 //   rays; toward the traced limit and past it, the probes' light along the
 //   lobe's dominant direction takes over (a wide lobe sees what a probe
-//   holds; Lumen's rough reflections reuse its diffuse gather alike). So a
+//   holds; a rough reflection reuses the diffuse gather alike). So a
 //   rough metal is never left with no indirect light.
 
 struct ReflectFrame {
@@ -286,8 +286,7 @@ fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegm
     let face = scene_surface_face(surfaces[i]);
     let v = -ray.dir;
     let s = bsdf_facing(scene_surface_unpack(surfaces[i]), face, v);
-    let split = bsdf_environment_split_sum(max(dot(s.normal, v), 0.0), s.roughness);
-    let lobe = max(s.specular_f0 * split.x + split.y, vec3<f32>(0.0));
+    let lobe = max(bsdf_environment_lobe(max(dot(s.normal, v), 0.0), s.roughness, s.specular_f0), vec3<f32>(0.0));
     if all(lobe == vec3<f32>(0.0)) {
         out.light = out.light * own + seen.rgb * seen.a;
         return out;

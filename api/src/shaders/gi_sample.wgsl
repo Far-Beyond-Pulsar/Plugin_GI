@@ -36,9 +36,34 @@ fn gi_probe_moments(index: u32, d: vec3<f32>) -> vec2<f32> {
     return mix(mix(m00, m10, w.x), mix(m01, m11, w.x), w.y);
 }
 
-// Level `level`'s irradiance / pi at eye-relative point `p` with normal `n`,
-// and the weight the probes found (0: none usable).
-fn gi_level_irradiance(level: u32, p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
+// The share of a point's probe weight (position and facing alone, before
+// visibility) that the visible probes must hold for the level to stand for
+// the point. Under it the point is hidden from most of the probes around it
+// (a contact, a corner, a thin wall with the lit side's probes behind it):
+// the few that survive are the ones the visibility test failed to reject, and
+// normalising by their tiny weight would hand the point their light in full.
+const GI_LEVEL_MIN_VISIBLE: f32 = 0.1;
+
+// A level's probes at a point: their irradiance / pi (rgb), how far they hold
+// the point (a: 1 where the probes that see it carry at least
+// `GI_LEVEL_MIN_VISIBLE` of the weight their positions give, falling to 0 as
+// they carry less), and whether the level has any active probe around the
+// point (a level without one says nothing about the point; a level with some
+// that all hide it says the point is hidden).
+struct GiLevelSample {
+    irradiance: vec4<f32>,
+    covered: bool,
+}
+
+// Level `level`'s probes at eye-relative point `p` with normal `n`.
+fn gi_level_irradiance(level: u32, p: vec3<f32>, n: vec3<f32>) -> GiLevelSample {
+    return gi_level_irradiance_with(level, p, n, true);
+}
+
+// `gi_level_irradiance`, with the probes' visibility of the point (their
+// distance moments) counted or not: without it every active probe around the
+// point holds it by its position and facing alone.
+fn gi_level_irradiance_with(level: u32, p: vec3<f32>, n: vec3<f32>, visibility: bool) -> GiLevelSample {
     let grid = frame_gi.levels[level];
     let spacing = grid.origin.w;
     // Off the surface by a fifth of the spacing (along its normal), so the
@@ -49,6 +74,7 @@ fn gi_level_irradiance(level: u32, p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     let f = clamp(local - vec3<f32>(first), vec3<f32>(0.0), vec3<f32>(1.0));
     var sum = vec3<f32>(0.0);
     var weights = 0.0;
+    var placed = 0.0;
     for (var c = 0u; c < 8u; c++) {
         let o = vec3<u32>(c & 1u, (c >> 1u) & 1u, c >> 2u);
         let index = gi_probe_index(level, first + o);
@@ -63,10 +89,11 @@ fn gi_level_irradiance(level: u32, p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
         // Facing: probes behind the surface count less (smoothly).
         let facing = (dot(-dir, n) + 1.0) * 0.5;
         w *= facing * facing + 0.2;
+        placed += w;
         // Visibility (Chebyshev): a point farther than the probe's rays
         // reached toward it is likely behind something.
         let m = gi_probe_moments(index, dir);
-        if distance > m.x {
+        if visibility && distance > m.x {
             let variance = abs(m.y - m.x * m.x);
             let delta = distance - m.x;
             let chebyshev = variance / (variance + delta * delta);
@@ -76,32 +103,45 @@ fn gi_level_irradiance(level: u32, p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
         sum += gi_probe_irradiance(index, n) * w;
         weights += w;
     }
-    if weights <= 1e-5 { return vec4<f32>(0.0); }
-    return vec4<f32>(sum / weights, 1.0);
+    if placed <= 1e-5 { return GiLevelSample(vec4<f32>(0.0), false); }
+    if weights <= 1e-5 { return GiLevelSample(vec4<f32>(0.0), true); }
+    let held = select(1.0, saturate(weights / (GI_LEVEL_MIN_VISIBLE * placed)), visibility);
+    return GiLevelSample(vec4<f32>(sum / weights, held), true);
 }
 
 // Irradiance / pi at eye-relative point `p` with normal `n` (rgb), and how
-// much the probes hold it (a: 1 inside the clipmap, falling to 0 at its
-// outer edge).
+// much the probes hold it (a: 1 where the clipmap holds the point, falling to
+// 0 toward its outer edge, and where the point is hidden from the probes
+// around it: the lighting then takes the sky's ambient for the rest). The
+// finest level with an active probe around the point answers for it: a point
+// that level's probes hide (a crease, the foot of a wall) is hidden, and is
+// not handed to a coarser level, whose probes lie across the same wall and
+// see the lit side of it. Toward a grid's edge the next level takes over by
+// the share the edge leaves.
 fn gi_irradiance(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
-    for (var level = 0u; level < GI_LEVELS; level++) {
+    return gi_irradiance_with(p, n, true);
+}
+
+// `gi_irradiance` with the probes' visibility counted or not (see
+// `gi_level_irradiance_with`).
+fn gi_irradiance_with(p: vec3<f32>, n: vec3<f32>, visibility: bool) -> vec4<f32> {
+    var sum = vec3<f32>(0.0);
+    var held = 0.0;
+    var left = 1.0;
+    for (var level = 0u; level < GI_LEVELS && left > 1e-3; level++) {
         let grid = frame_gi.levels[level];
         let local = (p - grid.origin.xyz) / grid.origin.w;
         // Probes from one in, so all 8 around the point are in the grid.
         let edge = min(min(local.x, local.y), min(local.z, min(min(f32(GI_SIDE) - 2.0 - local.x, f32(GI_SIDE) - 2.0 - local.y), f32(GI_SIDE) - 2.0 - local.z))) - 1.0;
         if edge < 0.0 { continue; }
-        let here = gi_level_irradiance(level, p, n);
-        // Near the grid's edge, into the next level's.
-        let keep = clamp(edge / 2.0, 0.0, 1.0);
-        if keep >= 1.0 || here.w == 0.0 {
-            if here.w > 0.0 { return here; }
-            continue;
-        }
-        if level + 1u < GI_LEVELS {
-            let next = gi_level_irradiance(level + 1u, p, n);
-            if next.w > 0.0 { return vec4<f32>(mix(next.rgb, here.rgb, keep), 1.0); }
-        }
-        return vec4<f32>(here.rgb, keep);
+        let here = gi_level_irradiance_with(level, p, n, visibility);
+        if !here.covered { continue; }
+        let share = left * clamp(edge / 2.0, 0.0, 1.0);
+        let take = share * here.irradiance.w;
+        sum += here.irradiance.rgb * take;
+        held += take;
+        left -= share;
     }
-    return vec4<f32>(0.0);
+    if held <= 1e-3 { return vec4<f32>(0.0); }
+    return vec4<f32>(sum / held, held);
 }
