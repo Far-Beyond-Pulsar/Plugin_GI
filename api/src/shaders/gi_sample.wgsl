@@ -44,6 +44,13 @@ fn gi_probe_moments(index: u32, d: vec3<f32>) -> vec2<f32> {
 // normalising by their tiny weight would hand the point their light in full.
 const GI_LEVEL_MIN_VISIBLE: f32 = 0.1;
 
+// The same share for the coarser levels (1 and up). Their probes are far apart,
+// so a hidden point is rarely hidden from all of them and the survivors that the
+// visibility test lets through carry the lit side's light into the room. A larger
+// value hands such points to the level that can say they are hidden. Equal to
+// `GI_LEVEL_MIN_VISIBLE` the behaviour is unchanged (the default).
+const GI_COARSE_MIN_VISIBLE: f32 = 0.1;
+
 // A level's probes at a point: their irradiance / pi (rgb), how far they hold
 // the point (a: 1 where the probes that see it carry at least
 // `GI_LEVEL_MIN_VISIBLE` of the weight their positions give, falling to 0 as
@@ -105,7 +112,7 @@ fn gi_level_irradiance_with(level: u32, p: vec3<f32>, n: vec3<f32>, visibility: 
     }
     if placed <= 1e-5 { return GiLevelSample(vec4<f32>(0.0), false); }
     if weights <= 1e-5 { return GiLevelSample(vec4<f32>(0.0), true); }
-    let held = select(1.0, saturate(weights / (GI_LEVEL_MIN_VISIBLE * placed)), visibility);
+    let held = select(1.0, saturate(weights / (select(GI_LEVEL_MIN_VISIBLE, GI_COARSE_MIN_VISIBLE, level > 0u) * placed)), visibility);
     return GiLevelSample(vec4<f32>(sum / weights, held), true);
 }
 
