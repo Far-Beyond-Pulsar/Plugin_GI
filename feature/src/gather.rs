@@ -857,7 +857,12 @@ pub(crate) fn grow(
 ) {
     if slot.as_ref().is_none_or(|(_, b)| *b < bytes) {
         *slot = Some((
-            buffer(device, label, bytes.max(16), wgpu::BufferUsages::STORAGE),
+            buffer(
+                device,
+                label,
+                bytes.max(16),
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            ),
             bytes,
         ));
     }

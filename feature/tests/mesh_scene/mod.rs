@@ -195,11 +195,17 @@ pub fn room_at(world: &mut pulsar_scenedb::World, offset: Vec3) -> pulsar_scened
 /// `albedo` glowing with radiance `glow` from every face, and nothing else:
 /// a furnace, whose radiance everywhere is `glow / (1 - albedo)`.
 pub fn furnace(world: &mut pulsar_scenedb::World, albedo: f32, glow: f32) {
-    furnace_of(world, albedo, glow, 0.8);
+    furnace_of(world, albedo, glow, 0.8, 0.0);
 }
 
-/// [`furnace`] with walls of roughness `roughness`.
-pub fn furnace_of(world: &mut pulsar_scenedb::World, albedo: f32, glow: f32, roughness: f32) {
+/// [`furnace`] with walls of roughness `roughness` and metalness `metallic`.
+pub fn furnace_of(
+    world: &mut pulsar_scenedb::World,
+    albedo: f32,
+    glow: f32,
+    roughness: f32,
+    metallic: f32,
+) {
     let c = [albedo; 3];
     for (centre, half) in [
         (Vec3::new(0.0, -0.25, 0.0), Vec3::new(5.5, 0.25, 5.5)),
@@ -209,7 +215,7 @@ pub fn furnace_of(world: &mut pulsar_scenedb::World, albedo: f32, glow: f32, rou
         (Vec3::new(0.0, 2.5, -5.25), Vec3::new(5.0, 2.5, 0.25)),
         (Vec3::new(0.0, 2.5, 5.25), Vec3::new(5.0, 2.5, 0.25)),
     ] {
-        spawn_surface_box(world, centre, half, c, glow, roughness, 0.0);
+        spawn_surface_box(world, centre, half, c, glow, roughness, metallic);
     }
 }
 

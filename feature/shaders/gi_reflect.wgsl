@@ -8,6 +8,7 @@
 //!use frame_light_samples
 //!use frame_radiance_cache
 //!use frame_surface_stops
+//!use frame_history
 //!use frame_denoise_irradiance
 //!use gi_common
 //!use gi_sample
@@ -15,21 +16,36 @@
 //!use gi_rays
 //!use gi_hit
 // Traced reflections (README.md, "Reflections"): a ray a block of internal
-// pixels along a direction drawn from the pixel's specular lobe, its hit lit
-// as GI lights a hit (`gi_hit`: the radiance cache's direct and indirect
-// light on the surface the ray met, and what it emits, evaluated by its own
-// material), into the frame's denoiser's radiance signal; then the frame's
+// pixels along a direction drawn from the pixel's specular lobe,
+// followed from smooth surface to smooth surface for the bounces the settings
+// ask for, into the frame's denoiser's radiance signal; then the frame's
 // indirect-specular layer at every pixel.
+//
+// What a hit sends back (`reflect_segment`): where the last frame showed that
+// surface, the lit colour it had on screen (`reflect_seen`), and the path
+// ends there. Elsewhere: the radiance cache's light on
+// the surface the ray met, as its diffuse lobe reflects it (none for a
+// metal, `gi_hit`), what it emits (its own material's), and what its
+// specular lobe reflects (the split sum, as the lighting composites a
+// pixel's): of a further ray's light while the surface is smooth and the
+// path has bounces left, of the probes' along the lobe where it is rough or
+// the path ends.
 //
 // - `reflect_rays` (a texel): its traced pixel's ray into the stream
 //   `gi_reflections`: a visible normal of the pixel's GGX lobe (Dupuy and
 //   Benyoub 2023), the view mirrored about it. No ray for the sky, a pixel a
 //   remap drew, or a surface rougher than the traced limit.
-// - `reflect_light` (a texel): what the ray met, as the denoiser's samples.
+// - `reflect_bounce` (a ray, once a bounce): what bounce `REFLECT_BOUNCE`'s
+//   ray met, into its texel's path, and the next bounce's ray. The next
+//   stream holds the paths that go on and nothing else, packed, each row's
+//   texel beside it (as a wavefront tracer's queues: Laine et al., HPG 2013);
+//   `reflect_finish` writes its header.
+// - `reflect_last` (a ray): what the last stream's ray met, into its path.
+// - `reflect_light` (a texel): the path, as the denoiser's samples.
 // - `reflect_apply` (a pixel): the layer. Smooth surfaces take the filtered
 //   rays; toward the traced limit and past it, the probes' light along the
 //   lobe's dominant direction takes over (a wide lobe sees what a probe
-//   holds; Lumen's rough reflections reuse its diffuse gather alike). So a
+//   holds; a rough reflection reuses the diffuse gather alike). So a
 //   rough metal is never left with no indirect light.
 
 struct ReflectFrame {
@@ -43,6 +59,8 @@ struct ReflectFrame {
     tuning: vec4<f32>,
     forward: vec4<f32>,
     eye: vec4<f32>,
+    // The camera's view-projection (jittered).
+    view_proj: mat4x4<f32>,
 }
 
 // The surface tags are bound; the radiance read by `reflect_apply` is the
@@ -56,14 +74,36 @@ const REFLECT_BLEND_FROM: f32 = 0.75;
 const REFLECT_SPREAD_LIMIT: f32 = 0.45;
 const REFLECT_NONE: u32 = 0xffffffffu;
 
-struct ReflectHitLight {
-    // rgb: non-sampled radiance (or miss/sky/inside); w: hit distance (`>= 0`, or `-1` no sample).
-    rest: vec4<f32>,
-    // Direct light from the reflection hit's own light sample before shadow occlusion.
+struct ReflectOwnHit {
+    // xyz: hit point (frame space); w: ray footprint at the hit.
+    point_footprint: vec4<f32>,
+    // xyz: incoming ray direction; w: bitcast<u32>(scene_hit_origin(hit)).
+    dir_origin: vec4<f32>,
+    // rgb: path throughput * own_scale before direct light; w: traced_spec_share.
     direct: vec4<f32>,
-    // x: light sample row (`reflect_light` -> `reflect_shadow`) or shadow ray row
-    // (`reflect_shadow` -> `reflect_resolve`), `REFLECT_NONE` if none; y: `GI_SIDE_*`.
+    // x: texel, y: sides | (space << 16u), z: shadow ray row (`REFLECT_NONE` if none),
+    // w: next node in the texel's `hit_head` list.
     links: vec4<u32>,
+    surface: SceneSurface,
+}
+
+// The bounce whose rays a pipeline reads: 0 the pixels' own ray, a row a
+// texel; then each ray a path goes on with, a row a path that does.
+override REFLECT_BOUNCE: u32 = 0u;
+// The frame statistic counting the rays of the stream `reflect_finish` closes.
+override REFLECT_STAT: u32 = 0u;
+
+// A texel's path between its bounces, 32 bytes.
+struct ReflectPath {
+    // What reaches the pixel of the rays read so far.
+    radiance: vec3<f32>,
+    // The pixel's own ray's hit distance (65504: the sky); below zero: no
+    // sample.
+    distance: f32,
+    // The share of the next ray's light that reaches the pixel.
+    throughput: vec3<f32>,
+    // The pixel's own ray's direction (`scene_pack_unit`).
+    direction: u32,
 }
 
 @group(0) @binding(0) var<uniform> reflect_frame: ReflectFrame;
@@ -74,7 +114,15 @@ struct ReflectHitLight {
 @group(0) @binding(5) var gbuf_orm: texture_2d<f32>;
 @group(0) @binding(6) var layer_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(7) var<storage, read_write> rays: array<SceneRay>;
-@group(0) @binding(8) var<storage, read_write> ray_origins: array<u32>;
+@group(0) @binding(8) var<storage, read_write> paths: array<ReflectPath>;
+// A packed stream's rows: their count, then each row's texel. `rows_out` the
+// stream being written, `rows_in` the one read (unused at bounce 0).
+@group(0) @binding(9) var<storage, read_write> rows_out: array<atomic<u32>>;
+@group(0) @binding(10) var<storage, read> rows_in: array<u32>;
+// The header of the stream `rows_out` packs (`RayStreamHeader`'s words), and
+// the frame's statistics.
+@group(0) @binding(14) var<storage, read_write> header_out: array<u32, 4>;
+@group(0) @binding(27) var<storage, read_write> frame_stats: array<atomic<u32>>;
 @group(0) @binding(11) var<storage, read> hits: array<SceneHit>;
 @group(0) @binding(12) var<storage, read> surfaces: array<SceneSurface>;
 @group(0) @binding(13) var reflected: texture_2d<f32>;
@@ -92,14 +140,26 @@ struct ReflectHitLight {
 @group(0) @binding(24) var<storage, read_write> radiance_cache_slots: array<RadianceCacheSlot>;
 @group(0) @binding(25) var<storage, read_write> radiance_cache_entries: array<RadianceCacheEntry>;
 @group(0) @binding(26) var<storage, read> rays_in: array<SceneRay>;
-@group(0) @binding(27) var<storage, read_write> light_header: array<atomic<u32>, 4>;
-@group(0) @binding(28) var<storage, read_write> light_queries: array<LightQuery>;
-@group(0) @binding(29) var<storage, read> light_samples: array<LightSample>;
-@group(0) @binding(30) var<storage, read_write> hit_light: array<ReflectHitLight>;
-@group(0) @binding(31) var<storage, read_write> shadow_rays: array<SceneRay>;
-@group(0) @binding(32) var<storage, read_write> shadow_hits: array<SceneHit>;
-@group(0) @binding(33) var<storage, read_write> shadow_header: array<atomic<u32>, 4>;
-@group(0) @binding(34) var<storage, read> shadow_answers: array<SceneHit>;
+// The last frame: its lit colour, its guides and the reprojection to it
+// (`helio_frame_api::history`); one texel of depth 0 where a frame has none.
+@group(0) @binding(28) var previous_lit: texture_2d<f32>;
+@group(0) @binding(29) var previous_depth: texture_2d<f32>;
+@group(0) @binding(30) var previous_normal: texture_2d<f32>;
+@group(0) @binding(31) var<uniform> history_reprojection: HistoryReprojection;
+@group(0) @binding(32) var<storage, read_write> ray_origins: array<u32>;
+@group(0) @binding(33) var<storage, read_write> light_header: array<atomic<u32>, 4>;
+@group(0) @binding(34) var<storage, read_write> light_queries: array<LightQuery>;
+@group(0) @binding(35) var<storage, read> light_samples: array<LightSample>;
+@group(0) @binding(36) var<storage, read_write> hit_light: array<ReflectOwnHit>;
+@group(0) @binding(37) var<storage, read_write> shadow_rays: array<SceneRay>;
+@group(0) @binding(38) var<storage, read_write> shadow_hits: array<SceneHit>;
+@group(0) @binding(40) var<storage, read_write> shadow_header: array<atomic<u32>, 4>;
+@group(0) @binding(41) var<storage, read> shadow_answers: array<SceneHit>;
+@group(0) @binding(42) var<storage, read_write> hit_head: array<atomic<u32>>;
+
+// The share of the screen, from its border, over which a hit goes from its
+// own lighting to the screen's colour, so nothing switches at the edge.
+const REFLECT_SEEN_EDGE: f32 = 0.04;
 
 struct Receiver {
     x: vec3<f32>,
@@ -125,6 +185,46 @@ fn receiver(p: vec2<i32>) -> Receiver {
     return r;
 }
 
+// The share of a surface of `roughness`'s specular light a traced ray gives;
+// the probes give the rest.
+fn reflect_traced_share(roughness: f32) -> f32 {
+    let limit = reflect_frame.tuning.x;
+    return 1.0 - smoothstep(limit * REFLECT_BLEND_FROM, limit, roughness);
+}
+
+// The probes' light along the dominant direction of the specular lobe of a
+// surface of normal `n` seen from `v`, at eye-relative `at`. The direction
+// leans toward the normal as the lobe widens (Lagarde and de Rousiers,
+// "Moving Frostbite to PBR").
+fn reflect_probes(at: vec3<f32>, v: vec3<f32>, n: vec3<f32>, roughness: f32) -> vec4<f32> {
+    let dominant = normalize(mix(reflect(-v, n), n, roughness * roughness));
+    return gi_irradiance(at, dominant);
+}
+
+// A reflection ray off surface `s` at frame point `x` seen from `v`, started
+// off the surface along `off`: the view mirrored about a visible normal of its
+// lobe drawn by `u`, a cone `width` wide there that spreads by what the lobe
+// adds to `spread`, in coordinate space `space`.
+fn reflect_ray(x: vec3<f32>, off: vec3<f32>, s: SurfaceData, v: vec3<f32>, u: vec2<f32>, width: f32, spread: f32, space: u32) -> SceneRay {
+    let frame = bsdf_frame(s);
+    let local = bsdf_local_view(frame, v);
+    let alpha = bsdf_alphas(s);
+    let h = bsdf_sample_visible_normal(local, alpha, u);
+    var wi = reflect(-local, h);
+    // A microfacet that turns the ray under the surface carries no light:
+    // the mirror's direction stands for it.
+    if wi.z <= 1e-3 { wi = reflect(-local, vec3<f32>(0.0, 0.0, 1.0)); }
+    let direction = normalize(bsdf_to_world(frame, wi));
+    let cone = scene_cone_in_space(
+        scene_ray_cone(width, min(spread + max(alpha.x, alpha.y), REFLECT_SPREAD_LIMIT), RAY_MASK_ALL),
+        space);
+    return SceneRay(x + off * scene_surface_offset(x, width), GI_RAY_REACH, direction, cone);
+}
+
+fn reflect_no_ray() -> SceneRay {
+    return SceneRay(vec3<f32>(0.0), 0.0, vec3<f32>(0.0, 1.0, 0.0), 0u);
+}
+
 @compute @workgroup_size(8, 8)
 fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>) {
     let traced = reflect_frame.size.zw;
@@ -132,90 +232,26 @@ fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.y * traced.x + id.x;
     let side = reflect_frame.info.x;
     let p = vec2<i32>(denoise_traced_pixel(id.xy, reflect_frame.info.y, side, reflect_frame.size.xy));
-    var ray = SceneRay(vec3<f32>(0.0), 0.0, vec3<f32>(0.0, 1.0, 0.0), 0u);
+    var ray = reflect_no_ray();
     var origin = 0u;
     let r = receiver(p);
     if r.valid && r.roughness < reflect_frame.tuning.x {
         let v = normalize(reflect_frame.eye.xyz - r.x);
-        let s = surface_data(vec3<f32>(1.0), r.n, r.roughness, 0.0, vec3<f32>(0.0));
-        let frame = bsdf_frame(s);
-        let local = bsdf_local_view(frame, v);
-        let alpha = bsdf_alphas(s);
-        let h = bsdf_sample_visible_normal(local, alpha, texel_sample(i, reflect_frame.info.y, 7u));
-        var wi = reflect(-local, h);
-        // A microfacet that turns the ray under the surface carries no
-        // light: the mirror's direction stands for it.
-        if wi.z <= 1e-3 { wi = reflect(-local, vec3<f32>(0.0, 0.0, 1.0)); }
-        let direction = normalize(bsdf_to_world(frame, wi));
         let pixel = reflect_frame.tuning.y * max(dot(r.x - reflect_frame.eye.xyz, reflect_frame.forward.xyz), 0.0);
-        let width = f32(side) * pixel;
-        let cone = scene_cone_in_space(
-            scene_ray_cone(width, min(alpha.x, REFLECT_SPREAD_LIMIT), RAY_MASK_ALL),
-            reflect_frame.info.w);
-        ray = SceneRay(r.x + r.n * scene_surface_offset(r.x, width), GI_RAY_REACH, direction, cone);
+        ray = reflect_ray(r.x, r.n, surface_data(vec3<f32>(1.0), r.n, r.roughness, 0.0, vec3<f32>(0.0)), v,
+            texel_sample(i, reflect_frame.info.y, 7u), f32(side) * pixel, 0.0, reflect_frame.info.w);
         origin = SCENE_ORIGIN_SURFACE;
     }
     rays[i] = ray;
     ray_origins[i] = origin;
+    atomicStore(&hit_head[i], REFLECT_NONE);
 }
 
 var<workgroup> w_rows: atomic<u32>;
 var<workgroup> w_base: u32;
 
-@compute @workgroup_size(RAY_STREAM_GROUP)
-fn reflect_light(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    if li == 0u { atomicStore(&w_rows, 0u); }
-    workgroupBarrier();
-    let traced = reflect_frame.size.zw;
-    let n = traced.x * traced.y;
-    let i = ray_stream_row(id);
-    // No sample: no ray, or a tracer that could not answer for geometry it
-    // knows (its misses would show the sky through it).
-    var hl = ReflectHitLight(vec4<f32>(0.0, 0.0, 0.0, -1.0), vec4<f32>(0.0), vec4<u32>(REFLECT_NONE, 0u, 0u, 0u));
-    var query: LightQuery;
-    var want = false;
-    if i < n {
-        let ray = rays_in[i];
-        if ray.t_max > 0.0 && reflect_answer.x != 0u {
-            let hit = hits[i];
-            let eye = gi_trace.eye.xyz;
-            if hit.t <= 0.0 {
-                hl.rest = vec4<f32>(gi_sky_radiance((ray.origin - eye) * 0.001, ray.dir), 65504.0);
-            } else if scene_hit_inside(hit) {
-                hl.rest = vec4<f32>(0.0, 0.0, 0.0, min(hit.t, 65000.0));
-            } else {
-                let point = ray.origin + ray.dir * hit.t;
-                let footprint = scene_ray_footprint(ray, hit.t);
-                let space = scene_ray_space(ray);
-                let surface = surfaces[i];
-                let lit = gi_hit_light(point - eye, ray.dir, footprint, surface, space, false, true, true, true);
-                hl.rest = vec4<f32>(lit.reflected + lit.emitted, min(hit.t, 65000.0));
-                if lit.own != 0u {
-                    let s = bsdf_facing(scene_surface_unpack(surface), scene_surface_face(surface), -ray.dir);
-                    let both = (lit.own & GI_SIDE_FAR) != 0u && any(surface_transmission(s) > vec3<f32>(0.0));
-                    let seed = frame_hash(i ^ (reflect_frame.info.y * 0x9e3779b9u));
-                    let u = texel_sample(i, reflect_frame.info.y, 8u);
-                    query = light_query_point(point, footprint, s.normal, both, u, seed, space);
-                    hl.links.y = lit.own;
-                    want = true;
-                }
-            }
-        }
-    }
-    var slot = 0u;
-    if want { slot = atomicAdd(&w_rows, 1u); }
-    workgroupBarrier();
-    if li == 0u {
-        let here = atomicLoad(&w_rows);
-        w_base = select(0u, atomicAdd(&light_header[3], here), here > 0u);
-    }
-    workgroupBarrier();
-    if want {
-        hl.links.x = w_base + slot;
-        light_queries[hl.links.x] = query;
-    }
-    if i < n { hit_light[i] = hl; }
-}
+// `reflect_light` was unified into `reflect_last` + `reflect_shadow` + `reflect_resolve`
+// so finer-than-cache final hits queue direct light + shadow rays across all bounces.
 
 @compute @workgroup_size(1)
 fn reflect_light_header() {
@@ -230,31 +266,26 @@ fn reflect_light_header() {
 fn reflect_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     if li == 0u { atomicStore(&w_rows, 0u); }
     workgroupBarrier();
-    let traced = reflect_frame.size.zw;
-    let n = traced.x * traced.y;
+    let count = min(atomicLoad(&light_header[3]), arrayLength(&hit_light));
     let i = ray_stream_row(id);
-    var hl = ReflectHitLight(vec4<f32>(0.0, 0.0, 0.0, -1.0), vec4<f32>(0.0), vec4<u32>(REFLECT_NONE, 0u, 0u, 0u));
+    var empty_surface: SceneSurface;
+    var oh = ReflectOwnHit(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<u32>(0u), empty_surface);
     var shadow: SceneRay;
     var asked = SceneHit(0.0, 0u, 0u, 0u);
     var want = false;
-    if i < n {
-        hl = hit_light[i];
-        if hl.links.x != REFLECT_NONE {
-            let sample = light_samples[hl.links.x];
-            let sides = hl.links.y;
-            hl.links.x = REFLECT_NONE;
-            hl.links.y = 0u;
-            let ray = rays_in[i];
-            let direct = gi_hit_direct(surfaces[i], ray.dir, sample, sides);
-            if direct.lit {
-                let t = hits[i].t;
-                let p = ray.origin + ray.dir * t;
-                let footprint = scene_ray_footprint(ray, t);
-                shadow = gi_shadow_ray(p + direct.side * scene_surface_offset(p, footprint), sample, footprint, scene_ray_space(ray));
-                asked = scene_occlusion_ask(sample.light, scene_hit_origin(hits[i]));
-                hl.direct = vec4<f32>(direct.light, 0.0);
-                want = true;
-            }
+    if i < count {
+        oh = hit_light[i];
+        let sample = light_samples[i];
+        let sides = oh.links.y & 3u;
+        let space = oh.links.y >> 16u;
+        let direct = gi_hit_direct_with(oh.surface, oh.dir_origin.xyz, sample, sides, oh.direct.w);
+        if direct.lit {
+            let p = oh.point_footprint.xyz;
+            let footprint = oh.point_footprint.w;
+            shadow = gi_shadow_ray(p + direct.side * scene_surface_offset(p, footprint), sample, footprint, space);
+            asked = scene_occlusion_ask(sample.light, bitcast<u32>(oh.dir_origin.w));
+            oh.direct = vec4<f32>(oh.direct.rgb * direct.light, 0.0);
+            want = true;
         }
     }
     var slot = 0u;
@@ -266,11 +297,12 @@ fn reflect_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_i
     }
     workgroupBarrier();
     if want {
-        hl.links.x = w_base + slot;
-        shadow_rays[hl.links.x] = shadow;
-        shadow_hits[hl.links.x] = asked;
+        oh.links.z = w_base + slot;
+        oh.links.w = atomicExchange(&hit_head[oh.links.x], i);
+        shadow_rays[w_base + slot] = shadow;
+        shadow_hits[w_base + slot] = asked;
+        hit_light[i] = oh;
     }
-    if i < n { hit_light[i] = hl; }
 }
 
 @compute @workgroup_size(1)
@@ -282,18 +314,332 @@ fn reflect_shadow_header() {
     atomicStore(&shadow_header[2], groups.z);
 }
 
+// What a path's ray brings back: `light` along it, and where the path goes on
+// (`next`, a ray) the share of that ray's light the surface reflects back
+// along this one (`throughput`). When `own != 0u`, `own_query` requests a
+// direct-light sample scaled by `own_scale` and `own_traced_share`.
+struct ReflectSegment {
+    light: vec3<f32>,
+    throughput: vec3<f32>,
+    next: SceneRay,
+    own: u32,
+    own_scale: f32,
+    own_traced_share: f32,
+    own_point: vec3<f32>,
+    own_footprint: f32,
+    own_dir: vec3<f32>,
+    own_origin: u32,
+    own_space: u32,
+    own_surface: SceneSurface,
+    own_query: LightQuery,
+}
+
+// The light the surface a ray met at frame point `point` sent the camera the
+// last frame (rgb), and how far it stands for the hit (a: 0 where that frame
+// did not show it). Shown: the side the ray met faces the eye, the point was
+// inside the last frame's image and its pixels there held the same surface.
+// It is the light toward the camera, not toward the ray: exact for what
+// scatters or glows, and for a gloss the camera's glints. Reflections it held
+// come with it, so a reflection of a reflection needs no further ray.
+fn reflect_seen(point: vec3<f32>, direction: vec3<f32>, surface: SceneSurface, space: u32) -> vec4<f32> {
+    if space != reflect_frame.info.w { return vec4<f32>(0.0); }
+    let face = scene_surface_face(surface);
+    if dot(face, reflect_frame.eye.xyz - point) * dot(face, direction) >= 0.0 { return vec4<f32>(0.0); }
+    let size = vec2<f32>(textureDimensions(previous_lit));
+    let at = history_point(history_reprojection, reflect_frame.view_proj, point, size);
+    if at.depth <= 0.0 { return vec4<f32>(0.0); }
+    let uv = at.previous / size;
+    let border = min(uv, 1.0 - uv);
+    let edge = saturate(min(border.x, border.y) / REFLECT_SEEN_EDGE);
+    if edge <= 0.0 { return vec4<f32>(0.0); }
+    let n = bsdf_facing(scene_surface_unpack(surface), face, -direction).normal;
+    let taps = history_point_taps(at, n, reflect_frame.tuning.y, previous_depth, previous_normal);
+    let weight = history_taps_weight(taps);
+    if weight <= 0.0 { return vec4<f32>(0.0); }
+    var colour = vec3<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        if taps.weights[i] > 0.0 { colour += textureLoad(previous_lit, history_tap(taps, i), 0).rgb * taps.weights[i]; }
+    }
+    // Half the footprint on the surface stands for it in full.
+    return vec4<f32>(colour / weight, saturate(2.0 * weight) * edge);
+}
+
+// Row `i`'s ray `ray`, answered, of texel `texel`'s path. `more`: the path
+// has a bounce left.
+fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegment {
+    var empty_query: LightQuery;
+    var empty_surface: SceneSurface;
+    var out = ReflectSegment(
+        vec3<f32>(0.0),
+        vec3<f32>(0.0),
+        reflect_no_ray(),
+        0u,
+        0.0,
+        0.0,
+        vec3<f32>(0.0),
+        0.0,
+        vec3<f32>(0.0),
+        0u,
+        0u,
+        empty_surface,
+        empty_query,
+    );
+    let hit = hits[i];
+    let eye = gi_trace.eye.xyz;
+    if hit.t <= 0.0 {
+        out.light = gi_sky_radiance((ray.origin - eye) * 0.001, ray.dir);
+        return out;
+    }
+    if scene_hit_inside(hit) { return out; }
+    let point = ray.origin + ray.dir * hit.t;
+    let at = point - eye;
+    let footprint = scene_ray_footprint(ray, hit.t);
+    let space = scene_ray_space(ray);
+    let seen = reflect_seen(point, ray.dir, surfaces[i], space);
+    if seen.a >= 1.0 {
+        out.light = seen.rgb;
+        return out;
+    }
+    // The rest of the way: the hit lit here.
+    let own = 1.0 - seen.a;
+    let lit = gi_hit_light(at, ray.dir, footprint, surfaces[i], space, false, true, true, true, true);
+    out.light = lit.reflected + lit.emitted;
+    let face = scene_surface_face(surfaces[i]);
+    let v = -ray.dir;
+    let s = bsdf_facing(scene_surface_unpack(surfaces[i]), face, v);
+    // What the specular lobe makes of light arriving along it (the split
+    // sum), as the lighting composites a pixel's.
+    let lobe = max(bsdf_specular_reflectance(max(dot(s.normal, v), 0.0), s.roughness * s.roughness, s.specular_f0), vec3<f32>(0.0));
+    let has_lobe = any(lobe > vec3<f32>(0.0));
+    var share = 0.0;
+    if more && has_lobe { share = reflect_traced_share(s.roughness); }
+    if share < 1.0 && has_lobe {
+        out.light += lobe * (1.0 - share) * (reflect_probes(at, v, s.normal, s.roughness).rgb + lit.direct);
+    }
+    var own_sides = lit.own;
+    if share < 1.0 && has_lobe && lit.direct_own {
+        own_sides |= GI_SIDE_NEAR;
+    }
+    if own_sides != 0u {
+        let both = (own_sides & GI_SIDE_FAR) != 0u && any(surface_transmission(s) > vec3<f32>(0.0));
+        let seed = frame_hash(texel ^ (reflect_frame.info.y * 0x9e3779b9u));
+        let u = texel_sample(texel, reflect_frame.info.y, 8u + REFLECT_BOUNCE);
+        out.own = own_sides;
+        out.own_scale = own;
+        out.own_traced_share = share;
+        out.own_point = point;
+        out.own_footprint = footprint;
+        out.own_dir = ray.dir;
+        out.own_origin = scene_hit_origin(hit);
+        out.own_space = space;
+        out.own_surface = surfaces[i];
+        out.own_query = light_query_point(point, footprint, s.normal, both, u, seed, space);
+    }
+    if share > 0.0 {
+        out.throughput = lobe * share;
+        let side = select(face, -face, dot(face, ray.dir) > 0.0);
+        out.next = reflect_ray(point, side, s, v,
+            texel_sample(texel, reflect_frame.info.y, 8u + REFLECT_BOUNCE), footprint, scene_ray_spread(ray), space);
+    }
+    out.light = out.light * own + seen.rgb * seen.a;
+    out.throughput *= own;
+    return out;
+}
+
+// A texel's path with its ray of this bounce read, and the ray it goes on
+// with.
+struct ReflectStep {
+    path: ReflectPath,
+    next: SceneRay,
+    own: u32,
+    own_throughput: vec3<f32>,
+    own_traced_share: f32,
+    own_point: vec3<f32>,
+    own_footprint: f32,
+    own_dir: vec3<f32>,
+    own_origin: u32,
+    own_space: u32,
+    own_surface: SceneSurface,
+    own_query: LightQuery,
+}
+
+fn reflect_step(i: u32, texel: u32, more: bool) -> ReflectStep {
+    let ray = rays_in[i];
+    // A tracer that could not answer for geometry it knows (its misses would
+    // show the sky through it): the path is no sample.
+    let answered = reflect_answer.x != 0u;
+    var path: ReflectPath;
+    if REFLECT_BOUNCE == 0u {
+        var distance = -1.0;
+        if ray.t_max > 0.0 && answered {
+            let t = hits[i].t;
+            distance = select(min(t, 65000.0), 65504.0, t <= 0.0);
+        }
+        path = ReflectPath(vec3<f32>(0.0), distance, vec3<f32>(1.0), scene_pack_unit(ray.dir));
+    } else {
+        path = paths[texel];
+    }
+    var next = reflect_no_ray();
+    var own = 0u;
+    var own_throughput = vec3<f32>(0.0);
+    var own_traced_share = 0.0;
+    var own_point = vec3<f32>(0.0);
+    var own_footprint = 0.0;
+    var own_dir = vec3<f32>(0.0);
+    var own_origin = 0u;
+    var own_space = 0u;
+    var empty_surface: SceneSurface;
+    var own_surface = empty_surface;
+    var empty_query: LightQuery;
+    var own_query = empty_query;
+    if path.distance >= 0.0 && ray.t_max > 0.0 {
+        if answered {
+            let segment = reflect_segment(i, texel, ray, more);
+            path.radiance += path.throughput * segment.light;
+            if segment.own != 0u {
+                own = segment.own;
+                own_throughput = path.throughput * segment.own_scale;
+                own_traced_share = segment.own_traced_share;
+                own_point = segment.own_point;
+                own_footprint = segment.own_footprint;
+                own_dir = segment.own_dir;
+                own_origin = segment.own_origin;
+                own_space = segment.own_space;
+                own_surface = segment.own_surface;
+                own_query = segment.own_query;
+            }
+            path.throughput *= segment.throughput;
+            next = segment.next;
+        } else {
+            path.radiance = vec3<f32>(0.0);
+            path.distance = -1.0;
+        }
+    }
+    return ReflectStep(
+        path,
+        next,
+        own,
+        own_throughput,
+        own_traced_share,
+        own_point,
+        own_footprint,
+        own_dir,
+        own_origin,
+        own_space,
+        own_surface,
+        own_query,
+    );
+}
+
+fn reflect_write_own(slot: u32, texel: u32, step: ReflectStep) {
+    if slot >= arrayLength(&light_queries) { return; }
+    light_queries[slot] = step.own_query;
+    hit_light[slot] = ReflectOwnHit(
+        vec4<f32>(step.own_point, step.own_footprint),
+        vec4<f32>(step.own_dir, bitcast<f32>(step.own_origin)),
+        vec4<f32>(step.own_throughput, step.own_traced_share),
+        vec4<u32>(texel, step.own | (step.own_space << 16u), REFLECT_NONE, REFLECT_NONE),
+        step.own_surface,
+    );
+}
+
+// The texel whose path row `i` of this bounce's stream belongs to, or
+// `REFLECT_NO_TEXEL` past the stream's rows.
+const REFLECT_NO_TEXEL: u32 = 0xffffffffu;
+
+fn reflect_texel(i: u32) -> u32 {
+    if REFLECT_BOUNCE == 0u {
+        return select(REFLECT_NO_TEXEL, i, i < reflect_frame.size.z * reflect_frame.size.w);
+    }
+    if i >= rows_in[0] { return REFLECT_NO_TEXEL; }
+    return rows_in[1u + i];
+}
+
+@compute @workgroup_size(RAY_STREAM_GROUP)
+fn reflect_bounce(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    if li == 0u { atomicStore(&w_rows, 0u); }
+    workgroupBarrier();
+    let i = ray_stream_row(id);
+    let texel = reflect_texel(i);
+    var want = false;
+    var step: ReflectStep;
+    if texel != REFLECT_NO_TEXEL {
+        step = reflect_step(i, texel, true);
+        paths[texel] = step.path;
+        if step.next.t_max > 0.0 {
+            let row = atomicAdd(&rows_out[0], 1u);
+            rays[row] = step.next;
+            ray_origins[row] = SCENE_ORIGIN_SURFACE;
+            atomicStore(&rows_out[1u + row], texel);
+        }
+        want = step.own != 0u;
+    }
+    var slot = 0u;
+    if want { slot = atomicAdd(&w_rows, 1u); }
+    workgroupBarrier();
+    if li == 0u {
+        let here = atomicLoad(&w_rows);
+        w_base = select(0u, atomicAdd(&light_header[3], here), here > 0u);
+    }
+    workgroupBarrier();
+    if want {
+        reflect_write_own(w_base + slot, texel, step);
+    }
+}
+
+@compute @workgroup_size(1)
+fn reflect_finish() {
+    let count = atomicLoad(&rows_out[0]);
+    let groups = ray_stream_groups(count);
+    header_out = array<u32, 4>(groups.x, groups.y, groups.z, count);
+    atomicAdd(&frame_stats[REFLECT_STAT], count);
+}
+
+@compute @workgroup_size(RAY_STREAM_GROUP)
+fn reflect_last(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    if li == 0u { atomicStore(&w_rows, 0u); }
+    workgroupBarrier();
+    let i = ray_stream_row(id);
+    let texel = reflect_texel(i);
+    var want = false;
+    var step: ReflectStep;
+    if texel != REFLECT_NO_TEXEL {
+        step = reflect_step(i, texel, false);
+        paths[texel] = step.path;
+        want = step.own != 0u;
+    }
+    var slot = 0u;
+    if want { slot = atomicAdd(&w_rows, 1u); }
+    workgroupBarrier();
+    if li == 0u {
+        let here = atomicLoad(&w_rows);
+        w_base = select(0u, atomicAdd(&light_header[3], here), here > 0u);
+    }
+    workgroupBarrier();
+    if want {
+        reflect_write_own(w_base + slot, texel, step);
+    }
+}
+
 @compute @workgroup_size(8, 8)
 fn reflect_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let traced = reflect_frame.size.zw;
     if any(id.xy >= traced) { return; }
-    let i = id.y * traced.x + id.x;
-    let hl = hit_light[i];
-    var rgb = hl.rest.rgb;
-    if hl.links.x != REFLECT_NONE && reflect_answer.y != 0u {
-        rgb += hl.direct.rgb * scene_occlusion_through(shadow_answers[hl.links.x]);
+    let texel = id.y * traced.x + id.x;
+    let path = paths[texel];
+    var rgb = path.radiance;
+    if reflect_answer.y != 0u {
+        var node = atomicLoad(&hit_head[texel]);
+        for (var k = 0u; k < 8u && node != REFLECT_NONE; k++) {
+            let oh = hit_light[node];
+            if oh.links.z != REFLECT_NONE {
+                rgb += oh.direct.rgb * scene_occlusion_through(shadow_answers[oh.links.z]);
+            }
+            node = oh.links.w;
+        }
     }
-    textureStore(signal0, id.xy, vec4<f32>(min(rgb, vec3<f32>(65000.0)), hl.rest.w));
-    textureStore(signal1, id.xy, vec4<f32>(rays_in[i].dir, 0.0));
+    textureStore(signal0, id.xy, vec4<f32>(min(rgb, vec3<f32>(65000.0)), path.distance));
+    textureStore(signal1, id.xy, vec4<f32>(scene_unpack_unit(path.direction), 0.0));
 }
 
 // The traced light at pixel `p`: rgb, and a 1 where it has any.
@@ -317,13 +663,9 @@ fn reflect_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     // The layer's rgb is radiance before Fresnel, a its coverage.
     let v = normalize(reflect_frame.eye.xyz - r.x);
-    // The lobe's dominant direction leans toward the normal as it widens
-    // (Lagarde and de Rousiers, "Moving Frostbite to PBR").
-    let dominant = normalize(mix(reflect(-v, r.n), r.n, r.roughness * r.roughness));
-    let probes = gi_irradiance(r.x - gi_trace.eye.xyz, dominant);
+    let probes = reflect_probes(r.x - gi_trace.eye.xyz, v, r.n, r.roughness);
     var layer = vec4<f32>(probes.rgb, probes.a);
-    let limit = reflect_frame.tuning.x;
-    let share = 1.0 - smoothstep(limit * REFLECT_BLEND_FROM, limit, r.roughness);
+    let share = reflect_traced_share(r.roughness);
     if share > 0.0 {
         let traced = traced_light(p);
         if traced.w > 0.0 {

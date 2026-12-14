@@ -124,6 +124,23 @@ fn pixel_at(id: vec2<u32>, size: vec2<u32>) -> Pixel {
 fn probes_at(px: Pixel) -> vec4<f32> {
     let p = px.position - cameras[0].position_near.xyz;
     var e = gi_irradiance(p, px.normal);
+    // What the probes cannot hold (a crease, the foot of a wall: every probe
+    // around it is inside the geometry or behind it) is the cache's: its cells
+    // lie on the surfaces themselves, so no light crosses a wall to reach
+    // them. Where the cache has none either the probes' hold stays, and the
+    // lighting takes the sky's ambient for the rest.
+    if e.w < 1.0 {
+        let c = radiance_cache_read(px.position, px.normal, cameras[0].view_info.w, 0.0);
+        if c.found {
+            e = vec4<f32>(mix(c.indirect / PI, e.rgb, e.w), 1.0);
+        }
+        else {
+            // Hidden from the probes and unknown to the cache: the probes' light
+            // without their visibility stands in, not the open sky's ambient.
+            let open = gi_irradiance_with(p, px.normal, false);
+            if open.w > 0.0 { e = vec4<f32>(mix(open.rgb, e.rgb, e.w), 1.0); }
+        }
+    }
     if resolve_view.x == GI_PROBES_VIEW { e = vec4<f32>(probe_view(p, px.normal), 1.0); }
     if resolve_view.x == RADIANCE_CACHE_VIEW { e = cache_view(px.position, px.normal); }
     return e;

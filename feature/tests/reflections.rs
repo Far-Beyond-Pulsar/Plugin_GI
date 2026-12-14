@@ -43,7 +43,13 @@ fn mean(texels: &[f32], valid: impl Fn(f32) -> bool) -> (f32, usize) {
 /// Renders a furnace of walls of roughness `roughness` with reflections at
 /// `quality` until the denoised reflections settle, then checks the samples
 /// and the filtered result against the furnace's radiance.
-fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
+fn furnace_reflects_its_radiance(
+    quality: ReflectionQuality,
+    roughness: f32,
+    metallic: f32,
+    bounces: u32,
+    screen_hits: bool,
+) {
     let Some(adapter) = adapter() else {
         return;
     };
@@ -61,11 +67,13 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
     .unwrap();
     let (device, queue) = (Arc::new(device), Arc::new(queue));
     let mut scene = scene_db(&device, &queue);
-    furnace_of(&mut scene.world, 0.5, 1.0, roughness);
+    furnace_of(&mut scene.world, 0.5, 1.0, roughness, metallic);
     let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
         .with_feature(GiSettings {
             reflections: quality,
             reflection_roughness: 0.6,
+            reflection_bounces: bounces,
+            reflection_screen_hits: screen_hits,
             ..Default::default()
         })
         .with_feature(ReferenceSettings {
@@ -122,7 +130,8 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
     let truth = loop {
         assert!(
             start.elapsed() < GUARD,
-            "{quality:?} at roughness {roughness}: did not settle ({:?})",
+            "{quality:?} at roughness {roughness}, metallic {metallic}, {bounces} bounces: \
+             did not settle ({:?})",
             history.iter().rev().take(8).collect::<Vec<_>>()
         );
         scene.world.flush_gpu_mirror(&queue);
@@ -187,6 +196,34 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
         .and_then(GiReflectResolvePass::signal_textures)
         .unwrap();
     let (sample, samples) = mean(&read_texture(&device, &queue, &signal[0]), |w| w >= 0.0);
+    // Every path of a closed box of smooth walls goes on at every bounce
+    // asked for, and no stream holds more than the paths that do; a path
+    // whose hit the screen showed ends there, so with screen hits the first
+    // stream holds only the rest.
+    let stats = renderer.frame_stats().latest();
+    for bounce in 1..=3 {
+        let rays = stats
+            .get(&format!("rays.gi_reflections_bounce_{bounce}"))
+            .unwrap_or(0);
+        if screen_hits && bounce == 1 {
+            assert!(
+                rays > 0 && rays < samples as u64 * 3 / 4,
+                "{rays} rays of {samples} paths go on past what the screen showed"
+            );
+        } else if screen_hits {
+            assert!(
+                rays < samples as u64 * 3 / 4,
+                "bounce {bounce}: {rays} rays"
+            );
+        } else if bounce <= bounces {
+            assert!(
+                rays <= samples as u64 && rays >= samples as u64 * 99 / 100,
+                "bounce {bounce}: {rays} rays of {samples} paths"
+            );
+        } else {
+            assert_eq!(rays, 0, "bounce {bounce} was not asked for");
+        }
+    }
     // Per pixel: how far the filtered result is from the reference's answer.
     let error = filtered
         .chunks(4)
@@ -195,8 +232,9 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
         .sum::<f32>()
         / lit as f32;
     eprintln!(
-        "{quality:?} roughness {roughness}: truth {truth:.4}, samples {sample} ({samples}), \
-         filtered {value} ({lit} pixels, mean per-pixel error {error})"
+        "{quality:?} roughness {roughness} metallic {metallic} bounces {bounces} screen hits \
+         {screen_hits}: truth {truth:.4}, samples {sample} ({samples}), filtered {value} \
+         ({lit} pixels, mean per-pixel error {error})"
     );
     assert!(
         (sample / truth - 1.0).abs() < 0.08,
@@ -210,17 +248,37 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
 
 #[test]
 fn a_smooth_furnace_reflects_its_radiance() {
-    furnace_reflects_its_radiance(ReflectionQuality::Half, 0.08);
+    furnace_reflects_its_radiance(ReflectionQuality::Half, 0.08, 0.0, 1, false);
 }
 
 #[test]
 fn a_glossy_furnace_reflects_its_radiance() {
-    furnace_reflects_its_radiance(ReflectionQuality::Half, 0.35);
+    furnace_reflects_its_radiance(ReflectionQuality::Half, 0.35, 0.0, 1, false);
+}
+
+/// A metal's hit has no diffuse light: all it sends back besides what it
+/// emits is its specular lobe's, from the further rays and, past the last,
+/// the probes.
+#[test]
+fn a_metal_furnace_reflects_its_radiance_through_its_bounces() {
+    for bounces in [0, 1, 3] {
+        furnace_reflects_its_radiance(ReflectionQuality::Half, 0.08, 1.0, bounces, false);
+    }
 }
 
 #[test]
 fn full_resolution_reflections_reflect_the_furnace_s_radiance() {
-    furnace_reflects_its_radiance(ReflectionQuality::Full, 0.2);
+    furnace_reflects_its_radiance(ReflectionQuality::Full, 0.2, 0.0, 1, false);
+}
+
+/// Hits the last frame showed take its lit colour: the furnace's radiance
+/// still (the walls show it, their own reflections in it), and a metal's too,
+/// with no further ray from them.
+#[test]
+fn reflections_of_what_the_screen_showed_have_its_light() {
+    for (roughness, metallic) in [(0.08, 0.0), (0.35, 0.0), (0.08, 1.0)] {
+        furnace_reflects_its_radiance(ReflectionQuality::Half, roughness, metallic, 1, true);
+    }
 }
 
 /// A small point lamp lights a white wall behind the camera, with an occluder

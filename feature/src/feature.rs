@@ -40,8 +40,8 @@ use helio_frame_api::view::view_of;
 use helio_frame_api::{FrameNode, Slot};
 
 use crate::reflections::{
-    GiReflectApplyPass, GiReflectLightPass, GiReflectRaysPass, GiReflectResolvePass,
-    GiReflectShadowPass,
+    GiReflectApplyPass, GiReflectBouncePass, GiReflectLightPass, GiReflectRaysPass,
+    GiReflectResolvePass, GiReflectShadowPass,
 };
 use crate::{
     GiIntegratePass, GiLightPass, GiPass, GiResolvePass, GiSettings, GiShadowPass, RadianceCache,
@@ -206,6 +206,7 @@ impl Feature for GiFeature {
         registrar.swappable::<RadianceCache>();
         registrar.swappable::<RadianceCacheFold>();
         registrar.swappable::<GiReflectRaysPass>();
+        registrar.swappable::<GiReflectBouncePass>();
         registrar.swappable::<GiReflectLightPass>();
         registrar.swappable::<GiReflectShadowPass>();
         registrar.swappable::<GiReflectResolvePass>();
@@ -252,7 +253,7 @@ impl Feature for GiFeature {
             node(
                 REFLECTIONS,
                 "GI: Traced Reflections",
-                "Rays from the pixels' specular lobes through every kind's tracer, their hits lit from the radiance cache (off-screen and glowing surfaces included), denoised into an indirect-specular layer the lighting composites; rougher surfaces take the probes' light. Builds nothing where nothing traces rays, for secondary views, or where the lighting does not read specular layers.",
+                "Rays from the pixels' specular lobes through every kind's tracer, their hits lit from the radiance cache (off-screen and glowing surfaces included), followed on from the reflective surfaces they meet, denoised into an indirect-specular layer the lighting composites; rougher surfaces take the probes' light. Builds nothing where nothing traces rays, for secondary views, or where the lighting does not read specular layers.",
                 |build| {
                     let Some(config) = settings(build.env).reflection_config() else {
                         return Ok(());
