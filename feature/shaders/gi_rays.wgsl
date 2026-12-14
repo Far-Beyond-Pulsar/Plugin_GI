@@ -81,12 +81,6 @@ struct CachePending {
     emitted: u32,
 }
 
-// How far a ray leaving frame point `p` starts off its surface: a few ulps
-// of f32 there, and 2 mm.
-fn gi_ray_offset(p: vec3<f32>) -> f32 {
-    return 0.002 + 4e-6 * max(abs(p.x), max(abs(p.y), abs(p.z)));
-}
-
 // A texel's unit square sample on frame `frame`: Roberts' R2 (the plastic
 // number's powers, a rank-1 lattice over frames) shifted by a hash of the
 // texel, in 32-bit fixed point (exact for any frame number): each texel's

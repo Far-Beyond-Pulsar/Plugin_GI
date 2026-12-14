@@ -54,6 +54,7 @@ use crate::{
 pub struct GatherConfig {
     pub block: TraceBlock,
     pub reuse: bool,
+    pub hit_samples: u32,
 }
 
 impl GatherConfig {
@@ -92,7 +93,9 @@ const HIT_LIGHT_BYTES: u64 = 16;
 /// The stream of the pixels' rays: a traced texel's ray at its index, then
 /// the re-traced samples' (one texel in [`RETRACE_PERIOD`]).
 pub fn pixel_stream(traced: [u32; 2]) -> Stream {
-    Stream::new("gi_pixels", RayClass::Nearest, rows(traced)).with_detail(SurfaceDetail::Diffuse)
+    Stream::new("gi_pixels", RayClass::Nearest, rows(traced))
+        .with_detail(SurfaceDetail::Diffuse)
+        .with_origins()
 }
 
 /// Rows of the stream for `traced` texels.
@@ -330,7 +333,7 @@ impl GiGatherPass {
         ]);
         let near_layout = layout(device, "GI gather near", &near);
         let mut rays = surface_entries().to_vec();
-        rays.extend([storage(7, false), storage(8, false)]);
+        rays.extend([storage(7, false), storage(8, false), storage(40, false)]);
         let rays_layout = layout(device, "GI gather rays", &rays);
         let module = module(device);
         // Its tile is written whole before it is read: no zeroing of the
@@ -397,6 +400,7 @@ impl GiGatherPass {
                 stream.header,
                 stream.rays,
                 stream.hits,
+                stream.origins.expect("gi_pixels has origins"),
             ]),
             stream,
         }
@@ -520,8 +524,9 @@ impl RenderPass for GiGatherPass {
         }
         self.stats.add(self.stat, u64::from(count));
         let p = ctx.camera_data.proj;
-        let flags =
-            (u32::from(has_previous) * HAS_PREVIOUS) | (u32::from(self.config.reuse) * REUSE);
+        let flags = (u32::from(has_previous) * HAS_PREVIOUS)
+            | (u32::from(self.config.reuse) * REUSE)
+            | ((self.config.hit_samples.clamp(1, 16) & 0xff) << 8);
         let forward = ctx.camera_data.forward_far;
         self.gpu = GpuGatherFrame {
             size: [size[0], size[1], traced[0], traced[1]],
@@ -622,6 +627,7 @@ impl RenderPass for GiGatherPass {
                     s4,
                     entry(7, &rays.rays),
                     entry(8, &view.reservoirs[view.latest ^ 1]),
+                    entry(40, rays.origins.as_ref().expect("gi_pixels has origins")),
                 ],
             },
         );
@@ -814,7 +820,7 @@ impl HitLighting {
 
 /// The dispatch over `n` stream rows (the frame's wrap into y), for a kernel
 /// reading its row by `ray_stream_row`.
-fn stream_rows(n: u32) -> [u32; 2] {
+pub(crate) fn stream_rows(n: u32) -> [u32; 2] {
     let [x, y, _] = stream::groups(n);
     [x, y]
 }
@@ -843,7 +849,12 @@ pub(crate) fn dispatch(
 }
 
 /// A storage buffer of `bytes`, remade when a frame needs more.
-fn grow(device: &wgpu::Device, slot: &mut Option<(wgpu::Buffer, u64)>, label: &str, bytes: u64) {
+pub(crate) fn grow(
+    device: &wgpu::Device,
+    slot: &mut Option<(wgpu::Buffer, u64)>,
+    label: &str,
+    bytes: u64,
+) {
     if slot.as_ref().is_none_or(|(_, b)| *b < bytes) {
         *slot = Some((
             buffer(device, label, bytes.max(16), wgpu::BufferUsages::STORAGE),
@@ -858,6 +869,7 @@ pub struct GiGatherHitsPass {
     signal: Signal,
     stream: Stream,
     batch: LightBatch,
+    hit_samples: u32,
     lights: Option<(LightBatchBuffers, u32)>,
     hit_light: Option<(wgpu::Buffer, u64)>,
     answer: AnswerWord,
@@ -890,6 +902,7 @@ impl GiGatherHitsPass {
         signal: Signal,
         stream: Stream,
         batch: LightBatch,
+        hit_samples: u32,
         answer: AnswerWord,
         stats: &helio_core::FrameStats,
     ) -> Self {
@@ -940,6 +953,7 @@ impl GiGatherHitsPass {
             signal,
             stream,
             batch,
+            hit_samples: hit_samples.clamp(1, 16),
         }
     }
 }
@@ -975,12 +989,13 @@ impl RenderPass for GiGatherHitsPass {
         };
         let traced = traced_of(&self.signal, ctx);
         let n = traced[0] * traced[1];
-        if self.lights.as_ref().is_none_or(|(_, c)| *c < n) {
+        let batch_cap = n * self.hit_samples.max(1);
+        if self.lights.as_ref().is_none_or(|(_, c)| *c < batch_cap) {
             let batch = LightBatch {
-                capacity: n,
+                capacity: batch_cap,
                 ..self.batch
             };
-            self.lights = Some((LightBatchBuffers::new(ctx.device, &batch), n));
+            self.lights = Some((LightBatchBuffers::new(ctx.device, &batch), batch_cap));
         }
         grow(
             ctx.device,
@@ -1655,7 +1670,8 @@ pub(crate) fn build(
     let stream = pixel_stream(traced);
     let shadows = shadow_stream(traced);
     let visibility = visibility_stream(traced);
-    let batch = LightBatch::new("gi_pixels", traced[0] * traced[1]);
+    let hit_samples = config.hit_samples.clamp(1, 16);
+    let batch = LightBatch::new("gi_pixels", traced[0] * traced[1] * hit_samples);
     let [answers, shadow_answers, visibility_answers] =
         [stream, shadows, visibility].map(|s| stream::answers(build.env, &s));
     let device = build.env.device.clone();
@@ -1674,6 +1690,7 @@ pub(crate) fn build(
         signal,
         stream,
         batch,
+        hit_samples,
         pixels_word,
         &stats,
     )));
@@ -1792,9 +1809,11 @@ mod tests {
         // Spatial neighbours times the M cap cover the disc's texels.
         let disc = (std::f32::consts::PI * SPATIAL_RADIUS * SPATIAL_RADIUS).round();
         assert!(4.0 * M_CAP >= disc, "{disc}");
-        // The rays' start offset is `gi_ray_offset`'s constant part.
-        assert!(include_str!("../shaders/gi_rays.wgsl").contains("return 0.002 + "));
-        assert_eq!(OCCLUSION_START, 0.002);
+        // The rays' start offset is `scene_surface_offset`'s constant part.
+        assert_eq!(
+            helio_frame_api::rays::stream::surface_offset([0.0; 3], 0.0),
+            OCCLUSION_START
+        );
         // The cache noise a re-traced light may show: 1 / sqrt(32).
         assert!(include_str!("../shaders/gi_gather.wgsl").contains(&format!(
             "const CACHE_NOISE: f32 = {:.8};",
@@ -1845,7 +1864,7 @@ fn kept_check(@builtin(global_invocation_id) id: vec3<u32>) {
     let across = normalize(cross(along, up));
     // The shading normal, 5 degrees toward the step.
     let n = normalize(up + 0.0875 * along);
-    let a = 3.0 * gi_ray_offset(x);
+    let a = 3.0 * scene_surface_offset(x, 0.0);
     var y = x + along * a + up * a * select(0.3, 0.03, kind == 1u);
     var sn = -along;
     if kind >= 2u {

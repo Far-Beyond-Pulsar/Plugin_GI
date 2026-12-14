@@ -109,6 +109,9 @@ const REFLECTIONS: &[Choice] = &[
 /// lobe is wide enough that the probes' light along it stands for it (the
 /// blend to the probes starts at three quarters of this).
 pub const DEFAULT_REFLECTION_ROUGHNESS: f32 = 0.5;
+/// Default number of candidate light-tree samples evaluated by weighted RIS
+/// per pixel-gather hit before casting 1 shadow ray.
+pub const DEFAULT_PIXEL_HIT_SAMPLES: u32 = 4;
 
 /// [`GiQuality`]'s choices, cheapest first.
 const QUALITIES: &[Choice] = &[
@@ -153,6 +156,9 @@ pub struct GiSettings {
     /// neighbours (ReSTIR GI). Off: one plain cosine-distributed ray a traced
     /// pixel, as noisy as that (the estimate reuse is checked against).
     pub pixel_reuse: bool,
+    /// Candidate light-tree samples evaluated by weighted RIS per pixel-gather
+    /// hit before casting 1 shadow ray (1 to 16, default 4).
+    pub pixel_hit_samples: u32,
     /// Traced reflections ([`crate::reflections`]).
     pub reflections: ReflectionQuality,
     /// The roughest surface that traces a reflection ray (0.1 to 1).
@@ -169,6 +175,7 @@ impl Default for GiSettings {
             cache_cell_angle: None,
             quality: GiQuality::DEFAULT,
             pixel_reuse: true,
+            pixel_hit_samples: DEFAULT_PIXEL_HIT_SAMPLES,
             reflections: ReflectionQuality::DEFAULT,
             reflection_roughness: DEFAULT_REFLECTION_ROUGHNESS,
         }
@@ -200,6 +207,7 @@ impl GiSettings {
                 GiQuality::Pixels(block) => Some(GatherConfig {
                     block,
                     reuse: self.pixel_reuse,
+                    hit_samples: self.pixel_hit_samples.clamp(1, 16),
                 }),
             },
         }
@@ -278,6 +286,15 @@ pub static GI: Group = Group {
             "The pixels' rays reuse their samples across frames and neighbours (ReSTIR GI): \
              less noise for the same rays",
         ),
+        integer(
+            "pixel_hit_samples",
+            "Pixel Hit Light Samples",
+            "Global Illumination",
+            (1, 16),
+            DEFAULT_PIXEL_HIT_SAMPLES as i64,
+            "Candidate light-tree samples evaluated by weighted RIS per pixel-gather hit before \
+             casting one shadow ray",
+        ),
         pick(
             "reflections",
             "Traced Reflections",
@@ -338,6 +355,7 @@ impl GiSettings {
             "radiance_cache_cell_angle" => self.cache_cell_angle = optional().map(|n| n as u32),
             "quality" => self.quality = GiQuality::from_key(text()).unwrap_or(GiQuality::DEFAULT),
             "pixel_reuse" => self.pixel_reuse = flag(),
+            "pixel_hit_samples" => self.pixel_hit_samples = (number() as u32).clamp(1, 16),
             "reflections" => {
                 self.reflections =
                     ReflectionQuality::from_key(text()).unwrap_or(ReflectionQuality::DEFAULT)
@@ -433,7 +451,8 @@ mod tests {
             GiSettings::default().config().pixels,
             Some(GatherConfig {
                 block: TraceBlock::Sixteen,
-                reuse: true
+                reuse: true,
+                hit_samples: DEFAULT_PIXEL_HIT_SAMPLES,
             })
         );
     }

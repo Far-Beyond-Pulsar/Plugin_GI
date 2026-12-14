@@ -39,7 +39,10 @@ use helio_frame_api::rays::{light_samples, stream};
 use helio_frame_api::view::view_of;
 use helio_frame_api::{FrameNode, Slot};
 
-use crate::reflections::{GiReflectApplyPass, GiReflectLightPass, GiReflectRaysPass};
+use crate::reflections::{
+    GiReflectApplyPass, GiReflectLightPass, GiReflectRaysPass, GiReflectResolvePass,
+    GiReflectShadowPass,
+};
 use crate::{
     GiIntegratePass, GiLightPass, GiPass, GiResolvePass, GiSettings, GiShadowPass, RadianceCache,
     RadianceCacheFold,
@@ -204,6 +207,8 @@ impl Feature for GiFeature {
         registrar.swappable::<RadianceCacheFold>();
         registrar.swappable::<GiReflectRaysPass>();
         registrar.swappable::<GiReflectLightPass>();
+        registrar.swappable::<GiReflectShadowPass>();
+        registrar.swappable::<GiReflectResolvePass>();
         registrar.swappable::<GiReflectApplyPass>();
         registrar.indirect_occlusion(Arc::new(occlusion_distance));
         registrar.node(

@@ -242,6 +242,11 @@ const NEAR_SLICES: u32 = 4u;
 @group(0) @binding(37) var<storage, read> visibility_answers: array<SceneHit>;
 // The frame's statistics: the shadow stream's count (`rays.gi_pixels_shadow`).
 @group(0) @binding(38) var<storage, read_write> stats: array<atomic<u32>>;
+@group(0) @binding(40) var<storage, read_write> ray_origins: array<u32>;
+
+fn hit_samples() -> u32 {
+    return max((gather.info.z >> 8u) & 0xffu, 1u);
+}
 override GATHER_SHADOW_STAT: u32 = 0u;
 // The hits' states (`gi.hits.pixels.*`: GI_HIT_STATES).
 override PIXEL_HIT_STAT_0: u32 = 0u;
@@ -601,7 +606,7 @@ fn block_width(x: vec3<f32>) -> f32 {
 
 fn leaving(x: vec3<f32>, n: vec3<f32>, width: f32, dir: vec3<f32>) -> SceneRay {
     let cone = scene_cone_in_space(scene_ray_cone(width, GI_RAY_SPREAD, RAY_MASK_ALL), gather.info.w);
-    return SceneRay(x + n * gi_ray_offset(x), GI_RAY_REACH, dir, cone);
+    return SceneRay(x + n * scene_surface_offset(x, width), GI_RAY_REACH, dir, cone);
 }
 
 fn no_ray() -> SceneRay {
@@ -627,22 +632,30 @@ fn gather_rays(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.y * traced.x + id.x;
     let p = vec2<i32>(traced_pixel(id.xy));
     var ray = no_ray();
+    var origin = 0u;
     let at = position_at(p);
     if at.w > 0.0 && !remapped(p) {
         let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0).xyz);
         let dir = cosine_about(n, texel_sample(i, gather.info.y, 0u));
         ray = leaving(at.xyz, n, block_width(at.xyz), dir);
+        origin = SCENE_ORIGIN_SURFACE;
     }
     rays[i] = ray;
+    ray_origins[i] = origin;
     if retraced(i) {
         var check = no_ray();
+        var check_origin = 0u;
         let r = res_unpack(previous[i], gather.previous_eye.xyz);
         if (gather.info.z & GATHER_HAS_PREVIOUS) != 0u && r.valid {
             // Along the kept sample again, from where it was taken.
-            let o = r.receiver + r.normal * gi_ray_offset(r.receiver);
-            check = leaving(r.receiver, r.normal, block_width(r.receiver), toward(o, r));
+            let w = block_width(r.receiver);
+            let o = r.receiver + r.normal * scene_surface_offset(r.receiver, w);
+            check = leaving(r.receiver, r.normal, w, toward(o, r));
+            check_origin = SCENE_ORIGIN_SURFACE;
         }
-        rays[retrace_row(i)] = check;
+        let rr = retrace_row(i);
+        rays[rr] = check;
+        ray_origins[rr] = check_origin;
     }
 }
 
@@ -723,11 +736,13 @@ fn block_reach(footprint: f32) -> f32 {
 // The luminance of the cache's whole light at a hit (the front side's cell,
 // read without claiming it, as a reader in the air: a light that changed
 // shows wherever the cell holds), what a re-trace compares; 0 where none.
-fn cache_luminance(point: vec3<f32>, side: vec3<f32>, footprint: f32, surface: SceneSurface, space: u32) -> f32 {
+fn cache_luminance(point: vec3<f32>, side: vec3<f32>, footprint: f32, surface: SceneSurface, space: u32, dir: vec3<f32>) -> f32 {
     let c = radiance_cache_read(point, side, space, footprint);
     if !c.found { return 0.0; }
-    let s = scene_surface_unpack(surface);
-    return luminance(s.albedo.rgb * (c.direct + c.indirect) / PI + s.emissive);
+    let face = scene_surface_face(surface);
+    let s = bsdf_facing(scene_surface_unpack(surface), face, -dir);
+    let refl = bsdf_directional_albedo(s, max(dot(s.normal, -dir), 0.0));
+    return luminance(refl * (c.direct + c.indirect) / PI + s.emissive);
 }
 
 // What a ray of row `row` met: the hit's point, the normal of the side the
@@ -772,8 +787,14 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
     let traced = traced_size();
     let n = traced.x * traced.y;
     let i = ray_stream_row(id);
+    let k = hit_samples();
     var light = GatherHitLight(0u, 0u, GATHER_NONE, 0.0);
-    var query: LightQuery;
+    var query_pos = vec3<f32>(0.0);
+    var query_footprint = 0.0;
+    var query_normal = vec3<f32>(0.0, 1.0, 0.0);
+    var query_both = false;
+    var query_space = 0u;
+    var query_seed = 0u;
     var want = false;
     if i < n && rays_in[i].t_max > 0.0 && gather_answer.x != 0u {
         let ray = rays_in[i];
@@ -792,33 +813,39 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
             if lit.finer { atomicAdd(&w_states[GI_HIT_FINER], 1u); }
             if lit.claimed { atomicAdd(&w_states[select(GI_HIT_CLAIMED, GI_HIT_CLAIMED_FINER, lit.finer)], 1u); }
             light.rest = scene_pack_radiance(lit.reflected + lit.emitted);
-            light.cache_y = cache_luminance(m.point, m.normal, footprint, surface, space);
-            // Its direct light: a light sample of its own, two-sided where
-            // light passes through it.
-            let s = scene_surface_unpack(surface);
-            let seed = frame_hash(i ^ gather.info.y * 0x9e3779b9u);
-            let u = texel_sample(i, gather.info.y, 1u);
-            let both = any(surface_transmission(s) > vec3<f32>(0.0));
-            query = light_query_point(m.point, footprint, s.normal, both, u, seed, space);
+            light.cache_y = cache_luminance(m.point, m.normal, footprint, surface, space, ray.dir);
+            // Its direct light: `k` light-tree candidates evaluated by weighted
+            // RIS (1 shadow ray), two-sided where light passes through it.
+            let s = bsdf_facing(scene_surface_unpack(surface), scene_surface_face(surface), -ray.dir);
+            query_seed = frame_hash(i ^ gather.info.y * 0x9e3779b9u);
+            query_pos = m.point;
+            query_footprint = footprint;
+            query_normal = s.normal;
+            query_both = any(surface_transmission(s) > vec3<f32>(0.0));
+            query_space = space;
             light.light = GI_SIDE_NEAR | GI_SIDE_FAR;
             want = true;
         }
     }
     var slot = 0u;
-    if want { slot = atomicAdd(&w_rows, 1u); }
+    if want { slot = atomicAdd(&w_rows, k); }
     workgroupBarrier();
     if li == 0u {
         let here = atomicLoad(&w_rows);
         w_base = select(0u, atomicAdd(&light_header[3], here), here > 0u);
     }
     if li < GI_HIT_STATES {
-        let k = atomicLoad(&w_states[li]);
-        if k > 0u { atomicAdd(&stats[pixel_hit_stat(li)], k); }
+        let count = atomicLoad(&w_states[li]);
+        if count > 0u { atomicAdd(&stats[pixel_hit_stat(li)], count); }
     }
     workgroupBarrier();
     if want {
         light.row = w_base + slot;
-        light_queries[light.row] = query;
+        for (var j = 0u; j < k; j++) {
+            let u = texel_sample(i, gather.info.y, 1u + j);
+            let sj = frame_hash(query_seed ^ (j * 0x9e3779b9u));
+            light_queries[light.row + j] = light_query_point(query_pos, query_footprint, query_normal, query_both, u, sj, query_space);
+        }
     }
     if i < n { hit_light[i] = light; }
 }
@@ -850,17 +877,39 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
     if i < traced.x * traced.y {
         light = hit_light[i];
         if light.row != GATHER_NONE {
-            let sample = light_samples[light.row];
+            let k = hit_samples();
+            let base_row = light.row;
+            let sides = light.light;
             light.row = GATHER_NONE;
-            let direct = gi_hit_direct(surfaces[i], sample, light.light);
             light.light = 0u;
-            if direct.lit {
-                let ray = rays_in[i];
+            let ray = rays_in[i];
+            let surface = surfaces[i];
+            var sum_w = 0.0;
+            var chosen_w = 0.0;
+            var chosen_sample: LightSample;
+            var chosen_direct: GiHitDirect;
+            for (var j = 0u; j < k; j++) {
+                let cand = light_samples[base_row + j];
+                let d = gi_hit_direct(surface, ray.dir, cand, sides);
+                let w = select(0.0, luminance(d.light), d.lit);
+                if w > 0.0 {
+                    sum_w += w;
+                    let u_ris = frame_unit(frame_hash(i ^ (gather.info.y * 0x9e3779b9u) ^ (j * 0x85ebca6bu)));
+                    if sum_w == w || u_ris * sum_w < w {
+                        chosen_sample = cand;
+                        chosen_direct = d;
+                        chosen_w = w;
+                    }
+                }
+            }
+            if chosen_w > 0.0 {
                 let t = hits[i].t;
                 let p = ray.origin + ray.dir * t;
-                shadow = gi_shadow_ray(p + direct.side * gi_ray_offset(p), sample, scene_ray_footprint(ray, t), scene_ray_space(ray));
-                asked = scene_occlusion_ask(sample.light, scene_hit_origin(hits[i]));
-                light.light = scene_pack_radiance(direct.light);
+                let footprint = scene_ray_footprint(ray, t);
+                let ris_light = chosen_direct.light * (sum_w / (f32(k) * chosen_w));
+                shadow = gi_shadow_ray(p + chosen_direct.side * scene_surface_offset(p, footprint), chosen_sample, footprint, scene_ray_space(ray));
+                asked = scene_occlusion_ask(chosen_sample.light, scene_hit_origin(hits[i]));
+                light.light = scene_pack_radiance(ris_light);
                 want = true;
             }
         }
@@ -933,9 +982,10 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>) {
         // so a tracer finds it at the same distance but for its own rounding
         // (2^-8 of the distance) and the start's offset.
         let expected = distance(r.sample, ray.origin);
-        same = abs(m.t - expected) <= 2.0 * gi_ray_offset(m.point) + expected / 256.0;
+        let footprint = scene_ray_footprint(ray, m.t);
+        same = abs(m.t - expected) <= 2.0 * scene_surface_offset(m.point, footprint) + expected / 256.0;
         noise = CACHE_NOISE;
-        now = cache_luminance(m.point, m.normal, scene_ray_footprint(ray, m.t), surfaces[row], scene_ray_space(ray));
+        now = cache_luminance(m.point, m.normal, footprint, surfaces[row], scene_ray_space(ray), ray.dir);
     }
     var confidence = 0.0;
     if same {
@@ -1171,10 +1221,10 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     // The texel's own temporal reservoir was traced from this surface point
     // (`gather_temporal`'s rejection), as ReSTIR GI takes it.
     if chosen != 0u {
-        let o = x + n * gi_ray_offset(x);
+        let o = x + n * scene_surface_offset(x, footprint);
         var reach = GI_RAY_REACH;
         if !r.sky {
-            reach = max(distance(r.sample, o) - 2.0 * gi_ray_offset(r.sample), 0.0);
+            reach = max(distance(r.sample, o) - 2.0 * scene_surface_offset(r.sample, footprint), 0.0);
         }
         let cone = scene_cone_in_space(scene_ray_cone(footprint, 0.0, RAY_MASK_ALL), gather.info.w);
         visibility_rays[i] = SceneRay(o, max(reach, 1e-4), dir, cone);

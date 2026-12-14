@@ -126,6 +126,10 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     let s = shapes[at];
     hits[row] = scene_nearest(tracer.info.x, best.t, best.inside, at, 0u, 0u);
     let transmission = select(0.0, s.b.w, u32(s.a.w) == 2u);
-    let surface = surface_data(s.base.rgb, best.n, 1.0, 0.0, s.emissive.rgb);
+    // Analytic test shapes are pure Lambertian (`base` alone, no dielectric
+    // specular lobe on top) so `base = 0` reflects nothing in furnaces and
+    // `base = a` matches CPU Lambertian radiosity.
+    var surface = surface_data(s.base.rgb, best.n, 1.0, 0.0, s.emissive.rgb);
+    surface.specular_f0 = vec3<f32>(0.0);
     surfaces[row] = scene_surface_pack(surface_with_transmission(surface, s.base.rgb * transmission), best.n);
 }

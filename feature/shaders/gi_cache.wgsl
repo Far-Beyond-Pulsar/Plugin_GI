@@ -450,7 +450,7 @@ fn cache_rays(@builtin(global_invocation_id) id: vec3<u32>) {
     // Off its surface by f32's rounding at the point and by the point's own
     // precision (a 32768th of the cell an axis: up to sqrt(3) / 65536 of the
     // cell from where the hit was), so no ray starts behind it.
-    let off = gi_ray_offset(p) + radiance_cache_size(e.key.tag & 31u) * 2.65e-5;
+    let off = scene_surface_offset(p, 0.0) + radiance_cache_size(e.key.tag & 31u) * 2.65e-5;
     gi_rays[row] = SceneRay(p + n * off, GI_RAY_REACH, dir, cone);
     gi_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
 }
@@ -527,7 +527,7 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
     // is the mean of the other rays. An inside further out is a surface's
     // back seen from in front of it: dark, and counted.
     let p0 = radiance_cache_entry_point(e);
-    let behind = 4.0 * (gi_ray_offset(p0) + radiance_cache_size(e.key.tag & 31u) * 2.65e-5);
+    let behind = 4.0 * (scene_surface_offset(p0, 0.0) + radiance_cache_size(e.key.tag & 31u) * 2.65e-5);
     var rays = 0u;
     var bounced_rays = 0u;
     for (var k = 0u; k < CACHE_RAYS; k++) {

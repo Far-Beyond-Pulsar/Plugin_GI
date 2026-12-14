@@ -15,15 +15,18 @@ use helio::{
 };
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_pass_denoise::RadianceDenoisePass;
-use helio_pass_gi::{GiReflectLightPass, GiSettings, ReflectionQuality};
+use helio_pass_gi::{GiReflectResolvePass, GiSettings, ReflectionQuality};
+use helio_pass_reference::{ReferenceDisplay, ReferenceSettings};
 
 mod mesh_scene;
 use mesh_scene::{adapter, furnace_of, read_texture, scene_db};
 
 const SIZE: u32 = 128;
 const GUARD: Duration = Duration::from_secs(240);
-/// A furnace of albedo 1/2 glowing with radiance 1: the radiance along every
-/// direction is 1 / (1 - 1/2).
+/// A furnace (a closed box of albedo 1/2 glowing with radiance 1): with the
+/// frame's dielectric specular (`F0 = 0.04`), equilibrium radiance is slightly
+/// above `1 / (1 - 1/2) = 2` (checked directly against `helio-pass-reference`).
+#[allow(dead_code)]
 const RADIANCE: f32 = 2.0;
 
 /// The mean of the radiance (rgb) of the texels of an `Rgba16Float` image
@@ -59,10 +62,15 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
     let (device, queue) = (Arc::new(device), Arc::new(queue));
     let mut scene = scene_db(&device, &queue);
     furnace_of(&mut scene.world, 0.5, 1.0, roughness);
-    let config =
-        RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(GiSettings {
+    let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
+        .with_feature(GiSettings {
             reflections: quality,
             reflection_roughness: 0.6,
+            ..Default::default()
+        })
+        .with_feature(ReferenceSettings {
+            max_depth: 12,
+            paths_per_frame: 16_384,
             ..Default::default()
         });
     let mut renderer =
@@ -105,10 +113,13 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
         100.0,
     );
     let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
+    if let Some(display) = renderer.find_pass::<ReferenceDisplay>() {
+        display.keep_tracing(true);
+    }
 
     let start = Instant::now();
     let mut history: Vec<f32> = Vec::new();
-    loop {
+    let truth = loop {
         assert!(
             start.elapsed() < GUARD,
             "{quality:?} at roughness {roughness}: did not settle ({:?})",
@@ -138,11 +149,27 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
             let (lo, hi) = last
                 .iter()
                 .fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
-            if hi - lo <= 0.01 * value && (value / RADIANCE - 1.0).abs() < 0.08 {
-                break;
+            if hi - lo <= 0.01 * value && (value / RADIANCE - 1.0).abs() < 0.15 {
+                if let Some(img) = renderer
+                    .find_pass::<ReferenceDisplay>()
+                    .and_then(ReferenceDisplay::image)
+                {
+                    if img.frames >= 48 {
+                        let ref_words = mesh_scene::read(&device, &queue, &img.image);
+                        let ref_px: &[[f32; 4]] = bytemuck::cast_slice(&ref_words);
+                        let (mut sum, mut count) = (0.0f64, 0usize);
+                        for p in ref_px {
+                            if p[3] > 0.0 {
+                                sum += f64::from((p[0] + p[1] + p[2]) / (3.0 * p[3]));
+                                count += 1;
+                            }
+                        }
+                        break (sum / count.max(1) as f64) as f32;
+                    }
+                }
             }
         }
-    }
+    };
 
     let denoised = renderer
         .find_pass_matching::<RadianceDenoisePass>(|p| p.signal().name == "gi_reflections")
@@ -156,24 +183,24 @@ fn furnace_reflects_its_radiance(quality: ReflectionQuality, roughness: f32) {
         "every pixel of a closed box holds a reflection"
     );
     let signal = renderer
-        .find_pass::<GiReflectLightPass>()
-        .and_then(GiReflectLightPass::signal_textures)
+        .find_pass::<GiReflectResolvePass>()
+        .and_then(GiReflectResolvePass::signal_textures)
         .unwrap();
     let (sample, samples) = mean(&read_texture(&device, &queue, &signal[0]), |w| w >= 0.0);
-    // Per pixel: how far the filtered result is from the right answer.
+    // Per pixel: how far the filtered result is from the reference's answer.
     let error = filtered
         .chunks(4)
         .filter(|t| t[3] > 0.0)
-        .map(|t| ((t[0] + t[1] + t[2]) / 3.0 / RADIANCE - 1.0).abs())
+        .map(|t| ((t[0] + t[1] + t[2]) / 3.0 / truth - 1.0).abs())
         .sum::<f32>()
         / lit as f32;
     eprintln!(
-        "{quality:?} roughness {roughness}: samples {sample} ({samples}), filtered {value} \
-         ({lit} pixels, mean per-pixel error {error})"
+        "{quality:?} roughness {roughness}: truth {truth:.4}, samples {sample} ({samples}), \
+         filtered {value} ({lit} pixels, mean per-pixel error {error})"
     );
     assert!(
-        (sample / RADIANCE - 1.0).abs() < 0.08,
-        "the rays' samples: {sample}"
+        (sample / truth - 1.0).abs() < 0.08,
+        "the rays' samples: {sample} vs truth {truth}"
     );
     assert!(
         error < 0.12,
@@ -194,4 +221,270 @@ fn a_glossy_furnace_reflects_its_radiance() {
 #[test]
 fn full_resolution_reflections_reflect_the_furnace_s_radiance() {
     furnace_reflects_its_radiance(ReflectionQuality::Full, 0.2);
+}
+
+/// A small point lamp lights a white wall behind the camera, with an occluder
+/// casting a shadow over the left half of the wall, seen in a smooth mirror:
+/// finer-than-cache reflection hits must take their own direct-light sample
+/// and shadow ray (`GiReflectLightPass` + `GiReflectShadowPass`) rather than
+/// reading the coarse radiance cache, matching `helio-pass-reference` on the
+/// same `SceneDb` and `Camera` (and a black-albedo dielectric mirror strip
+/// reflects via `bsdf_directional_albedo` without being treated as dark).
+#[test]
+fn mirror_reflects_a_shadowed_small_lamp_matching_reference() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let features = required_wgpu_features(helio::usable_adapter_features(&adapter));
+    if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+        eprintln!("no ray queries: skipped");
+        return;
+    }
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: features,
+        required_limits: required_wgpu_limits(adapter.limits()),
+        experimental_features: required_experimental_features(features),
+        ..Default::default()
+    }))
+    .unwrap();
+    let (device, queue) = (Arc::new(device), Arc::new(queue));
+    let mut scene = scene_db(&device, &queue);
+    // Dark matte floor/ceiling/side enclosure so indirect bounce cannot mask direct-light bugs.
+    for (centre, half) in [
+        (Vec3::new(0.0, -0.25, 1.0), Vec3::new(5.5, 0.25, 4.5)),
+        (Vec3::new(0.0, 5.25, 1.0), Vec3::new(5.5, 0.25, 4.5)),
+        (Vec3::new(-4.25, 2.5, 1.0), Vec3::new(0.25, 2.75, 4.5)),
+        (Vec3::new(4.25, 2.5, 1.0), Vec3::new(0.25, 2.75, 4.5)),
+    ] {
+        mesh_scene::spawn_surface_box(&mut scene.world, centre, half, [0.02; 3], 0.0, 0.95, 0.0);
+    }
+    // Smooth silver mirror in front of the camera (z = -2.0) and a black-albedo
+    // dielectric mirror strip on its upper band (y >= 2.2) to exercise
+    // `bsdf_directional_albedo` when base_color = 0.
+    mesh_scene::spawn_surface_box(
+        &mut scene.world,
+        Vec3::new(0.0, 1.1, -2.0),
+        Vec3::new(4.0, 1.1, 0.25),
+        [0.9, 0.9, 0.9],
+        0.0,
+        0.01,
+        1.0,
+    );
+    mesh_scene::spawn_surface_box(
+        &mut scene.world,
+        Vec3::new(0.0, 2.6, -2.0),
+        Vec3::new(4.0, 0.4, 0.25),
+        [0.0, 0.0, 0.0],
+        0.0,
+        0.01,
+        0.0,
+    );
+    // White diffuse wall behind the camera (z = 4.0), tall enough that the upper
+    // black dielectric strip reflects the lit wall rather than the dark ceiling.
+    mesh_scene::spawn_surface_box(
+        &mut scene.world,
+        Vec3::new(0.0, 2.25, 4.0),
+        Vec3::new(4.0, 2.75, 0.25),
+        [0.8, 0.8, 0.8],
+        0.0,
+        0.85,
+        0.0,
+    );
+    // Occluder between the lamp (x = +1.4, z = 2.6) and the left side of the wall (x < 0).
+    mesh_scene::spawn_surface_box(
+        &mut scene.world,
+        Vec3::new(-0.35, 1.5, 3.2),
+        Vec3::new(0.35, 1.4, 0.25),
+        [0.02, 0.02, 0.02],
+        0.0,
+        0.9,
+        0.0,
+    );
+    // Small point lamp raised so its sub-pixel mirror specular spike sits between
+    // the `lit` box (y=42%..68%) and the `black` box (y=10%..22%) while keeping
+    // the same horizontal shadow behind the occluder.
+    let lamp = scene.world.spawn();
+    scene.world.insert(
+        lamp,
+        helio_light_host::LightComponent::from(helio_light_api::LightRow::from(
+            helio_light_api::GpuLight {
+                position_range: [1.4, 2.75, 2.6, 8.0],
+                color_intensity: [1.0, 0.95, 0.9, 30.0],
+                shadow_index: u32::MAX,
+                light_type: 1,
+                ..Default::default()
+            },
+        )),
+    );
+
+    let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
+        .with_feature(GiSettings {
+            reflections: ReflectionQuality::Full,
+            reflection_roughness: 0.6,
+            ..Default::default()
+        })
+        .with_feature(ReferenceSettings {
+            paths_per_frame: 65_536,
+            ..Default::default()
+        });
+    let mut renderer =
+        RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
+            .with_graph(helio_mesh_host::presets::with(
+                helio_presets::Preset::Deferred,
+                &helio_feature_api::FeatureSet::new().with(helio_pass_gi::GiFeature),
+            ))
+            .with_external_device()
+            .build(
+                device.clone(),
+                queue.clone(),
+                SIZE,
+                SIZE,
+                config.surface_format,
+            );
+    let target = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: config.surface_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    let camera = Camera::perspective_look_at(
+        Vec3::new(0.0, 1.5, 0.5),
+        Vec3::new(0.0, 1.5, -2.0),
+        Vec3::Y,
+        1.0,
+        1.0,
+        0.1,
+        100.0,
+    );
+    let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
+    if let Some(display) = renderer.find_pass::<ReferenceDisplay>() {
+        display.keep_tracing(true);
+    }
+
+    let start = Instant::now();
+    let mut ref_frames = 0u32;
+    let (size, ref_words, snap_words) = loop {
+        assert!(start.elapsed() < GUARD, "mirror scene did not settle");
+        scene.world.flush_gpu_mirror(&queue);
+        rays.prepare(&scene.world).unwrap();
+        rays.publish(&mut renderer);
+        if ref_frames == 47 {
+            if let Some(display) = renderer.find_pass::<ReferenceDisplay>() {
+                display.request_snapshot();
+            }
+        }
+        renderer.render(&camera, &target).unwrap();
+        let Some(img) = renderer
+            .find_pass::<ReferenceDisplay>()
+            .and_then(ReferenceDisplay::image)
+        else {
+            continue;
+        };
+        ref_frames = img.frames;
+        if ref_frames >= 48 {
+            if let Some(snap) = img.snapshot.as_ref() {
+                break (
+                    img.size,
+                    mesh_scene::read(&device, &queue, &img.image),
+                    mesh_scene::read(&device, &queue, snap),
+                );
+            }
+        }
+    };
+
+    let [w, h] = size;
+    let ref_px: &[[f32; 4]] = bytemuck::cast_slice(&ref_words);
+    let rt_px: &[[f32; 4]] = bytemuck::cast_slice(&snap_words);
+    let lum = |c: [f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let avg_rect = |px: &[[f32; 4]],
+                    is_ref: bool,
+                    xs: std::ops::Range<u32>,
+                    ys: std::ops::Range<u32>|
+     -> f32 {
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for y in ys {
+            for x in xs.clone() {
+                let p = px[(y * w + x) as usize];
+                let c = if is_ref {
+                    let n = p[3].max(1.0);
+                    [p[0] / n, p[1] / n, p[2] / n, 1.0]
+                } else {
+                    p
+                };
+                sum += lum(c);
+                count += 1;
+            }
+        }
+        sum / count.max(1) as f32
+    };
+    // Center band of the silver mirror: right quarter sees the unoccluded lit wall,
+    // left quarter sees the occluder's shadow on the wall.
+    let lit_rt = avg_rect(
+        rt_px,
+        false,
+        (w * 60 / 100)..(w * 82 / 100),
+        (h * 42 / 100)..(h * 68 / 100),
+    );
+    let lit_ref = avg_rect(
+        ref_px,
+        true,
+        (w * 60 / 100)..(w * 82 / 100),
+        (h * 42 / 100)..(h * 68 / 100),
+    );
+    let shad_rt = avg_rect(
+        rt_px,
+        false,
+        (w * 18 / 100)..(w * 38 / 100),
+        (h * 42 / 100)..(h * 68 / 100),
+    );
+    let shad_ref = avg_rect(
+        ref_px,
+        true,
+        (w * 18 / 100)..(w * 38 / 100),
+        (h * 42 / 100)..(h * 68 / 100),
+    );
+    // Upper band of the viewport hits the black-albedo dielectric mirror strip.
+    let black_rt = avg_rect(
+        rt_px,
+        false,
+        (w * 58 / 100)..(w * 82 / 100),
+        (h * 10 / 100)..(h * 18 / 100),
+    );
+    let black_ref = avg_rect(
+        ref_px,
+        true,
+        (w * 58 / 100)..(w * 82 / 100),
+        (h * 10 / 100)..(h * 18 / 100),
+    );
+    eprintln!(
+        "mirror vs reference ({ref_frames} frames): lit rt={lit_rt:.4} ref={lit_ref:.4}, \
+         shadowed rt={shad_rt:.4} ref={shad_ref:.4}, black-dielectric rt={black_rt:.4} ref={black_ref:.4}"
+    );
+    assert!(
+        lit_ref > 0.2,
+        "reference lit wall reflection too dim: {lit_ref}"
+    );
+    assert!(
+        (lit_rt / lit_ref - 1.0).abs() < 0.15,
+        "reflected direct light mismatch: rt={lit_rt} vs ref={lit_ref}"
+    );
+    assert!(
+        shad_rt < 0.25 * lit_rt && (shad_rt - shad_ref).abs() < 0.08 * lit_ref,
+        "occluder shadow not resolved in reflection: shad_rt={shad_rt} vs shad_ref={shad_ref} (lit_rt={lit_rt})"
+    );
+    assert!(
+        black_rt > 0.005 && (black_rt / black_ref.max(1e-4) - 1.0).abs() < 0.25,
+        "black-albedo dielectric mirror must still reflect via bsdf_directional_albedo: rt={black_rt} vs ref={black_ref}"
+    );
 }

@@ -65,7 +65,8 @@ pub use gather::{
 pub use integrate::{GiIntegratePass, Held};
 pub use light::{GiLightPass, GiShadowPass};
 pub use reflections::{
-    reflection_stream, GiReflectApplyPass, GiReflectLightPass, GiReflectRaysPass, ReflectionConfig,
+    reflection_stream, GiReflectApplyPass, GiReflectLightPass, GiReflectRaysPass,
+    GiReflectResolvePass, GiReflectShadowPass, ReflectionConfig,
 };
 pub use settings::{GiQuality, GiSettings, ReflectionQuality, GI};
 
@@ -109,11 +110,16 @@ pub fn light_batch(cache: &CacheConfig) -> LightBatch {
     LightBatch::new("radiance_cache", MAX_RAYS + 2 * cache.rays)
 }
 
-/// The density questions about the cache rays' hits (a row a cache ray,
-/// from 0): what the cell's light technique gives each ray's direction, so
-/// a hit on a light both techniques find is counted once (`gi_light.wgsl`).
+/// The density questions about the cache rays' and probe hits' emissions
+/// (cache rays 0..cached, probe hits with emission after them): what the
+/// samplers give each ray's direction, so sampled emission is counted once
+/// (`gi_light.wgsl`).
 pub fn pdf_batch(config: &GiConfig) -> LightPdfBatch {
-    LightPdfBatch::new("radiance_cache", config.cache.rays, gi_stream(config))
+    LightPdfBatch::new(
+        "radiance_cache",
+        MAX_RAYS + config.cache.rays,
+        gi_stream(config),
+    )
 }
 
 /// GI's own graph keys between its passes: this frame's update and reset
@@ -122,6 +128,7 @@ pub fn pdf_batch(config: &GiConfig) -> LightPdfBatch {
 const GI_LISTS: &str = "gi_lists";
 const GI_TRACE: &str = "gi_trace";
 const GI_PENDING: &str = "gi_pending";
+const GI_PROBE_EMISSION: &str = "gi_probe_emission";
 const GI_ANSWERED: &str = "gi_answered";
 
 /// `GiTrace` (`gi_rays.wgsl`).

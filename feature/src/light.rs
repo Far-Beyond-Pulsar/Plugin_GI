@@ -129,6 +129,7 @@ pub struct GiLightPass {
     pdf_batch: LightPdfBatch,
     pdfs: LightPdfBatchBuffers,
     pending: wgpu::Buffer,
+    probe_emission: wgpu::Buffer,
     cells: wgpu::Buffer,
     cache_cells: u32,
     stats: wgpu::Buffer,
@@ -161,6 +162,7 @@ impl GiLightPass {
             storage(16, false),
             storage(25, false),
             storage(26, false),
+            storage(29, false),
         ];
         entries.extend(crate::sky_radiance_layout(4, 24));
         entries.extend(cache_entries());
@@ -220,6 +222,12 @@ impl GiLightPass {
                 u64::from(rays.capacity) * PENDING_BYTES,
                 wgpu::BufferUsages::STORAGE,
             ),
+            probe_emission: buffer(
+                device,
+                "GI probe emission",
+                u64::from(crate::MAX_RAYS) * 8,
+                wgpu::BufferUsages::STORAGE,
+            ),
             cells: buffer(
                 device,
                 "GI cell pending light",
@@ -240,6 +248,7 @@ impl GiLightPass {
             reads: helio_frame_api::static_names(&reads),
             writes: helio_frame_api::static_names(&[
                 GI_PENDING,
+                crate::GI_PROBE_EMISSION,
                 CELL_PENDING,
                 GI_ANSWERED,
                 radiance_cache::SLOTS,
@@ -353,12 +362,14 @@ impl RenderPass for GiLightPass {
                     entry(23, rays),
                     entry(25, &self.pdfs.header),
                     entry(26, &self.pdfs.queries),
+                    entry(29, &self.probe_emission),
                 ],
             },
         );
         let mut cmds = ctx.graphics_cmds();
         // The batch's count, from 0, and no samples yet; no densities yet.
         cmds.clear_buffer(&self.lights.header, 0, None);
+        cmds.clear_buffer(&self.pdfs.header, 0, None);
         self.lights.clear(&mut cmds);
         self.pdfs.clear(&mut cmds);
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -378,6 +389,7 @@ impl RenderPass for GiLightPass {
 
     fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
         frame.write_buffer_binding(GI_PENDING, &self.pending, "GILight");
+        frame.write_buffer_binding(crate::GI_PROBE_EMISSION, &self.probe_emission, "GILight");
         frame.write_buffer_binding(CELL_PENDING, &self.cells, "GILight");
         self.lights.publish(&self.batch, frame, "GILight");
         self.pdfs.publish(&self.pdf_batch, frame, "GILight");
@@ -427,6 +439,7 @@ impl GiShadowPass {
             storage(16, false),
             storage(27, true),
             storage(28, true),
+            storage(29, false),
         ];
         entries.extend(cache_entries());
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -447,6 +460,7 @@ impl GiShadowPass {
             GI_FRAME,
             GI_TRACE,
             GI_PENDING,
+            crate::GI_PROBE_EMISSION,
             CELL_PENDING,
             rays.rays,
             rays.hits,
@@ -475,6 +489,7 @@ impl GiShadowPass {
             reads: helio_frame_api::static_names(&reads),
             writes: helio_frame_api::static_names(&[
                 GI_PENDING,
+                crate::GI_PROBE_EMISSION,
                 CELL_PENDING,
                 shadows.header,
                 shadows.rays,
@@ -510,6 +525,7 @@ impl RenderPass for GiShadowPass {
             Some(frame),
             Some(trace),
             Some(pending),
+            Some(probe_emission),
             Some(cells),
             Some(rays),
             Some(hits),
@@ -526,6 +542,7 @@ impl RenderPass for GiShadowPass {
             binding(GI_FRAME),
             binding(GI_TRACE),
             binding(GI_PENDING),
+            binding(crate::GI_PROBE_EMISSION),
             binding(CELL_PENDING),
             binding(self.rays.rays),
             binding(self.rays.hits),
@@ -561,6 +578,7 @@ impl RenderPass for GiShadowPass {
                     entry(16, &self.stats),
                     entry(27, densities),
                     entry(28, radiances),
+                    entry(29, probe_emission),
                     entry(17, cache_frame),
                     entry(18, slots),
                     entry(19, entries),
