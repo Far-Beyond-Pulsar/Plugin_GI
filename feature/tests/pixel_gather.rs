@@ -316,14 +316,11 @@ fn a_glowing_box_s_indirect_diffuse_is_its_radiance_at_every_quality() {
                 .map(|v| v[0] >= 0.999)
                 .collect(),
         };
-        // Probes drop direct sampled-emitter emission (taken by `DirectLight`), so
-        // `GiResolvePass::irradiance` at `GiQuality::Probes` holds only the
-        // bounced indirect share `albedo / (1 - albedo) = 1.0`, whereas pixel
-        // gather holds the total incoming radiance `1 / (1 - albedo) = 2.0`.
-        let truth = match quality {
-            GiQuality::Probes => 1.0,
-            GiQuality::Pixels(_) => 2.0,
-        };
+        // Both probes and pixel gather drop direct sampled-emitter emission
+        // (taken by `DirectLight`), so `GiResolvePass::irradiance` holds only
+        // the bounced indirect share `albedo / (1 - albedo) = 1.0` at every
+        // quality.
+        let truth = 1.0f32;
         let (mut sum, mut error, mut count, mut corner, mut corners) = (0.0, 0.0, 0, 0.0, 0);
         for (p, open) in mean.iter().zip(&open) {
             if p[3] < 0.999 {

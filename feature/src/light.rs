@@ -145,8 +145,7 @@ pub struct GiLightPass {
 }
 
 impl GiLightPass {
-    /// The pass, counting its hits' states into `stats` ([`crate::hit_stats`]).
-    pub fn new(device: &wgpu::Device, config: &GiConfig, stats: &helio_core::FrameStats) -> Self {
+    pub(crate) fn layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         let mut entries = vec![
             uniform(0, FRAME_BYTES),
             storage(1, true),
@@ -166,6 +165,12 @@ impl GiLightPass {
         ];
         entries.extend(crate::sky_radiance_layout(4, 24));
         entries.extend(cache_entries());
+        entries
+    }
+
+    /// The pass, counting its hits' states into `stats` ([`crate::hit_stats`]).
+    pub fn new(device: &wgpu::Device, config: &GiConfig, stats: &helio_core::FrameStats) -> Self {
+        let entries = Self::layout_entries();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GI light"),
             entries: &entries,
@@ -416,16 +421,7 @@ pub struct GiShadowPass {
 }
 
 impl GiShadowPass {
-    /// The pass, counting its shadow rays into `stats`, the shadow stream's
-    /// answers `answers`; `met`, the samplers whose lights GI's rays meet
-    /// (`light_samples::pdf`'s answer for [`crate::pdf_batch`]).
-    pub fn new(
-        device: &wgpu::Device,
-        config: &GiConfig,
-        stats: &helio_core::FrameStats,
-        answers: std::sync::Arc<stream::Answers>,
-        met: u32,
-    ) -> Self {
+    pub(crate) fn layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         let mut entries = vec![
             uniform(0, FRAME_BYTES),
             uniform(5, TRACE_BYTES),
@@ -442,6 +438,20 @@ impl GiShadowPass {
             storage(29, false),
         ];
         entries.extend(cache_entries());
+        entries
+    }
+
+    /// The pass, counting its shadow rays into `stats`, the shadow stream's
+    /// answers `answers`; `met`, the samplers whose lights GI's rays meet
+    /// (`light_samples::pdf`'s answer for [`crate::pdf_batch`]).
+    pub fn new(
+        device: &wgpu::Device,
+        config: &GiConfig,
+        stats: &helio_core::FrameStats,
+        answers: std::sync::Arc<stream::Answers>,
+        met: u32,
+    ) -> Self {
+        let entries = Self::layout_entries();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GI shadow"),
             entries: &entries,

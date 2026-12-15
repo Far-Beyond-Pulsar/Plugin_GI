@@ -197,10 +197,12 @@ pub struct GpuFrame {
     pub ground: [f32; 4],
     /// This frame's ray rotation (a unit quaternion).
     pub rotation: [f32; 4],
-    /// Probes updated this frame, probes reset this frame.
+    /// Probes updated this frame, probes reset this frame, and the GPU-side
+    /// held-probe ring slot (`frame % 4`).
     pub updated: u32,
     pub reset: u32,
-    pub _pad: [u32; 2],
+    pub held_slot: u32,
+    pub _pad: u32,
 }
 
 pub const FRAME_BYTES: u64 = std::mem::size_of::<GpuFrame>() as u64;

@@ -32,6 +32,7 @@ use helio_feature_api::{
     BuildEnv, Feature, FeatureRegistrar, NodeBuild, NodeDescriptor, ParamDesc,
 };
 use helio_frame_api::lighting::indirect_occlusion::OfferIndirectOcclusion;
+use helio_frame_api::lighting::traced_specular::OfferTracedSpecular;
 use helio_frame_api::lighting::{
     claim_specular_layer, inputs_order, specular_layers, InputsOrder, SpecularLayers,
 };
@@ -144,13 +145,11 @@ fn build_update(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         crate::shadow_stream(&config.cache),
     );
     let answers = [rays, shadows].map(|s| stream::answers(build.env, &s));
-    let held = crate::integrate::Held::default();
     build.graph.add_pass(Box::new(GiPass::new(
         &device,
         config,
         &stats,
         answers[0].clone(),
-        held.clone(),
     )));
     build.graph.add_pass(Box::new(RadianceCache::new(
         &device,
@@ -178,7 +177,6 @@ fn build_update(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         &device,
         answers.clone(),
         &shadows,
-        held,
     )));
     build.graph.add_pass(Box::new(RadianceCacheFold::new(
         &device,
@@ -212,6 +210,17 @@ impl Feature for GiFeature {
         registrar.swappable::<GiReflectResolvePass>();
         registrar.swappable::<GiReflectApplyPass>();
         registrar.indirect_occlusion(Arc::new(occlusion_distance));
+        registrar.traced_specular(Arc::new(|env| {
+            let config = settings(env).reflection_config()?;
+            if !resolves(env)
+                || !view_of(env).is_primary()
+                || specular_layers(env) != SpecularLayers::Read
+                || !env.plans(&helio_feature_api::pass_kind(REFLECTIONS))
+            {
+                return None;
+            }
+            Some(config.max_roughness)
+        }));
         registrar.node(
             node(
                 UPDATE,

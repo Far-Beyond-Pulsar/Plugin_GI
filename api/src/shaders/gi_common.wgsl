@@ -38,9 +38,12 @@ struct GiFrame {
     ground: vec4<f32>,
     // This frame's ray rotation (a unit quaternion).
     rotation: vec4<f32>,
-    // Probes updated this frame, probes reset this frame.
+    // Probes updated this frame, probes reset this frame, and the GPU-side
+    // held-probe ring slot (`frame % 4`).
     updated: u32,
     reset: u32,
+    held_slot: u32,
+    _pad: u32,
 }
 
 // Probe `index`'s level, and its logical coordinates in its grid.

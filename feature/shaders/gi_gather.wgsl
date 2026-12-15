@@ -243,6 +243,16 @@ const NEAR_SLICES: u32 = 4u;
 // The frame's statistics: the shadow stream's count (`rays.gi_pixels_shadow`).
 @group(0) @binding(38) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(40) var<storage, read_write> ray_origins: array<u32>;
+// The density batch `gi_pixels_pdf`: hits with emission ask light samplers
+// whether a direct sampler already covers them (`gather_hits` -> `gather_shadow`),
+// matching `GiLightPass` probes so sampled emitters are not double-counted.
+@group(0) @binding(41) var<storage, read_write> pdf_header: array<atomic<u32>, 4>;
+@group(0) @binding(42) var<storage, read_write> pdf_queries: array<LightPdfQuery>;
+@group(0) @binding(43) var<storage, read> pdf_densities: array<f32>;
+// Per-texel `(packed_emitted, pdf_row)` (GATHER_NONE when no emission).
+@group(0) @binding(44) var<storage, read_write> gather_emission: array<vec2<u32>>;
+
+override GATHER_LIGHTS_MET: u32 = 0u;
 
 fn hit_samples() -> u32 {
     return max((gather.info.z >> 8u) & 0xffu, 1u);
@@ -775,13 +785,18 @@ fn met(row: u32) -> Met {
 
 var<workgroup> w_rows: atomic<u32>;
 var<workgroup> w_base: u32;
+var<workgroup> w_pdf_rows: atomic<u32>;
+var<workgroup> w_pdf_base: u32;
 var<workgroup> w_states: array<atomic<u32>, GI_HIT_STATES>;
 
 // A workgroup of 64 texels: each one's hit's light (module docs), its light
 // queries in one block of the batch.
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    if li == 0u { atomicStore(&w_rows, 0u); }
+    if li == 0u {
+        atomicStore(&w_rows, 0u);
+        atomicStore(&w_pdf_rows, 0u);
+    }
     if li < GI_HIT_STATES { atomicStore(&w_states[li], 0u); }
     workgroupBarrier();
     let traced = traced_size();
@@ -796,6 +811,9 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
     var query_space = 0u;
     var query_seed = 0u;
     var want = false;
+    var emit_packed = 0u;
+    var pdf_query = LightPdfQuery(vec3<f32>(0.0), 0.0, 0u, 0u, 0u, 0u);
+    var want_pdf = false;
     if i < n && rays_in[i].t_max > 0.0 && gather_answer.x != 0u {
         let ray = rays_in[i];
         let m = met(i);
@@ -812,7 +830,15 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
             atomicAdd(&w_states[lit.miss], 1u);
             if lit.finer { atomicAdd(&w_states[GI_HIT_FINER], 1u); }
             if lit.claimed { atomicAdd(&w_states[select(GI_HIT_CLAIMED, GI_HIT_CLAIMED_FINER, lit.finer)], 1u); }
-            light.rest = scene_pack_radiance(lit.reflected + lit.emitted);
+            light.rest = scene_pack_radiance(lit.reflected);
+            if any(lit.emitted > vec3<f32>(0.0)) {
+                emit_packed = scene_pack_radiance(lit.emitted);
+                pdf_query = light_pdf_query_of(
+                    light_query_point(ray.origin, 0.0, ray.dir, false, vec2<f32>(0.0), 0u, space),
+                    i,
+                );
+                want_pdf = true;
+            }
             light.cache_y = cache_luminance(m.point, m.normal, footprint, surface, space, ray.dir);
             // Its direct light: `k` light-tree candidates evaluated by weighted
             // RIS (1 shadow ray), two-sided where light passes through it.
@@ -829,10 +855,14 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
     }
     var slot = 0u;
     if want { slot = atomicAdd(&w_rows, k); }
+    var pdf_slot = 0u;
+    if want_pdf { pdf_slot = atomicAdd(&w_pdf_rows, 1u); }
     workgroupBarrier();
     if li == 0u {
         let here = atomicLoad(&w_rows);
         w_base = select(0u, atomicAdd(&light_header[3], here), here > 0u);
+        let phere = atomicLoad(&w_pdf_rows);
+        w_pdf_base = select(0u, atomicAdd(&pdf_header[3], phere), phere > 0u);
     }
     if li < GI_HIT_STATES {
         let count = atomicLoad(&w_states[li]);
@@ -847,7 +877,16 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
             light_queries[light.row + j] = light_query_point(query_pos, query_footprint, query_normal, query_both, u, sj, query_space);
         }
     }
-    if i < n { hit_light[i] = light; }
+    if i < n {
+        hit_light[i] = light;
+        if want_pdf {
+            let pdf_at = w_pdf_base + pdf_slot;
+            pdf_queries[pdf_at] = pdf_query;
+            gather_emission[i] = vec2<u32>(emit_packed, pdf_at);
+        } else {
+            gather_emission[i] = vec2<u32>(0u, GATHER_NONE);
+        }
+    }
 }
 
 // The light batch's dispatch for the samplers, from its count.
@@ -858,6 +897,11 @@ fn gather_hits_header() {
     atomicStore(&light_header[0], light_header_groups.x);
     atomicStore(&light_header[1], light_header_groups.y);
     atomicStore(&light_header[2], light_header_groups.z);
+    let pdf_count = atomicLoad(&pdf_header[3]);
+    let pdf_groups = ray_stream_groups(pdf_count);
+    atomicStore(&pdf_header[0], pdf_groups.x);
+    atomicStore(&pdf_header[1], pdf_groups.y);
+    atomicStore(&pdf_header[2], pdf_groups.z);
 }
 
 // A workgroup of 64 texels: each one's light sample's light at its hit,
@@ -876,6 +920,12 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
     var want = false;
     if i < traced.x * traced.y {
         light = hit_light[i];
+        let em = gather_emission[i];
+        if em.y != GATHER_NONE && (GATHER_LIGHTS_MET == 0u || pdf_densities[em.y] == 0.0) {
+            light.rest = scene_pack_radiance(
+                scene_unpack_radiance(light.rest) + scene_unpack_radiance(em.x),
+            );
+        }
         if light.row != GATHER_NONE {
             let k = hit_samples();
             let base_row = light.row;

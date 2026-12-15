@@ -378,6 +378,27 @@ pub struct RadianceCache {
 }
 
 impl RadianceCache {
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 12] {
+        [
+            uniform(0, RadianceCacheFrame::BYTES),
+            storage(1, false),
+            storage(2, false),
+            storage(3, false),
+            storage(4, false),
+            storage(5, false),
+            uniform(6, FRAME_BYTES),
+            storage(7, false),
+            storage(8, false),
+            storage(9, false),
+            storage(10, false),
+            storage(11, false),
+        ]
+    }
+
+    pub(crate) fn args_layout_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+        [storage(0, false)]
+    }
+
     /// The cache of `config`, its rays in GI's stream `rays`.
     pub fn new(
         device: &wgpu::Device,
@@ -387,24 +408,11 @@ impl RadianceCache {
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GI radiance cache"),
-            entries: &[
-                uniform(0, RadianceCacheFrame::BYTES),
-                storage(1, false),
-                storage(2, false),
-                storage(3, false),
-                storage(4, false),
-                storage(5, false),
-                uniform(6, FRAME_BYTES),
-                storage(7, false),
-                storage(8, false),
-                storage(9, false),
-                storage(10, false),
-                storage(11, false),
-            ],
+            entries: &Self::layout_entries(),
         });
         let args_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GI radiance cache dispatches"),
-            entries: &[storage(0, false)],
+            entries: &Self::args_layout_entries(),
         });
         let module = module(device);
         let pipeline_layout = pipeline_layout(device, "GI radiance cache", &layout);
@@ -587,6 +595,23 @@ pub struct RadianceCacheFold {
 }
 
 impl RadianceCacheFold {
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 12] {
+        [
+            uniform(0, RadianceCacheFrame::BYTES),
+            storage(2, false),
+            storage(3, false),
+            storage(4, false),
+            storage(5, false),
+            uniform(6, FRAME_BYTES),
+            storage(10, false),
+            storage(12, true),
+            storage(13, true),
+            storage(14, true),
+            storage(15, true),
+            storage(16, true),
+        ]
+    }
+
     pub fn new(
         device: &wgpu::Device,
         config: CacheConfig,
@@ -597,20 +622,7 @@ impl RadianceCacheFold {
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GI radiance cache fold"),
-            entries: &[
-                uniform(0, RadianceCacheFrame::BYTES),
-                storage(2, false),
-                storage(3, false),
-                storage(4, false),
-                storage(5, false),
-                uniform(6, FRAME_BYTES),
-                storage(10, false),
-                storage(12, true),
-                storage(13, true),
-                storage(14, true),
-                storage(15, true),
-                storage(16, true),
-            ],
+            entries: &Self::layout_entries(),
         });
         let module = module(device);
         let pipeline_layout = pipeline_layout(device, "GI radiance cache fold", &layout);
