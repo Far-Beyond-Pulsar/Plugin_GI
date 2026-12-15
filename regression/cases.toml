@@ -226,3 +226,57 @@ type = "log"
 id = "deferred_light_ms"
 prefix = "[timings] DeferredLight "
 report_only = true
+
+[[case]]
+name = "gi_outdoor_no_rq"
+guards = """
+The open mesh scene on the tier without hardware ray queries
+(`--no-ray-queries`, setting `hardware_ray_queries = false`): shadow atlas
+owned by `lights`, view-depth PSSM cascades, physical PCSS, atlas occlusion
+tracer, and Z-binned light culling."""
+exe = "outdoor_gi"
+package = "gi-examples"
+args = ["--no-ray-queries"]
+timeout_s = 1200
+env = { HELIO_LOOK_AROUND = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "1200", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "gpu_graphics_ms"
+prefix = "[timings] __graph_graphics "
+report_only = true
+
+[[case]]
+name = "gi_outdoor_analytic"
+guards = """
+The open mesh scene with `DirectQuality::Analytic` (`HELIO_DIRECT_QUALITY=analytic`):
+closed-form deferred lighting over Z-binned tile bitmasks with the shadow atlas
+and `DirectInfinite` sun visibility."""
+exe = "outdoor_gi"
+package = "gi-examples"
+timeout_s = 1200
+env = { HELIO_DIRECT_QUALITY = "analytic", HELIO_LOOK_AROUND = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "1200", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "gpu_graphics_ms"
+prefix = "[timings] __graph_graphics "
+report_only = true

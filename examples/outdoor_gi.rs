@@ -167,6 +167,7 @@ impl ApplicationHandler for App {
                 .expect("window"),
         );
         let size = window.inner_size();
+        let hardware_ray_queries = !std::env::args().any(|a| a == "--no-ray-queries");
         let mut graphics = pollster::block_on(HelioGraphicsContext::new(
             window.clone(),
             size.width.max(1),
@@ -174,6 +175,7 @@ impl ApplicationHandler for App {
             HelioGraphicsConfig {
                 application_name: "Outdoor GI".into(),
                 surface_usage: capture.usage(),
+                hardware_ray_queries,
                 ..Default::default()
             },
         ))
@@ -186,11 +188,16 @@ impl ApplicationHandler for App {
         }));
         // Open ground: GI's finest probes a metre apart, as the voxel
         // examples set it; every other GI setting the default.
+        let direct = helio_light_api::DirectSettings::default().with_choices(|key| {
+            std::env::var(format!("HELIO_DIRECT_{}", key.to_ascii_uppercase())).ok()
+        });
         let config = RendererConfig::new(size.width, size.height, format)
+            .with_hardware_ray_queries(hardware_ray_queries)
             .with_feature(helio_light_api::ShadowSettings {
                 quality: helio_light_api::ShadowQuality::Ultra,
                 ..Default::default()
             })
+            .with_feature(direct)
             .with_feature(common::gi_settings(helio_pass_gi::GiSettings {
                 probe_spacing: Some(1.0),
                 ..Default::default()
