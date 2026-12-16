@@ -316,6 +316,11 @@ fn a_glowing_box_s_indirect_diffuse_is_its_radiance_at_every_quality() {
                 .map(|v| v[0] >= 0.999)
                 .collect(),
         };
+        // Both probes and pixel gather drop direct sampled-emitter emission
+        // (taken by `DirectLight`), so `GiResolvePass::irradiance` holds only
+        // the bounced indirect share `albedo / (1 - albedo) = 1.0` at every
+        // quality.
+        let truth = 1.0f32;
         let (mut sum, mut error, mut count, mut corner, mut corners) = (0.0, 0.0, 0, 0.0, 0);
         for (p, open) in mean.iter().zip(&open) {
             if p[3] < 0.999 {
@@ -324,19 +329,19 @@ fn a_glowing_box_s_indirect_diffuse_is_its_radiance_at_every_quality() {
             let value = (p[0] + p[1] + p[2]) / 3.0;
             if *open {
                 sum += value;
-                error += (value / 2.0 - 1.0).abs();
+                error += (value / truth - 1.0).abs();
                 count += 1;
             } else {
                 corner += value;
                 corners += 1;
             }
         }
-        let ratio = sum / count.max(1) as f32 / 2.0;
+        let ratio = sum / count.max(1) as f32 / truth;
         let relative = error / count.max(1) as f32;
         eprintln!(
             "{quality:?}: {count} open pixels, mean / truth {ratio:.4}, mean |relative error| \
              {relative:.4}; {corners} near-field pixels at {:.4}",
-            corner / corners.max(1) as f32 / 2.0
+            corner / corners.max(1) as f32 / truth
         );
         // Most of the image away from the box's edges (a block's footprint
         // from them at the coarsest block).

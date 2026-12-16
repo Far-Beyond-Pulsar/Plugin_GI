@@ -9,6 +9,7 @@
 //!use frame_surface_stops
 //!use gi_common
 //!use gi_sample
+//!use frame_hash
 //!use gi_rays
 //!use gi_hit
 // The light of GI's rays' hits (README.md, "The frame"), once every tracer
@@ -35,6 +36,15 @@
 // sides that take it (`gi_hit_direct`) and a cell's as irradiance there,
 // into `gi_pending` and `cell_pending`, waiting on shadow rays toward the
 // light, compacted into the shadow stream.
+//
+// A cache ray's hit on a light its cell's light sample may draw too (an
+// emitter some sampler samples: `light_samples::pdf` answers its density at
+// the cell's point) is counted by both techniques, each weighted by the
+// balance heuristic (a cell takes one light sample a ray: equal counts):
+// the hit's emission against the light sample's density of the ray's
+// direction, the cell's light sample against the cosine density of its
+// rays. Both are the cell's direct light (a reader that lights a hit with
+// its own light sample takes the cell's indirect alone).
 
 @group(0) @binding(0) var<uniform> frame_gi: GiFrame;
 @group(0) @binding(1) var<storage, read> gi_probes: array<u32>;
@@ -74,6 +84,16 @@
 // What a cache ray leaves its cell (`CachePending`), a row a cache ray.
 @group(0) @binding(22) var<storage, read_write> cell_pending: array<CachePending>;
 @group(0) @binding(23) var<storage, read> gi_rays: array<SceneRay>;
+// The density questions about the cache rays' hits (a row a cache ray, from
+// 0: `light_pdf_query_of` the cell's own query) and their answers.
+@group(0) @binding(25) var<storage, read_write> pdf_header: array<atomic<u32>, 4>;
+@group(0) @binding(26) var<storage, read_write> pdf_queries: array<LightPdfQuery>;
+@group(0) @binding(27) var<storage, read> densities: array<f32>;
+@group(0) @binding(28) var<storage, read> radiances: array<vec4<f32>>;
+// Each probe ray's packed material emission (`x`) and PDF query row (`y`, or
+// `GI_NO_ROW`), so `gi_shadow` drops sampled emission (`densities > 0.0`)
+// while keeping unsampled emission (`densities == 0.0`).
+@group(0) @binding(29) var<storage, read_write> probe_emission: array<vec2<u32>>;
 
 override GI_SHADOW_STAT: u32 = 0u;
 // Whether the probes claim and mark the cells their hits read: where there
@@ -117,10 +137,16 @@ fn hit_stat(probe: bool, k: u32) -> u32 {
 var<workgroup> w_states: array<atomic<u32>, GI_HIT_STATES>;
 // Cells the cache lights a frame at most (`CacheConfig::cells`).
 override CACHE_CELLS: u32 = 8192u;
+// The samplers whose lights GI's rays can meet (`light_samples::pdf`'s
+// answer, a bit a sampler number): a light sample of any other sampler is
+// counted whole.
+override GI_LIGHTS_MET: u32 = 0u;
 
 var<workgroup> w_rows: atomic<u32>;
+var<workgroup> w_pdf_rows: atomic<u32>;
 var<workgroup> w_hit: atomic<u32>;
 var<workgroup> w_base: u32;
+var<workgroup> w_pdf_base: u32;
 var<workgroup> w_cache: u32;
 
 // The cache's rays this frame.
@@ -134,6 +160,7 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     if probe && wg.x >= frame_gi.updated { return; }
     if li == 0u {
         atomicStore(&w_rows, 0u);
+        atomicStore(&w_pdf_rows, 0u);
         atomicStore(&w_hit, 0u);
         w_cache = cache_rays_count();
     }
@@ -158,7 +185,7 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
         row = wg.x * GI_RAYS + li;
         origin = gi_probe_position(gi_lists[wg.x]);
         dir = gi_ray_dir(li, frame_gi.rotation);
-        behind = gi_ray_offset(origin + eye);
+        behind = scene_surface_offset(origin + eye, 0.0);
     } else {
         r = first + li;
         live = r < cached;
@@ -173,17 +200,20 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
         }
     }
     var pending = GiPending(0u, 0u, 0.0, GI_NO_ROW);
-    var cell = CachePending(0u, GI_NO_ROW, 0u, 0u);
+    var cell = CachePending(0u, GI_NO_ROW, 0u, 0u, 0u);
     var rest = vec3<f32>(0.0);
     // A cache ray's hit: the light it reflects of the cache's own.
     var bounced = vec3<f32>(0.0);
     var hit_query: LightQuery;
     var cell_query: LightQuery;
+    var probe_pdf_query: LightPdfQuery;
     var want_hit = false;
+    var want_probe_pdf = false;
+    var probe_emit = 0u;
     // A probe's hit lit on the spot while its cell is new (`gi_integrate`'s
     // readiness).
     var waiting = false;
-    let seed = gi_hash(row ^ gi_trace.info.x);
+    let seed = frame_hash(row ^ gi_trace.info.x);
     if live {
         let hit = ray_hits[row];
         if hit.t > 0.0 {
@@ -212,10 +242,23 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
                 if lit.finer { atomicAdd(&w_states[GI_HIT_FINER], 1u); }
                 if lit.claimed { atomicAdd(&w_states[select(GI_HIT_CLAIMED, GI_HIT_CLAIMED_FINER, lit.finer)], 1u); }
                 bounced = lit.reflected;
-                rest = lit.emitted;
-                // A probe takes the hit's whole light; a cache ray's cell
-                // folds what the hit reflects of the cache apart.
-                if probe { rest += bounced; }
+                // A probe checks LightPdfBatch for hits with emission and drops
+                // sampled emission in `gi_shadow`, keeping only unsampled emission;
+                // a cache ray's cell folds bounced light apart and MIS-weights
+                // sampled emission in `gi_shadow`.
+                if probe {
+                    rest = bounced;
+                    if any(lit.emitted > vec3<f32>(0.0)) {
+                        probe_emit = scene_pack_radiance(lit.emitted);
+                        probe_pdf_query = light_pdf_query_of(
+                            light_query_point(origin + eye, 0.0, dir, false, vec2<f32>(0.0), 0u, space),
+                            row,
+                        );
+                        want_probe_pdf = true;
+                    }
+                } else {
+                    rest = lit.emitted;
+                }
                 // A cache ray's hit the cache has no light for: no bounced
                 // light from it (the probes' irradiance there would carry
                 // light into the cache across what its cells keep apart: a
@@ -229,9 +272,9 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
                     // One light sample at the hit, as wide as the ray's
                     // footprint there, from both sides where its far side
                     // takes it and light passes through.
-                    let u = vec2<f32>(f32(gi_hash(seed ^ 0x68e31da4u) >> 8u), f32(gi_hash(seed ^ 0xb5297a4du) >> 8u)) / 16777216.0;
+                    let u = vec2<f32>(f32(frame_hash(seed ^ 0x68e31da4u) >> 8u), f32(frame_hash(seed ^ 0xb5297a4du) >> 8u)) / 16777216.0;
                     let both = (sides & GI_SIDE_FAR) != 0u && any(through > vec3<f32>(0.0));
-                    hit_query = light_query_point(at + eye, footprint, n, both, u, gi_hash(seed), space);
+                    hit_query = light_query_point(at + eye, footprint, n, both, u, frame_hash(seed), space);
                     pending.light = sides;
                     waiting = probe && lit.waiting;
                     want_hit = true;
@@ -244,9 +287,11 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
             // The cell's own direct light: one light sample at its point (the
             // ray's origin), as wide as the cell, on its side.
             let e = radiance_cache_entries[cache_list[r / CACHE_RAYS]];
-            let cs = gi_hash(seed ^ 0x1b873593u);
-            let u = vec2<f32>(f32(gi_hash(cs ^ 0x68e31da4u) >> 8u), f32(gi_hash(cs ^ 0xb5297a4du) >> 8u)) / 16777216.0;
-            cell_query = light_query_point(origin + eye, radiance_cache_size(e.key.tag & 31u), scene_unpack_unit(e.normal), false, u, gi_hash(cs), space);
+            let cs = frame_hash(seed ^ 0x1b873593u);
+            let u = vec2<f32>(f32(frame_hash(cs ^ 0x68e31da4u) >> 8u), f32(frame_hash(cs ^ 0xb5297a4du) >> 8u)) / 16777216.0;
+            cell_query = light_query_point(origin + eye, radiance_cache_size(e.key.tag & 31u), scene_unpack_unit(e.normal), false, u, frame_hash(cs), space);
+            // What the ray met, asked as the cell's light technique sees it.
+            pdf_queries[r] = light_pdf_query_of(cell_query, row);
         }
     }
     pending.rest = scene_pack_radiance(rest);
@@ -255,10 +300,14 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     let rows = u32(want_hit) + u32(want_cell);
     var slot = 0u;
     if rows > 0u { slot = atomicAdd(&w_rows, rows); }
+    var pdf_slot = 0u;
+    if want_probe_pdf { pdf_slot = atomicAdd(&w_pdf_rows, 1u); }
     workgroupBarrier();
     if li == 0u {
         let here = atomicLoad(&w_rows);
         w_base = select(0u, atomicAdd(&light_header[3], here), here > 0u);
+        let phere = atomicLoad(&w_pdf_rows);
+        w_pdf_base = select(0u, atomicAdd(&pdf_header[3], phere), phere > 0u);
         if atomicLoad(&w_hit) != 0u { atomicOr(&gi_answered[0], 1u); }
     }
     if li < GI_HIT_STATES {
@@ -278,16 +327,32 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
         light_queries[at] = cell_query;
         cell_pending[r] = cell;
     }
+    if probe && live {
+        var probe_pdf_row = GI_NO_ROW;
+        if want_probe_pdf {
+            probe_pdf_row = w_cache + w_pdf_base + pdf_slot;
+            pdf_queries[probe_pdf_row] = probe_pdf_query;
+        }
+        probe_emission[row] = vec2<u32>(probe_emit, probe_pdf_row);
+    }
     if live { gi_pending[row] = pending; }
 }
 
-// The light batch's dispatch for the samplers, from its count.
+// The light batch's dispatch for the samplers, from its count; the density
+// questions', cache rays plus any probe hits with emission.
 @compute @workgroup_size(1)
 fn gi_light_header() {
     let count = atomicLoad(&light_header[3]);
-    atomicStore(&light_header[0], (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP);
-    atomicStore(&light_header[1], 1u);
-    atomicStore(&light_header[2], 1u);
+    let light_header_groups = ray_stream_groups(count);
+    atomicStore(&light_header[0], light_header_groups.x);
+    atomicStore(&light_header[1], light_header_groups.y);
+    atomicStore(&light_header[2], light_header_groups.z);
+    let asked = cache_rays_count() + atomicLoad(&pdf_header[3]);
+    let pdf_header_groups = ray_stream_groups(asked);
+    atomicStore(&pdf_header[0], pdf_header_groups.x);
+    atomicStore(&pdf_header[1], pdf_header_groups.y);
+    atomicStore(&pdf_header[2], pdf_header_groups.z);
+    atomicStore(&pdf_header[3], asked);
 }
 
 // A workgroup a probe's rays, then one for 64 cache rays.
@@ -306,27 +371,55 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
     let live = probe || r < cached;
     let row = select(frame_gi.updated * GI_RAYS + r, wg.x * GI_RAYS + li, probe);
     var pending = GiPending(0u, 0u, 0.0, GI_NO_ROW);
-    var cell = CachePending(0u, GI_NO_ROW, 0u, 0u);
+    var cell = CachePending(0u, GI_NO_ROW, 0u, 0u, 0u);
     // Up to two shadow rays: the hit's, then the cell's.
     var first_ray: SceneRay;
     var second_ray: SceneRay;
+    // Their rows' questions: the light sampled and the surface left (a
+    // cell's ray leaves no surface).
+    var first_ask = SceneHit(0.0, 0u, 0u, 0u);
+    var second_ask = SceneHit(0.0, 0u, 0u, 0u);
     var count = 0u;
     if live {
         pending = gi_pending[row];
         if !probe { cell = cell_pending[r]; }
         let ray = gi_rays[row];
         let space = scene_ray_space(ray);
+        // A cache ray's cosine density along its direction, at its cell.
+        var cell_normal = vec3<f32>(0.0, 1.0, 0.0);
+        if probe {
+            let pe = probe_emission[row];
+            if pe.y != GI_NO_ROW && densities[pe.y] == 0.0 {
+                pending.rest = scene_pack_radiance(scene_unpack_radiance(pending.rest) + scene_unpack_radiance(pe.x));
+            }
+        }
+        if !probe {
+            cell_normal = scene_unpack_unit(radiance_cache_entries[cache_list[r / CACHE_RAYS]].normal);
+            // Its hit on a light the cell's sample may draw: the hit's
+            // emission is the cell's direct light, by its share (taking the
+            // sampler's linear `f32` radiance directly when owned).
+            let drawn = densities[r];
+            let rad_ans = radiances[r];
+            if drawn > 0.0 {
+                let w = light_mis_balance(max(dot(cell_normal, ray.dir), 0.0) / BSDF_PI, drawn);
+                let emitted = select(scene_unpack_radiance(pending.rest), rad_ans.xyz, rad_ans.w > 0.0);
+                cell.emitted = scene_pack_radiance(emitted * w);
+                pending.rest = 0u;
+            }
+        }
         if pending.row != GI_NO_ROW {
             let sample = light_samples[pending.row & GI_ROW_INDEX];
             let waiting = pending.row & GI_ROW_WAITING;
             // A cache ray's light waits on no shadow ray; a probe's hit lit
             // on the spot keeps that it was, and whether its cell was new.
             pending.row = select(GI_NO_ROW, GI_ROW_INDEX | waiting, probe);
-            let direct = gi_hit_direct(ray_surfaces[row], sample, pending.light);
+            let direct = gi_hit_direct(ray_surfaces[row], ray.dir, sample, pending.light);
             pending.light = 0u;
             if direct.lit {
                 let p = ray.origin + ray.dir * ray_hits[row].t;
-                first_ray = gi_shadow_ray(p + direct.side * gi_ray_offset(p), sample, scene_ray_footprint(ray, ray_hits[row].t), space);
+                let footprint = scene_ray_footprint(ray, ray_hits[row].t);
+                first_ray = gi_shadow_ray(p + direct.side * scene_surface_offset(p, footprint), sample, footprint, space);
+                first_ask = scene_occlusion_ask(sample.light, scene_hit_origin(ray_hits[row]));
                 pending.light = scene_pack_radiance(direct.light);
                 pending.row = waiting;
                 count = 1u;
@@ -338,11 +431,21 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
             if light_sample_found(sample) {
                 let entry = radiance_cache_entries[cache_list[r / CACHE_RAYS]];
                 let n = scene_unpack_unit(entry.normal);
-                let e = light_sample_radiance(sample) * max(dot(n, light_sample_dir(sample)), 0.0);
+                let cos_l = max(dot(n, light_sample_dir(sample)), 0.0);
+                // Its share against the cell's rays, where they can meet it.
+                var w = 1.0;
+                if light_sample_met(sample, GI_LIGHTS_MET) {
+                    w = light_mis_balance(light_sample_pdf(sample), cos_l / BSDF_PI);
+                }
+                let e = light_sample_radiance(sample) * cos_l * w;
                 if any(e > vec3<f32>(0.0)) {
-                    // As wide as the cell it stands for.
-                    let shadow = gi_shadow_ray(ray.origin, sample, radiance_cache_size(entry.key.tag & 31u), space);
-                    if count == 0u { first_ray = shadow; } else { second_ray = shadow; }
+                    // As wide as the cell it stands for, offset once from the
+                    // cell point rather than double-offsetting `ray.origin`.
+                    let p0 = radiance_cache_entry_point(entry);
+                    let cell_width = radiance_cache_size(entry.key.tag & 31u);
+                    let shadow = gi_shadow_ray(p0 + n * scene_surface_offset(p0, cell_width), sample, cell_width, space);
+                    let ask = scene_occlusion_ask(sample.light, 0u);
+                    if count == 0u { first_ray = shadow; first_ask = ask; } else { second_ray = shadow; second_ask = ask; }
                     cell.light = scene_pack_radiance(e);
                     cell.row = count;
                     count += 1u;
@@ -362,11 +465,11 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
     let base = w_base + slot;
     if count > 0u {
         shadow_rays[base] = first_ray;
-        shadow_hits[base] = SceneHit(0.0, 0u, 0u, 0u);
+        shadow_hits[base] = first_ask;
     }
     if count > 1u {
         shadow_rays[base + 1u] = second_ray;
-        shadow_hits[base + 1u] = SceneHit(0.0, 0u, 0u, 0u);
+        shadow_hits[base + 1u] = second_ask;
     }
     if pending.row != GI_NO_ROW && (pending.row & GI_ROW_INDEX) != GI_ROW_INDEX { pending.row += base; }
     if cell.row != GI_NO_ROW { cell.row += base; }
@@ -381,8 +484,9 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
 @compute @workgroup_size(1)
 fn gi_shadow_header() {
     let count = atomicLoad(&shadow_header[3]);
-    atomicStore(&shadow_header[0], (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP);
-    atomicStore(&shadow_header[1], 1u);
-    atomicStore(&shadow_header[2], 1u);
+    let shadow_header_groups = ray_stream_groups(count);
+    atomicStore(&shadow_header[0], shadow_header_groups.x);
+    atomicStore(&shadow_header[1], shadow_header_groups.y);
+    atomicStore(&shadow_header[2], shadow_header_groups.z);
     atomicAdd(&stats[GI_SHADOW_STAT], count);
 }

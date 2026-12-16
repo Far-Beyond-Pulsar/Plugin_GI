@@ -182,15 +182,18 @@ impl ApplicationHandler for App {
             return;
         }
 
-        let window = Arc::new(
-            event_loop
-                .create_window(
-                    Window::default_attributes()
-                        .with_title("Helio – Indoor Cathedral")
-                        .with_inner_size(winit::dpi::LogicalSize::new(1280u32, 720u32)),
-                )
-                .expect("window"),
-        );
+        let w = std::env::var("HELIO_WINDOW_WIDTH")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok());
+        let h = std::env::var("HELIO_WINDOW_HEIGHT")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok());
+        let attrs = Window::default_attributes().with_title("Helio – Indoor Cathedral");
+        let attrs = match (w, h) {
+            (Some(w), Some(h)) => attrs.with_inner_size(winit::dpi::PhysicalSize::new(w, h)),
+            _ => attrs.with_inner_size(winit::dpi::LogicalSize::new(1280u32, 720u32)),
+        };
+        let window = Arc::new(event_loop.create_window(attrs).expect("window"));
 
         let capture = SurfaceCapture::from_env();
         let size = window.inner_size();
@@ -219,7 +222,11 @@ impl ApplicationHandler for App {
                 quality: helio_light_api::ShadowQuality::Ultra,
                 ..Default::default()
             })
-            .with_feature(common::gi_settings(Default::default()));
+            .with_feature(common::gi_settings(Default::default()))
+            .with_feature(common::direct_settings())
+            // `HELIO_REFERENCE_<KEY>`: the reference path tracer's settings by a
+            // run's choices (`max_depth` 1: the direct-light reference).
+            .with_feature(helio_capture::reference_settings(Default::default()));
         let mut scene_db = new_scene_db_with_gpu_mirror(&device, &queue);
         let graph_scene_db = scene_db_handle(&scene_db);
         let mut renderer = RendererBuilder::new(config, graph_scene_db.clone())

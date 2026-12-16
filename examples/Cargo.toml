@@ -28,6 +28,7 @@ helio = { workspace = true }
 helio-bake = { workspace = true }
 helio-bake-host = { workspace = true }
 helio-core = { workspace = true }
+helio-capture = { workspace = true }
 helio-feature-api = { workspace = true }
 helio-mesh-api = { workspace = true }
 helio-pass-debug-overlay = { workspace = true }

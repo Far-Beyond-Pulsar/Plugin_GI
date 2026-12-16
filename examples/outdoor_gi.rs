@@ -78,6 +78,7 @@ struct AppState {
     rays: SceneRays,
     capture: SurfaceCapture,
     cam_pos: Vec3,
+    base_cam_yaw: f32,
     cam_yaw: f32,
     cam_pitch: f32,
     look_around: bool,
@@ -167,6 +168,7 @@ impl ApplicationHandler for App {
                 .expect("window"),
         );
         let size = window.inner_size();
+        let hardware_ray_queries = !std::env::args().any(|a| a == "--no-ray-queries");
         let mut graphics = pollster::block_on(HelioGraphicsContext::new(
             window.clone(),
             size.width.max(1),
@@ -174,6 +176,7 @@ impl ApplicationHandler for App {
             HelioGraphicsConfig {
                 application_name: "Outdoor GI".into(),
                 surface_usage: capture.usage(),
+                hardware_ray_queries,
                 ..Default::default()
             },
         ))
@@ -186,15 +189,23 @@ impl ApplicationHandler for App {
         }));
         // Open ground: GI's finest probes a metre apart, as the voxel
         // examples set it; every other GI setting the default.
+        let direct = helio_light_api::DirectSettings::default().with_choices(|key| {
+            std::env::var(format!("HELIO_DIRECT_{}", key.to_ascii_uppercase())).ok()
+        });
         let config = RendererConfig::new(size.width, size.height, format)
+            .with_hardware_ray_queries(hardware_ray_queries)
             .with_feature(helio_light_api::ShadowSettings {
                 quality: helio_light_api::ShadowQuality::Ultra,
                 ..Default::default()
             })
+            .with_feature(direct)
             .with_feature(common::gi_settings(helio_pass_gi::GiSettings {
                 probe_spacing: Some(1.0),
                 ..Default::default()
-            }));
+            }))
+            // `HELIO_REFERENCE_<KEY>`: the reference path tracer's settings by a
+            // run's choices.
+            .with_feature(helio_capture::reference_settings(Default::default()));
         let mut scene_db = new_scene_db_with_gpu_mirror(&device, &queue);
         let mut renderer = RendererBuilder::new(config, scene_db_handle(&scene_db))
             .with_graph(common::preset())
@@ -323,6 +334,7 @@ impl ApplicationHandler for App {
             scene_db,
             rays,
             cam_pos: Vec3::new(0.0, 1.7, 0.0),
+            base_cam_yaw: -0.5,
             cam_yaw: -0.5,
             cam_pitch: 0.05,
             look_around: std::env::var("HELIO_LOOK_AROUND").as_deref() == Ok("1"),
@@ -425,14 +437,19 @@ impl AppState {
     fn render(&mut self, dt: f32) {
         const SPEED: f32 = 8.0;
         const SENS: f32 = 0.002;
-        self.cam_yaw += self.mouse_delta.0 * SENS;
+        self.base_cam_yaw += self.mouse_delta.0 * SENS;
+        self.cam_yaw = self.base_cam_yaw;
         self.cam_pitch = (self.cam_pitch - self.mouse_delta.1 * SENS).clamp(-1.4, 1.4);
         self.mouse_delta = (0.0, 0.0);
-        // The look around: a radian over the frames before the capture.
+        // The look around: a radian over the frames before the capture, as a
+        // pure function of the upcoming capture frame so swapchain timeouts
+        // cannot double-step yaw.
         let frame = self.capture.upcoming();
         let at = self.capture.at();
-        if self.look_around && frame + TURN_FRAMES >= at && frame < at {
-            self.cam_yaw += 1.0 / TURN_FRAMES as f32;
+        if self.look_around {
+            let turn_start = at.saturating_sub(TURN_FRAMES);
+            let step = (frame + 1).saturating_sub(turn_start).min(TURN_FRAMES);
+            self.cam_yaw = self.base_cam_yaw + step as f32 / TURN_FRAMES as f32;
         }
         let (sy, cy) = self.cam_yaw.sin_cos();
         let (sp, cp) = self.cam_pitch.sin_cos();

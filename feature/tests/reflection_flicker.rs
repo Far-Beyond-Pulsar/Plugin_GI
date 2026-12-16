@@ -185,7 +185,7 @@ impl Room {
         self.rays.publish(&mut self.renderer);
         self.renderer.render(&camera, &self.target).unwrap();
         self.renderer
-            .find_pass::<RadianceDenoisePass>()
+            .find_pass_matching::<RadianceDenoisePass>(|p| p.signal().name == "gi_reflections")
             .and_then(RadianceDenoisePass::textures)
             .is_some()
     }
@@ -201,7 +201,7 @@ impl Room {
     fn reflections(&self) -> Vec<f32> {
         let textures = self
             .renderer
-            .find_pass::<RadianceDenoisePass>()
+            .find_pass_matching::<RadianceDenoisePass>(|p| p.signal().name == "gi_reflections")
             .and_then(RadianceDenoisePass::textures)
             .unwrap();
         read_texture(&self.device, &self.queue, &textures[0])

@@ -7,7 +7,8 @@
 //! resolve reads them. Its node holds the whole update: GI's stream's
 //! generators (the probes' rays, the radiance cache's), the stream's tracers
 //! (`stream::trace`), the hits' light from the cache and the cache rays'
-//! light batch, the frame's light samplers (`light_samples::sample`), the
+//! light batch, the frame's light choice and the kinds' evaluation of it
+//! (`light_samples::sample`), the
 //! shadow stream's generator, its tracers, the probes' integration and the
 //! cache's fold. GI reads no light kind: what lights its cells comes as
 //! light samples. The resolve
@@ -31,6 +32,7 @@ use helio_feature_api::{
     BuildEnv, Feature, FeatureRegistrar, NodeBuild, NodeDescriptor, ParamDesc,
 };
 use helio_frame_api::lighting::indirect_occlusion::OfferIndirectOcclusion;
+use helio_frame_api::lighting::traced_specular::OfferTracedSpecular;
 use helio_frame_api::lighting::{
     claim_specular_layer, inputs_order, specular_layers, InputsOrder, SpecularLayers,
 };
@@ -40,6 +42,7 @@ use helio_frame_api::{FrameNode, Slot};
 
 use crate::reflections::{
     GiReflectApplyPass, GiReflectBouncePass, GiReflectLightPass, GiReflectRaysPass,
+    GiReflectResolvePass, GiReflectShadowPass,
 };
 use crate::{
     GiIntegratePass, GiLightPass, GiPass, GiResolvePass, GiSettings, GiShadowPass, RadianceCache,
@@ -142,13 +145,11 @@ fn build_update(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         crate::shadow_stream(&config.cache),
     );
     let answers = [rays, shadows].map(|s| stream::answers(build.env, &s));
-    let held = crate::integrate::Held::default();
     build.graph.add_pass(Box::new(GiPass::new(
         &device,
         config,
         &stats,
         answers[0].clone(),
-        held.clone(),
     )));
     build.graph.add_pass(Box::new(RadianceCache::new(
         &device,
@@ -161,18 +162,21 @@ fn build_update(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         .graph
         .add_pass(Box::new(GiLightPass::new(&device, &config, &stats)));
     light_samples::sample(build, &crate::light_batch(&config.cache))?;
+    // The samplers whose lights GI's rays meet answer the cache rays' hits'
+    // densities (`gi_light.wgsl`).
+    let met = light_samples::pdf(build, &crate::pdf_batch(&config))?;
     build.graph.add_pass(Box::new(GiShadowPass::new(
         &device,
         &config,
         &stats,
         answers[1].clone(),
+        met,
     )));
     stream::trace(build, &shadows)?;
     build.graph.add_pass(Box::new(GiIntegratePass::new(
         &device,
         answers.clone(),
         &shadows,
-        held,
     )));
     build.graph.add_pass(Box::new(RadianceCacheFold::new(
         &device,
@@ -202,8 +206,21 @@ impl Feature for GiFeature {
         registrar.swappable::<GiReflectRaysPass>();
         registrar.swappable::<GiReflectBouncePass>();
         registrar.swappable::<GiReflectLightPass>();
+        registrar.swappable::<GiReflectShadowPass>();
+        registrar.swappable::<GiReflectResolvePass>();
         registrar.swappable::<GiReflectApplyPass>();
         registrar.indirect_occlusion(Arc::new(occlusion_distance));
+        registrar.traced_specular(Arc::new(|env| {
+            let config = settings(env).reflection_config()?;
+            if !resolves(env)
+                || !view_of(env).is_primary()
+                || specular_layers(env) != SpecularLayers::Read
+                || !env.plans(&helio_feature_api::pass_kind(REFLECTIONS))
+            {
+                return None;
+            }
+            Some(config.max_roughness)
+        }));
         registrar.node(
             node(
                 UPDATE,

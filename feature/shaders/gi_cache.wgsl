@@ -5,6 +5,7 @@
 //!use frame_surface
 //!use frame_bsdf
 //!use gi_common
+//!use frame_hash
 //!use gi_rays
 // GI's radiance cache (README.md, "The radiance cache"): the frame's
 // `frame_radiance_cache` contract, published, kept and lit here.
@@ -388,9 +389,10 @@ fn cache_end() {
     cache_args[5] = 1u;
     cache_args[6] = 1u;
     let count = frame_gi.updated * GI_RAYS + rays;
-    gi_header[0] = (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP;
-    gi_header[1] = 1u;
-    gi_header[2] = 1u;
+    let gi_header_groups = ray_stream_groups(count);
+    gi_header[0] = gi_header_groups.x;
+    gi_header[1] = gi_header_groups.y;
+    gi_header[2] = gi_header_groups.z;
     gi_header[3] = count;
     atomicAdd(&stats[CACHE_STAT_CELLS], atomicLoad(&cache_plan[PLAN_KEPT]));
     atomicAdd(&stats[CACHE_STAT_NEW], atomicLoad(&cache_plan[PLAN_NEW]));
@@ -412,8 +414,8 @@ fn cache_end() {
 // within its stratum by the cell and the frame.
 fn cell_dir(slot: u32, k: u32, n: vec3<f32>) -> vec3<f32> {
     let frame_number = radiance_cache_frame.origin_z.w;
-    let seed = gi_hash(slot * 0x9e3779b9u ^ frame_number * 0x85ebca6bu);
-    let j = vec2<f32>(f32(gi_hash(seed ^ (k * 0x68e31da4u)) >> 8u), f32(gi_hash(seed ^ (k * 0xb5297a4du + 1u)) >> 8u)) / 16777216.0;
+    let seed = frame_hash(slot * 0x9e3779b9u ^ frame_number * 0x85ebca6bu);
+    let j = vec2<f32>(f32(frame_hash(seed ^ (k * 0x68e31da4u)) >> 8u), f32(frame_hash(seed ^ (k * 0xb5297a4du + 1u)) >> 8u)) / 16777216.0;
     var u: vec2<f32>;
     if k < 2u {
         // The way's eighth, centred on its axis (`radiance_cache_along`).
@@ -448,7 +450,7 @@ fn cache_rays(@builtin(global_invocation_id) id: vec3<u32>) {
     // Off its surface by f32's rounding at the point and by the point's own
     // precision (a 32768th of the cell an axis: up to sqrt(3) / 65536 of the
     // cell from where the hit was), so no ray starts behind it.
-    let off = gi_ray_offset(p) + radiance_cache_size(e.key.tag & 31u) * 2.65e-5;
+    let off = scene_surface_offset(p, 0.0) + radiance_cache_size(e.key.tag & 31u) * 2.65e-5;
     gi_rays[row] = SceneRay(p + n * off, GI_RAY_REACH, dir, cone);
     gi_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
 }
@@ -525,7 +527,7 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
     // is the mean of the other rays. An inside further out is a surface's
     // back seen from in front of it: dark, and counted.
     let p0 = radiance_cache_entry_point(e);
-    let behind = 4.0 * (gi_ray_offset(p0) + radiance_cache_size(e.key.tag & 31u) * 2.65e-5);
+    let behind = 4.0 * (scene_surface_offset(p0, 0.0) + radiance_cache_size(e.key.tag & 31u) * 2.65e-5);
     var rays = 0u;
     var bounced_rays = 0u;
     for (var k = 0u; k < CACHE_RAYS; k++) {
@@ -590,6 +592,9 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
         if cell.row != GI_NO_ROW {
             direct += scene_unpack_radiance(cell.light) * scene_occlusion_through(shadow_hits[cell.row]);
         }
+        // What the ray met of a sampled light, by its share: the cell's
+        // direct light (pi times a cosine ray's radiance is irradiance).
+        direct += BSDF_PI * scene_unpack_radiance(cell.emitted);
     }
     // Every ray started in a solid: the cell's point is no longer on a free
     // surface (the surface it was taken on was replaced: terrain streamed in

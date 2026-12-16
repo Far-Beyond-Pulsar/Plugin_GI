@@ -11,8 +11,10 @@
 //!use frame_surface_stops
 //!use frame_surface_seen
 //!use frame_denoise_irradiance
+//!use frame_reservoir
 //!use gi_common
 //!use gi_sample
+//!use frame_hash
 //!use gi_rays
 //!use gi_hit
 // Indirect diffuse at a pixel (README.md, "The pixels' gather"): one ray a
@@ -240,6 +242,21 @@ const NEAR_SLICES: u32 = 4u;
 @group(0) @binding(37) var<storage, read> visibility_answers: array<SceneHit>;
 // The frame's statistics: the shadow stream's count (`rays.gi_pixels_shadow`).
 @group(0) @binding(38) var<storage, read_write> stats: array<atomic<u32>>;
+@group(0) @binding(40) var<storage, read_write> ray_origins: array<u32>;
+// The density batch `gi_pixels_pdf`: hits with emission ask light samplers
+// whether a direct sampler already covers them (`gather_hits` -> `gather_shadow`),
+// matching `GiLightPass` probes so sampled emitters are not double-counted.
+@group(0) @binding(41) var<storage, read_write> pdf_header: array<atomic<u32>, 4>;
+@group(0) @binding(42) var<storage, read_write> pdf_queries: array<LightPdfQuery>;
+@group(0) @binding(43) var<storage, read> pdf_densities: array<f32>;
+// Per-texel `(packed_emitted, pdf_row)` (GATHER_NONE when no emission).
+@group(0) @binding(44) var<storage, read_write> gather_emission: array<vec2<u32>>;
+
+override GATHER_LIGHTS_MET: u32 = 0u;
+
+fn hit_samples() -> u32 {
+    return max((gather.info.z >> 8u) & 0xffu, 1u);
+}
 override GATHER_SHADOW_STAT: u32 = 0u;
 // The hits' states (`gi.hits.pixels.*`: GI_HIT_STATES).
 override PIXEL_HIT_STAT_0: u32 = 0u;
@@ -306,24 +323,9 @@ fn traced_pixel(b: vec2<u32>) -> vec2<u32> {
 }
 
 // ── Reservoirs ──────────────────────────────────────────────────────────────
-
-// A unit vector in 16 bits (8:8): the top 8 bits an axis of
-// `scene_pack_unit`'s, rounded.
-fn pack_unit8(n: vec3<f32>) -> u32 {
-    let p = scene_pack_unit(n);
-    let x = min(((p & 0xffffu) + 128u) >> 8u, 255u);
-    let y = min(((p >> 16u) + 128u) >> 8u, 255u);
-    return x | (y << 8u);
-}
-
-// M in 16ths (up to 4095.9: `M_CAP` is 8).
-fn m_bits(m: f32) -> u32 {
-    return u32(clamp(round(m * 16.0), 0.0, 65535.0));
-}
-
-fn unpack_unit8(p: u32) -> vec3<f32> {
-    return scene_unpack_unit(((p & 0xffu) * 257u) | ((((p >> 8u) & 0xffu) * 257u) << 16u));
-}
+// The combine, M, the receiver's precision and its normal's packing are the
+// frame's (`frame_reservoir`); a gather sample (a hit's point or the sky)
+// and its target (luminance times the geometry term) are GI's.
 
 fn half_bits(v: f32) -> u32 {
     return pack2x16float(vec2<f32>(v, 0.0)) & 0xffffu;
@@ -353,14 +355,14 @@ fn res_unpack(r: GatherReservoir, eye: vec3<f32>) -> Res {
     x.receiver_from_eye = v;
     x.receiver = eye + v;
     x.normal_word = r.receiver_normal_y & 0xffffu;
-    x.normal = unpack_unit8(x.normal_word);
+    x.normal = reservoir_normal(x.normal_word);
     x.cache_y = half_value(r.receiver_normal_y >> 16u);
     x.sky = (r.m_sky & RES_SKY) != 0u;
     x.sample_from_eye = vec3<f32>(r.sample_x, r.sample_y, r.sample_z);
     x.sample = select(eye + x.sample_from_eye, x.sample_from_eye, x.sky);
     x.sample_normal_word = r.sample_normal;
     x.sample_normal = select(scene_unpack_unit(r.sample_normal), vec3<f32>(0.0), x.sky);
-    x.m = f32(r.m_sky & 0xffffu) / 16.0;
+    x.m = reservoir_m_of(r.m_sky);
     x.radiance = r.radiance;
     x.weight = r.weight;
     x.geometry = r.geometry;
@@ -379,7 +381,7 @@ fn res_pack(x: Res) -> GatherReservoir {
     r.sample_y = x.sample_from_eye.y;
     r.sample_z = x.sample_from_eye.z;
     r.sample_normal = select(x.sample_normal_word, 0u, x.sky);
-    r.m_sky = m_bits(x.m) | select(0u, RES_SKY, x.sky);
+    r.m_sky = reservoir_m_bits(x.m) | select(0u, RES_SKY, x.sky);
     r.radiance = x.radiance;
     r.weight = x.weight;
     r.geometry = x.geometry;
@@ -391,10 +393,10 @@ fn res_pack(x: Res) -> GatherReservoir {
 fn res_receiver(x: vec3<f32>, n: vec3<f32>, eye: vec3<f32>) -> Res {
     var r: Res;
     r.valid = true;
-    r.receiver_from_eye = x - eye;
+    r.receiver_from_eye = reservoir_from_eye(x, eye);
     r.receiver = eye + r.receiver_from_eye;
-    r.normal_word = pack_unit8(n);
-    r.normal = unpack_unit8(r.normal_word);
+    r.normal_word = reservoir_normal_word(n);
+    r.normal = reservoir_normal(r.normal_word);
     return r;
 }
 
@@ -614,7 +616,7 @@ fn block_width(x: vec3<f32>) -> f32 {
 
 fn leaving(x: vec3<f32>, n: vec3<f32>, width: f32, dir: vec3<f32>) -> SceneRay {
     let cone = scene_cone_in_space(scene_ray_cone(width, GI_RAY_SPREAD, RAY_MASK_ALL), gather.info.w);
-    return SceneRay(x + n * gi_ray_offset(x), GI_RAY_REACH, dir, cone);
+    return SceneRay(x + n * scene_surface_offset(x, width), GI_RAY_REACH, dir, cone);
 }
 
 fn no_ray() -> SceneRay {
@@ -640,22 +642,30 @@ fn gather_rays(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.y * traced.x + id.x;
     let p = vec2<i32>(traced_pixel(id.xy));
     var ray = no_ray();
+    var origin = 0u;
     let at = position_at(p);
     if at.w > 0.0 && !remapped(p) {
         let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0).xyz);
         let dir = cosine_about(n, texel_sample(i, gather.info.y, 0u));
         ray = leaving(at.xyz, n, block_width(at.xyz), dir);
+        origin = SCENE_ORIGIN_SURFACE;
     }
     rays[i] = ray;
+    ray_origins[i] = origin;
     if retraced(i) {
         var check = no_ray();
+        var check_origin = 0u;
         let r = res_unpack(previous[i], gather.previous_eye.xyz);
         if (gather.info.z & GATHER_HAS_PREVIOUS) != 0u && r.valid {
             // Along the kept sample again, from where it was taken.
-            let o = r.receiver + r.normal * gi_ray_offset(r.receiver);
-            check = leaving(r.receiver, r.normal, block_width(r.receiver), toward(o, r));
+            let w = block_width(r.receiver);
+            let o = r.receiver + r.normal * scene_surface_offset(r.receiver, w);
+            check = leaving(r.receiver, r.normal, w, toward(o, r));
+            check_origin = SCENE_ORIGIN_SURFACE;
         }
-        rays[retrace_row(i)] = check;
+        let rr = retrace_row(i);
+        rays[rr] = check;
+        ray_origins[rr] = check_origin;
     }
 }
 
@@ -736,11 +746,13 @@ fn block_reach(footprint: f32) -> f32 {
 // The luminance of the cache's whole light at a hit (the front side's cell,
 // read without claiming it, as a reader in the air: a light that changed
 // shows wherever the cell holds), what a re-trace compares; 0 where none.
-fn cache_luminance(point: vec3<f32>, side: vec3<f32>, footprint: f32, surface: SceneSurface, space: u32) -> f32 {
+fn cache_luminance(point: vec3<f32>, side: vec3<f32>, footprint: f32, surface: SceneSurface, space: u32, dir: vec3<f32>) -> f32 {
     let c = radiance_cache_read(point, side, space, footprint);
     if !c.found { return 0.0; }
-    let s = scene_surface_unpack(surface);
-    return luminance(s.albedo.rgb * (c.direct + c.indirect) / PI + s.emissive);
+    let face = scene_surface_face(surface);
+    let s = bsdf_facing(scene_surface_unpack(surface), face, -dir);
+    let refl = bsdf_directional_albedo(s, max(dot(s.normal, -dir), 0.0));
+    return luminance(refl * (c.direct + c.indirect) / PI + s.emissive);
 }
 
 // What a ray of row `row` met: the hit's point, the normal of the side the
@@ -773,21 +785,35 @@ fn met(row: u32) -> Met {
 
 var<workgroup> w_rows: atomic<u32>;
 var<workgroup> w_base: u32;
+var<workgroup> w_pdf_rows: atomic<u32>;
+var<workgroup> w_pdf_base: u32;
 var<workgroup> w_states: array<atomic<u32>, GI_HIT_STATES>;
 
 // A workgroup of 64 texels: each one's hit's light (module docs), its light
 // queries in one block of the batch.
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    if li == 0u { atomicStore(&w_rows, 0u); }
+    if li == 0u {
+        atomicStore(&w_rows, 0u);
+        atomicStore(&w_pdf_rows, 0u);
+    }
     if li < GI_HIT_STATES { atomicStore(&w_states[li], 0u); }
     workgroupBarrier();
     let traced = traced_size();
     let n = traced.x * traced.y;
-    let i = id.x;
+    let i = ray_stream_row(id);
+    let k = hit_samples();
     var light = GatherHitLight(0u, 0u, GATHER_NONE, 0.0);
-    var query: LightQuery;
+    var query_pos = vec3<f32>(0.0);
+    var query_footprint = 0.0;
+    var query_normal = vec3<f32>(0.0, 1.0, 0.0);
+    var query_both = false;
+    var query_space = 0u;
+    var query_seed = 0u;
     var want = false;
+    var emit_packed = 0u;
+    var pdf_query = LightPdfQuery(vec3<f32>(0.0), 0.0, 0u, 0u, 0u, 0u);
+    var want_pdf = false;
     if i < n && rays_in[i].t_max > 0.0 && gather_answer.x != 0u {
         let ray = rays_in[i];
         let m = met(i);
@@ -804,72 +830,136 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
             atomicAdd(&w_states[lit.miss], 1u);
             if lit.finer { atomicAdd(&w_states[GI_HIT_FINER], 1u); }
             if lit.claimed { atomicAdd(&w_states[select(GI_HIT_CLAIMED, GI_HIT_CLAIMED_FINER, lit.finer)], 1u); }
-            light.rest = scene_pack_radiance(lit.reflected + lit.emitted);
-            light.cache_y = cache_luminance(m.point, m.normal, footprint, surface, space);
-            // Its direct light: a light sample of its own, two-sided where
-            // light passes through it.
-            let s = scene_surface_unpack(surface);
-            let seed = gi_hash(i ^ gather.info.y * 0x9e3779b9u);
-            let u = texel_sample(i, gather.info.y, 1u);
-            let both = any(surface_transmission(s) > vec3<f32>(0.0));
-            query = light_query_point(m.point, footprint, s.normal, both, u, seed, space);
+            light.rest = scene_pack_radiance(lit.reflected);
+            if any(lit.emitted > vec3<f32>(0.0)) {
+                emit_packed = scene_pack_radiance(lit.emitted);
+                pdf_query = light_pdf_query_of(
+                    light_query_point(ray.origin, 0.0, ray.dir, false, vec2<f32>(0.0), 0u, space),
+                    i,
+                );
+                want_pdf = true;
+            }
+            light.cache_y = cache_luminance(m.point, m.normal, footprint, surface, space, ray.dir);
+            // Its direct light: `k` light-tree candidates evaluated by weighted
+            // RIS (1 shadow ray), two-sided where light passes through it.
+            let s = bsdf_facing(scene_surface_unpack(surface), scene_surface_face(surface), -ray.dir);
+            query_seed = frame_hash(i ^ gather.info.y * 0x9e3779b9u);
+            query_pos = m.point;
+            query_footprint = footprint;
+            query_normal = s.normal;
+            query_both = any(surface_transmission(s) > vec3<f32>(0.0));
+            query_space = space;
             light.light = GI_SIDE_NEAR | GI_SIDE_FAR;
             want = true;
         }
     }
     var slot = 0u;
-    if want { slot = atomicAdd(&w_rows, 1u); }
+    if want { slot = atomicAdd(&w_rows, k); }
+    var pdf_slot = 0u;
+    if want_pdf { pdf_slot = atomicAdd(&w_pdf_rows, 1u); }
     workgroupBarrier();
     if li == 0u {
         let here = atomicLoad(&w_rows);
         w_base = select(0u, atomicAdd(&light_header[3], here), here > 0u);
+        let phere = atomicLoad(&w_pdf_rows);
+        w_pdf_base = select(0u, atomicAdd(&pdf_header[3], phere), phere > 0u);
     }
     if li < GI_HIT_STATES {
-        let k = atomicLoad(&w_states[li]);
-        if k > 0u { atomicAdd(&stats[pixel_hit_stat(li)], k); }
+        let count = atomicLoad(&w_states[li]);
+        if count > 0u { atomicAdd(&stats[pixel_hit_stat(li)], count); }
     }
     workgroupBarrier();
     if want {
         light.row = w_base + slot;
-        light_queries[light.row] = query;
+        for (var j = 0u; j < k; j++) {
+            let u = texel_sample(i, gather.info.y, 1u + j);
+            let sj = frame_hash(query_seed ^ (j * 0x9e3779b9u));
+            light_queries[light.row + j] = light_query_point(query_pos, query_footprint, query_normal, query_both, u, sj, query_space);
+        }
     }
-    if i < n { hit_light[i] = light; }
+    if i < n {
+        hit_light[i] = light;
+        if want_pdf {
+            let pdf_at = w_pdf_base + pdf_slot;
+            pdf_queries[pdf_at] = pdf_query;
+            gather_emission[i] = vec2<u32>(emit_packed, pdf_at);
+        } else {
+            gather_emission[i] = vec2<u32>(0u, GATHER_NONE);
+        }
+    }
 }
 
 // The light batch's dispatch for the samplers, from its count.
 @compute @workgroup_size(1)
 fn gather_hits_header() {
     let count = atomicLoad(&light_header[3]);
-    atomicStore(&light_header[0], (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP);
-    atomicStore(&light_header[1], 1u);
-    atomicStore(&light_header[2], 1u);
+    let light_header_groups = ray_stream_groups(count);
+    atomicStore(&light_header[0], light_header_groups.x);
+    atomicStore(&light_header[1], light_header_groups.y);
+    atomicStore(&light_header[2], light_header_groups.z);
+    let pdf_count = atomicLoad(&pdf_header[3]);
+    let pdf_groups = ray_stream_groups(pdf_count);
+    atomicStore(&pdf_header[0], pdf_groups.x);
+    atomicStore(&pdf_header[1], pdf_groups.y);
+    atomicStore(&pdf_header[2], pdf_groups.z);
 }
 
 // A workgroup of 64 texels: each one's light sample's light at its hit,
 // waiting on a shadow ray from the side the light is on, the shadow rays in
 // one block of the stream.
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     if li == 0u { atomicStore(&w_rows, 0u); }
     workgroupBarrier();
     let traced = traced_size();
-    let i = id.x;
+    let i = ray_stream_row(id);
     var light = GatherHitLight(0u, 0u, GATHER_NONE, 0.0);
     var shadow: SceneRay;
+    // The shadow row's question: the light sampled and the hit left.
+    var asked = SceneHit(0.0, 0u, 0u, 0u);
     var want = false;
     if i < traced.x * traced.y {
         light = hit_light[i];
+        let em = gather_emission[i];
+        if em.y != GATHER_NONE && (GATHER_LIGHTS_MET == 0u || pdf_densities[em.y] == 0.0) {
+            light.rest = scene_pack_radiance(
+                scene_unpack_radiance(light.rest) + scene_unpack_radiance(em.x),
+            );
+        }
         if light.row != GATHER_NONE {
-            let sample = light_samples[light.row];
+            let k = hit_samples();
+            let base_row = light.row;
+            let sides = light.light;
             light.row = GATHER_NONE;
-            let direct = gi_hit_direct(surfaces[i], sample, light.light);
             light.light = 0u;
-            if direct.lit {
-                let ray = rays_in[i];
+            let ray = rays_in[i];
+            let surface = surfaces[i];
+            var sum_w = 0.0;
+            var chosen_w = 0.0;
+            var chosen_sample: LightSample;
+            var chosen_direct: GiHitDirect;
+            for (var j = 0u; j < k; j++) {
+                let cand = light_samples[base_row + j];
+                let d = gi_hit_direct(surface, ray.dir, cand, sides);
+                let w = select(0.0, luminance(d.light), d.lit);
+                if w > 0.0 {
+                    sum_w += w;
+                    let u_ris = frame_unit(frame_hash(i ^ (gather.info.y * 0x9e3779b9u) ^ (j * 0x85ebca6bu)));
+                    if sum_w == w || u_ris * sum_w < w {
+                        chosen_sample = cand;
+                        chosen_direct = d;
+                        chosen_w = w;
+                    }
+                }
+            }
+            if chosen_w > 0.0 {
                 let t = hits[i].t;
                 let p = ray.origin + ray.dir * t;
-                shadow = gi_shadow_ray(p + direct.side * gi_ray_offset(p), sample, scene_ray_footprint(ray, t), scene_ray_space(ray));
-                light.light = scene_pack_radiance(direct.light);
+                let footprint = scene_ray_footprint(ray, t);
+                let ris_light = chosen_direct.light * (sum_w / (f32(k) * chosen_w));
+                shadow = gi_shadow_ray(p + chosen_direct.side * scene_surface_offset(p, footprint), chosen_sample, footprint, scene_ray_space(ray));
+                asked = scene_occlusion_ask(chosen_sample.light, scene_hit_origin(hits[i]));
+                light.light = scene_pack_radiance(ris_light);
                 want = true;
             }
         }
@@ -885,7 +975,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
     if want {
         light.row = w_base + slot;
         shadow_rays[light.row] = shadow;
-        shadow_hits[light.row] = SceneHit(0.0, 0u, 0u, 0u);
+        shadow_hits[light.row] = asked;
     }
     if i < traced.x * traced.y { hit_light[i] = light; }
 }
@@ -894,9 +984,10 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
 @compute @workgroup_size(1)
 fn gather_shadow_header() {
     let count = atomicLoad(&shadow_header[3]);
-    atomicStore(&shadow_header[0], (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP);
-    atomicStore(&shadow_header[1], 1u);
-    atomicStore(&shadow_header[2], 1u);
+    let shadow_header_groups = ray_stream_groups(count);
+    atomicStore(&shadow_header[0], shadow_header_groups.x);
+    atomicStore(&shadow_header[1], shadow_header_groups.y);
+    atomicStore(&shadow_header[2], shadow_header_groups.z);
     atomicAdd(&stats[GATHER_SHADOW_STAT], count);
 }
 
@@ -941,9 +1032,10 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>) {
         // so a tracer finds it at the same distance but for its own rounding
         // (2^-8 of the distance) and the start's offset.
         let expected = distance(r.sample, ray.origin);
-        same = abs(m.t - expected) <= 2.0 * gi_ray_offset(m.point) + expected / 256.0;
+        let footprint = scene_ray_footprint(ray, m.t);
+        same = abs(m.t - expected) <= 2.0 * scene_surface_offset(m.point, footprint) + expected / 256.0;
         noise = CACHE_NOISE;
-        now = cache_luminance(m.point, m.normal, scene_ray_footprint(ray, m.t), surfaces[row], scene_ray_space(ray));
+        now = cache_luminance(m.point, m.normal, footprint, surfaces[row], scene_ray_space(ray), ray.dir);
     }
     var confidence = 0.0;
     if same {
@@ -972,7 +1064,7 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // A random number in [0, 1) for texel `i`'s choice `k` this frame.
 fn choice(i: u32, k: u32) -> f32 {
-    return f32(gi_hash(gi_hash(i ^ (k * 0x85ebca6bu)) ^ gather.info.y * 0x27d4eb2fu) >> 8u) / 16777216.0;
+    return f32(frame_hash(frame_hash(i ^ (k * 0x85ebca6bu)) ^ gather.info.y * 0x27d4eb2fu) >> 8u) / 16777216.0;
 }
 
 @compute @workgroup_size(8, 8)
@@ -1048,44 +1140,43 @@ fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
 // Receiver `here`'s reservoir (kept, from eye `eye`) from this frame's
 // sample `f` (at `here`, M 1, or none) and the previous reservoir `prev` (at
 // its own receiver; `shift` from its eye to `eye`; M at most `m_cap`),
-// choosing with `u` in [0, 1): generalised RIS over the two domains, each
-// sample weighted by the balance heuristic over both receivers' targets
-// (luminance times the geometry term). Each domain's target at its own
-// sample is the one its W was taken against (`Res::geometry`), and the
-// previous sample's at `here` is taken once (`moved`) and kept with the
-// result: a previous sample is then worth at most M times the previous
-// estimate, and a reservoir passed around a block's receivers comes back
-// to the estimate it had. No visibility ray: the previous receiver is this
-// surface point's (`gather_temporal`).
+// choosing with `u` in [0, 1): the frame's combine (`frame_reservoir`) over
+// the two domains, this frame's sample the canonical one, so pairwise MIS is
+// the balance heuristic over both receivers' targets (luminance times the
+// geometry term). Each domain's target at its own sample is the one its W
+// was taken against (`Res::geometry`), and the previous sample's at `here`
+// is taken once (`moved`) and kept with the result: a previous sample is
+// then worth at most M times the previous estimate, and a reservoir passed
+// around a block's receivers comes back to the estimate it had. No
+// visibility ray: the previous receiver is this surface point's
+// (`gather_temporal`).
 fn temporal_resample(f: Res, prev: Res, here: Res, shift: vec3<f32>, eye: vec3<f32>, u: f32, m_cap: f32) -> Res {
     let mf = select(0.0, 1.0, f.valid);
     let mp = select(0.0, prev.m, prev.valid);
-    var sum = 0.0;
-    var chosen = f;
-    var aim = 0.0;
+    // One other domain where the previous reservoir is there.
+    let k = select(0.0, 1.0, prev.valid);
+    let share = select(1.0, reservoir_pair_share(mf, mp, k, mf + mp), prev.valid);
+    var c = reservoir_combine();
+    var shifted = prev;
     if f.valid {
         let y = luminance(scene_unpack_radiance(f.radiance));
         let pc = y * f.geometry;
         let pp = select(0.0, y * geometry(prev.receiver, prev.normal, f), mp > 0.0);
-        let w = select(0.0, pc / (pc + mp * pp), pc > 0.0) * pc * f.weight;
-        sum += w;
-        aim = pc;
+        let m = select(1.0, reservoir_pairwise(mf, pc, mp, pp, share), prev.valid);
+        c = reservoir_add(c, 0u, m * pc * f.weight, pc, mf, 0.0);
     }
     if prev.valid {
         let y = luminance(scene_unpack_radiance(prev.radiance));
-        let shifted = moved(prev, here, shift, eye);
+        shifted = moved(prev, here, shift, eye);
         let pc = y * shifted.geometry;
         let pp = y * prev.geometry;
-        let denominator = mf * pc + mp * pp;
-        let w = select(0.0, mp * pp / denominator, denominator > 0.0) * pc * prev.weight;
-        sum += w;
-        if u * sum < w {
-            chosen = shifted;
-            aim = pc;
-        }
+        let m = reservoir_pairwise(mp, pp, mf, pc, share);
+        c = reservoir_add(c, 1u, m * pc * prev.weight, pc, mp, u);
     }
-    chosen.weight = select(0.0, sum / aim, aim > 0.0);
-    chosen.m = min(mf + mp, m_cap);
+    var chosen = f;
+    if c.chosen == 1u { chosen = shifted; }
+    chosen.weight = reservoir_weight(c);
+    chosen.m = reservoir_m(c, m_cap);
     chosen.valid = f.valid || prev.valid;
     return chosen;
 }
@@ -1132,38 +1223,42 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
             count += 1u;
         }
     }
-    // Generalised RIS over the domains, each sample weighted by the balance
-    // heuristic over every domain's target function at its own receiver
-    // (luminance cancels in it: the geometry terms alone). A domain's target
-    // at its own sample is the one its W was taken against
-    // (`Res::geometry`), and this receiver's at a neighbour's sample is
-    // taken once (`moved`) and is both that domain's weight here and the
+    // The frame's combine (`frame_reservoir`) over the domains, the texel's
+    // own temporal reservoir the canonical one, weighted by pairwise MIS over
+    // the targets (luminance times the geometry term; a sample's luminance is
+    // the same at every receiver, so it cancels in each pair). A domain's
+    // target at its own sample is the one its W was taken against
+    // (`Res::geometry`), and this receiver's at a neighbour's sample is taken
+    // once (`moved`) and is both that domain's weight here and the
     // estimate's target: a neighbour's sample is then worth at most its M
     // over this texel's times the neighbour's estimate.
-    var sum = 0.0;
-    var chosen = 0u;
-    var aim = 0.0;
-    for (var k = 0u; k < count; k++) {
-        let r = domains[k];
-        let y = sample_point(r);
-        var here = own.geometry;
-        if k != 0u { here = moved(r, own, vec3<f32>(0.0), gather.eye.xyz).geometry; }
-        var own_g = 0.0;
-        var all_g = 0.0;
-        for (var j = 0u; j < count; j++) {
-            var g = point_geometry(domains[j].receiver, domains[j].normal, y);
-            if j == k { g = r.geometry; } else if j == 0u { g = here; }
-            all_g += domains[j].m * g;
-            if j == k { own_g = g; }
-        }
-        let pc = luminance(scene_unpack_radiance(r.radiance)) * here;
-        let w = select(0.0, r.m * own_g / all_g, all_g > 0.0) * pc * r.weight;
-        sum += w;
-        if choice(i, 11u + k) * sum < w {
-            chosen = k;
-            aim = pc;
-        }
+    let others = f32(count - 1u);
+    var total = 0.0;
+    for (var j = 0u; j < count; j++) { total += domains[j].m; }
+    let own_y = sample_point(own);
+    let own_luminance = luminance(scene_unpack_radiance(own.radiance));
+    var c = reservoir_combine();
+    // The canonical sample's weight: a share of each pair's, against that
+    // neighbour's receiver's target at it.
+    var own_m = select(0.0, 1.0, count == 1u);
+    for (var j = 1u; j < count; j++) {
+        let share = reservoir_pair_share(own.m, domains[j].m, others, total);
+        let g = point_geometry(domains[j].receiver, domains[j].normal, own_y);
+        own_m += reservoir_pairwise(own.m / others, own_luminance * own.geometry, domains[j].m, own_luminance * g, share);
     }
+    let own_pc = own_luminance * own.geometry;
+    c = reservoir_add(c, 0u, own_m * own_pc * own.weight, own_pc, own.m, choice(i, 11u));
+    for (var k = 1u; k < count; k++) {
+        let r = domains[k];
+        let y = luminance(scene_unpack_radiance(r.radiance));
+        let pc = y * moved(r, own, vec3<f32>(0.0), gather.eye.xyz).geometry;
+        let share = reservoir_pair_share(own.m, r.m, others, total);
+        let m = reservoir_pairwise(r.m, y * r.geometry, own.m / others, pc, share);
+        c = reservoir_add(c, k, m * pc * r.weight, pc, r.m, choice(i, 11u + k));
+    }
+    let chosen = c.chosen;
+    let sum = c.sum;
+    let aim = c.target_here;
     let r = domains[chosen];
     let dir = toward(x, r);
     // The estimate: the radiance times the target's geometry term times W
@@ -1176,10 +1271,10 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     // The texel's own temporal reservoir was traced from this surface point
     // (`gather_temporal`'s rejection), as ReSTIR GI takes it.
     if chosen != 0u {
-        let o = x + n * gi_ray_offset(x);
+        let o = x + n * scene_surface_offset(x, footprint);
         var reach = GI_RAY_REACH;
         if !r.sky {
-            reach = max(distance(r.sample, o) - 2.0 * gi_ray_offset(r.sample), 0.0);
+            reach = max(distance(r.sample, o) - 2.0 * scene_surface_offset(r.sample, footprint), 0.0);
         }
         let cone = scene_cone_in_space(scene_ray_cone(footprint, 0.0, RAY_MASK_ALL), gather.info.w);
         visibility_rays[i] = SceneRay(o, max(reach, 1e-4), dir, cone);

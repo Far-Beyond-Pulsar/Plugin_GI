@@ -933,8 +933,10 @@ pub fn build(
     if let Some(late) = &setup.late {
         stream::offer(&mut env, late_tracer(late.clone()));
     }
-    // The lights' answer to GI's light batch (its sun and point lights).
+    // The lights' answer to GI's light batch (its sun and point lights),
+    // chosen by the frame's light tree.
     light_samples::offer(&mut env, helio_pass_light_sampler::sampler());
+    light_samples::offer_tree(&mut env, helio_pass_light_tree::tree());
     let mut registry = NodeRegistry::new();
     FeatureSet::new()
         .with(GiFeature)

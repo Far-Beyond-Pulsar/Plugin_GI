@@ -1,0 +1,90 @@
+# The render regression suite's stored values for this case (`render_regress bless`).
+# tolerance = max(3 x noise, the value's resolution); noise = the largest
+# leave-one-out deviation over the bless runs; `report` values are this machine's only.
+case = "gi_cathedral_direct"
+build = "Build: src-r4 d9251e49c +changes; plugins/vendor/meshes d4c1856; plugins/vendor/gi 861ac2b; plugins/vendor/lights ab845be; plugins/vendor/fog 5dc36b6 +changes; plugins/vendor/lights ab845be; plugins/vendor/voxel 3326027"
+runs = 3
+
+[[value]]
+name = "direct_pt.ratio"
+check = "near"
+reference = 1.1154430803427375
+noise = 0.00012661370619748702
+tolerance = 0.002
+runs = [
+    1.115481931478661,
+    1.115488638344279,
+    1.1153586712052725,
+]
+
+[[value]]
+name = "direct_pt.mre"
+check = "near"
+reference = 0.049908085206058765
+noise = 0.00041088010178389617
+tolerance = 0.002
+runs = [
+    0.05018200527391469,
+    0.049745460931026664,
+    0.04979678941323493,
+]
+
+[[value]]
+name = "gpu_graphics_ms"
+check = "report"
+reference = 13.2465
+noise = 0.006149999999999878
+tolerance = 3.311625
+runs = [
+    13.2465,
+    13.2506,
+    13.2424,
+]
+
+[[value]]
+name = "deferred_light_ms"
+check = "report"
+reference = nan
+noise = 0.0
+tolerance = 0.0
+runs = [
+    nan,
+    nan,
+    nan,
+]
+
+[[value]]
+name = "direct.mad"
+check = "below"
+reference = 0.0003051185164903181
+noise = 0.00043707697410471556
+tolerance = 0.0013112309223141467
+runs = [
+    0.00043707697410471556,
+    0.00032185788077559026,
+    0.00015642069459064853,
+]
+
+[[value]]
+name = "direct.lum_ratio"
+check = "near"
+reference = 1.0
+noise = 0.0001388101973374134
+tolerance = 0.002
+runs = [
+    0.9999435040073827,
+    1.0001388101973374,
+    0.9999176963206007,
+]
+
+[[value]]
+name = "direct.tile_max"
+check = "below"
+reference = 0.0010663917473721087
+noise = 0.0015738439360575283
+tolerance = 0.004721531808172585
+runs = [
+    0.0015738439360575283,
+    0.0011185527370495647,
+    0.0005067785690092327,
+]

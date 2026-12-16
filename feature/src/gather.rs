@@ -36,9 +36,12 @@ use helio_frame_api::lighting::sky::{
     sky_radiance_sampler, sky_radiance_stand_in, SKY_FRAME, SKY_FRAME_BYTES, SKY_RADIANCE,
     SKY_RADIANCE_SNIPPET, SKY_SNIPPET,
 };
-use helio_frame_api::rays::light_samples::{self, LightBatch, LightBatchBuffers};
+use helio_frame_api::rays::light_samples::{
+    self, LightBatch, LightBatchBuffers, LightPdfBatch, LightPdfBatchBuffers,
+};
 use helio_frame_api::rays::radiance_cache::{self, RadianceCacheFrame};
 use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, SurfaceDetail};
+use helio_frame_api::sampling::HASH_SNIPPET;
 
 use crate::{
     buffer, compute, entry, storage, uniform, FRAME_BYTES, GI_COMMON_SNIPPET, GI_FRAME,
@@ -53,6 +56,7 @@ use crate::{
 pub struct GatherConfig {
     pub block: TraceBlock,
     pub reuse: bool,
+    pub hit_samples: u32,
 }
 
 impl GatherConfig {
@@ -91,7 +95,9 @@ const HIT_LIGHT_BYTES: u64 = 16;
 /// The stream of the pixels' rays: a traced texel's ray at its index, then
 /// the re-traced samples' (one texel in [`RETRACE_PERIOD`]).
 pub fn pixel_stream(traced: [u32; 2]) -> Stream {
-    Stream::new("gi_pixels", RayClass::Nearest, rows(traced)).with_detail(SurfaceDetail::Diffuse)
+    Stream::new("gi_pixels", RayClass::Nearest, rows(traced))
+        .with_detail(SurfaceDetail::Diffuse)
+        .with_origins()
 }
 
 /// Rows of the stream for `traced` texels.
@@ -126,6 +132,7 @@ const GATHER_PREVIOUS: &str = "gi_gather_previous";
 const GATHER_RESERVOIRS: &str = "gi_gather_reservoirs";
 const GATHER_TEXELS: &str = "gi_gather_texels";
 const GATHER_HIT_LIGHT: &str = "gi_gather_hit_light";
+const GATHER_EMISSION: &str = "gi_gather_emission";
 const GATHER_PICKS: &str = "gi_gather_picks";
 /// The near field (`Rgba16Float`, internal resolution, x and y; `gather_near`).
 pub const NEAR_FIELD: &str = "gi_near_field";
@@ -149,7 +156,8 @@ const REUSE: u32 = 2;
 const TAGS: u32 = 4;
 
 /// The snippets `gi_gather.wgsl` is built with.
-pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 16] = [
+pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 18] = [
+    HASH_SNIPPET,
     SKY_SNIPPET,
     SKY_RADIANCE_SNIPPET,
     stream::SNIPPET,
@@ -162,6 +170,7 @@ pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 16] = [
     history::SURFACE_STOPS_SNIPPET,
     history::SURFACE_SEEN_SNIPPET,
     denoise::IRRADIANCE_SNIPPET,
+    helio_frame_api::reservoir::SNIPPET,
     GI_COMMON_SNIPPET,
     GI_SAMPLE_SNIPPET,
     GI_RAYS_SNIPPET,
@@ -327,7 +336,7 @@ impl GiGatherPass {
         ]);
         let near_layout = layout(device, "GI gather near", &near);
         let mut rays = surface_entries().to_vec();
-        rays.extend([storage(7, false), storage(8, false)]);
+        rays.extend([storage(7, false), storage(8, false), storage(40, false)]);
         let rays_layout = layout(device, "GI gather rays", &rays);
         let module = module(device);
         // Its tile is written whole before it is read: no zeroing of the
@@ -394,6 +403,7 @@ impl GiGatherPass {
                 stream.header,
                 stream.rays,
                 stream.hits,
+                stream.origins.expect("gi_pixels has origins"),
             ]),
             stream,
         }
@@ -517,8 +527,9 @@ impl RenderPass for GiGatherPass {
         }
         self.stats.add(self.stat, u64::from(count));
         let p = ctx.camera_data.proj;
-        let flags =
-            (u32::from(has_previous) * HAS_PREVIOUS) | (u32::from(self.config.reuse) * REUSE);
+        let flags = (u32::from(has_previous) * HAS_PREVIOUS)
+            | (u32::from(self.config.reuse) * REUSE)
+            | ((self.config.hit_samples.clamp(1, 16) & 0xff) << 8);
         let forward = ctx.camera_data.forward_far;
         self.gpu = GpuGatherFrame {
             size: [size[0], size[1], traced[0], traced[1]],
@@ -619,6 +630,7 @@ impl RenderPass for GiGatherPass {
                     s4,
                     entry(7, &rays.rays),
                     entry(8, &view.reservoirs[view.latest ^ 1]),
+                    entry(40, rays.origins.as_ref().expect("gi_pixels has origins")),
                 ],
             },
         );
@@ -809,6 +821,13 @@ impl HitLighting {
     }
 }
 
+/// The dispatch over `n` stream rows (the frame's wrap into y), for a kernel
+/// reading its row by `ray_stream_row`.
+pub(crate) fn stream_rows(n: u32) -> [u32; 2] {
+    let [x, y, _] = stream::groups(n);
+    [x, y]
+}
+
 /// One compute pass of `groups` workgroups a pipeline, in a GPU scope.
 pub(crate) fn dispatch(
     ctx: &mut PassContext,
@@ -833,10 +852,20 @@ pub(crate) fn dispatch(
 }
 
 /// A storage buffer of `bytes`, remade when a frame needs more.
-fn grow(device: &wgpu::Device, slot: &mut Option<(wgpu::Buffer, u64)>, label: &str, bytes: u64) {
+pub(crate) fn grow(
+    device: &wgpu::Device,
+    slot: &mut Option<(wgpu::Buffer, u64)>,
+    label: &str,
+    bytes: u64,
+) {
     if slot.as_ref().is_none_or(|(_, b)| *b < bytes) {
         *slot = Some((
-            buffer(device, label, bytes.max(16), wgpu::BufferUsages::STORAGE),
+            buffer(
+                device,
+                label,
+                bytes.max(16),
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            ),
             bytes,
         ));
     }
@@ -848,8 +877,12 @@ pub struct GiGatherHitsPass {
     signal: Signal,
     stream: Stream,
     batch: LightBatch,
+    pdf_batch: LightPdfBatch,
+    hit_samples: u32,
     lights: Option<(LightBatchBuffers, u32)>,
+    pdfs: Option<(LightPdfBatchBuffers, u32)>,
     hit_light: Option<(wgpu::Buffer, u64)>,
+    emission: Option<(wgpu::Buffer, u64)>,
     answer: AnswerWord,
     lighting: HitLighting,
     layout: wgpu::BindGroupLayout,
@@ -875,14 +908,7 @@ const PIXEL_HIT_STATS: [&str; crate::HIT_STATES.len()] = [
 ];
 
 impl GiGatherHitsPass {
-    fn new(
-        device: &wgpu::Device,
-        signal: Signal,
-        stream: Stream,
-        batch: LightBatch,
-        answer: AnswerWord,
-        stats: &helio_core::FrameStats,
-    ) -> Self {
+    pub(crate) fn layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         let mut entries = vec![
             uniform(0, GATHER_FRAME_BYTES),
             storage(11, true),
@@ -893,8 +919,26 @@ impl GiGatherHitsPass {
             storage(28, false),
             storage(30, false),
             storage(38, false),
+            storage(41, false),
+            storage(42, false),
+            storage(44, false),
         ];
         entries.extend(HitLighting::entries());
+        entries
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        device: &wgpu::Device,
+        signal: Signal,
+        stream: Stream,
+        batch: LightBatch,
+        pdf_batch: LightPdfBatch,
+        hit_samples: u32,
+        answer: AnswerWord,
+        stats: &helio_core::FrameStats,
+    ) -> Self {
+        let entries = Self::layout_entries();
         let layout = layout(device, "GI gather hits", &entries);
         let module = module(device);
         let pipeline_layout = crate::pipeline_layout(device, "GI gather hits", &layout);
@@ -914,22 +958,31 @@ impl GiGatherHitsPass {
             stats: stats.buffer().clone(),
             layout,
             lights: None,
+            pdfs: None,
             hit_light: None,
+            emission: None,
             answer,
             lighting: HitLighting::new(device),
             cache: helio_core::gpu_cache::GpuCache::new(),
             reads: helio_frame_api::static_names(&reads),
             writes: helio_frame_api::static_names(&[
                 GATHER_HIT_LIGHT,
+                GATHER_EMISSION,
                 batch.header,
                 batch.queries,
                 batch.samples,
+                pdf_batch.header,
+                pdf_batch.queries,
+                pdf_batch.densities,
+                pdf_batch.radiances,
                 radiance_cache::SLOTS,
                 radiance_cache::ENTRIES,
             ]),
             signal,
             stream,
             batch,
+            pdf_batch,
+            hit_samples: hit_samples.clamp(1, 16),
         }
     }
 }
@@ -965,12 +1018,20 @@ impl RenderPass for GiGatherHitsPass {
         };
         let traced = traced_of(&self.signal, ctx);
         let n = traced[0] * traced[1];
-        if self.lights.as_ref().is_none_or(|(_, c)| *c < n) {
+        let batch_cap = n * self.hit_samples.max(1);
+        if self.lights.as_ref().is_none_or(|(_, c)| *c < batch_cap) {
             let batch = LightBatch {
-                capacity: n,
+                capacity: batch_cap,
                 ..self.batch
             };
-            self.lights = Some((LightBatchBuffers::new(ctx.device, &batch), n));
+            self.lights = Some((LightBatchBuffers::new(ctx.device, &batch), batch_cap));
+        }
+        if self.pdfs.as_ref().is_none_or(|(_, c)| *c < n) {
+            let pdf_batch = LightPdfBatch {
+                capacity: n,
+                ..self.pdf_batch
+            };
+            self.pdfs = Some((LightPdfBatchBuffers::new(ctx.device, &pdf_batch), n));
         }
         grow(
             ctx.device,
@@ -978,7 +1039,15 @@ impl RenderPass for GiGatherHitsPass {
             "GI gather hit light",
             u64::from(n) * HIT_LIGHT_BYTES,
         );
-        let (Some((lights, _)), Some((hit_light, _))) = (&self.lights, &self.hit_light) else {
+        grow(
+            ctx.device,
+            &mut self.emission,
+            "GI gather hit emission",
+            u64::from(n) * 8,
+        );
+        let (Some((lights, _)), Some((pdfs, _)), Some((hit_light, _)), Some((emission, _))) =
+            (&self.lights, &self.pdfs, &self.hit_light, &self.emission)
+        else {
             return Ok(());
         };
         let mut entries = vec![
@@ -991,6 +1060,9 @@ impl RenderPass for GiGatherHitsPass {
             entry(28, &lights.queries),
             entry(30, hit_light),
             entry(38, &self.stats),
+            entry(41, &pdfs.header),
+            entry(42, &pdfs.queries),
+            entry(44, emission),
         ];
         entries.extend(lit);
         self.cache.end_frame();
@@ -1003,23 +1075,29 @@ impl RenderPass for GiGatherHitsPass {
             },
         );
         let mut cmds = ctx.graphics_cmds();
-        // The batch's count, from 0, and no samples yet.
+        // The batches' counts, from 0, and no samples/densities yet.
         cmds.clear_buffer(&lights.header, 0, None);
         lights.clear(&mut cmds);
+        cmds.clear_buffer(&pdfs.header, 0, None);
+        pdfs.clear(&mut cmds);
         dispatch(
             ctx,
             &mut cmds,
             "GI gather: hits",
             &group,
-            &[(&self.hits, [n.div_ceil(64), 1]), (&self.header, [1, 1])],
+            &[(&self.hits, stream_rows(n)), (&self.header, [1, 1])],
         );
         Ok(())
     }
 
     fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        if let (Some((lights, _)), Some((hit_light, _))) = (&self.lights, &self.hit_light) {
+        if let (Some((lights, _)), Some((pdfs, _)), Some((hit_light, _)), Some((emission, _))) =
+            (&self.lights, &self.pdfs, &self.hit_light, &self.emission)
+        {
             frame.write_buffer_binding(GATHER_HIT_LIGHT, hit_light, "GIGatherHits");
+            frame.write_buffer_binding(GATHER_EMISSION, emission, "GIGatherHits");
             lights.publish(&self.batch, frame, "GIGatherHits");
+            pdfs.publish(&self.pdf_batch, frame, "GIGatherHits");
         }
     }
 }
@@ -1037,6 +1115,7 @@ pub struct GiGatherShadowPass {
     rays: Stream,
     shadows: Stream,
     batch: LightBatch,
+    pdf_batch: LightPdfBatch,
     answers: Arc<stream::Answers>,
     buffers: Option<(StreamBuffers, u32)>,
     layout: wgpu::BindGroupLayout,
@@ -1049,16 +1128,8 @@ pub struct GiGatherShadowPass {
 }
 
 impl GiGatherShadowPass {
-    fn new(
-        device: &wgpu::Device,
-        signal: Signal,
-        rays: Stream,
-        shadows: Stream,
-        batch: LightBatch,
-        answers: Arc<stream::Answers>,
-        stats: &helio_core::FrameStats,
-    ) -> Self {
-        let entries = [
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 12] {
+        [
             uniform(0, GATHER_FRAME_BYTES),
             storage(11, true),
             storage(12, true),
@@ -1069,18 +1140,38 @@ impl GiGatherShadowPass {
             storage(32, false),
             storage(33, false),
             storage(38, false),
-        ];
+            storage(43, true),
+            storage(44, false),
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        device: &wgpu::Device,
+        signal: Signal,
+        rays: Stream,
+        shadows: Stream,
+        batch: LightBatch,
+        pdf_batch: LightPdfBatch,
+        met: u32,
+        answers: Arc<stream::Answers>,
+        stats: &helio_core::FrameStats,
+    ) -> Self {
+        let entries = Self::layout_entries();
         let layout = layout(device, "GI gather shadow", &entries);
         let module = module(device);
         let pipeline_layout = crate::pipeline_layout(device, "GI gather shadow", &layout);
-        let constants =
+        let mut constants =
             stats.slot_constants(&[("GATHER_SHADOW_STAT", &format!("rays.{}", shadows.name))]);
+        constants.push(("GATHER_LIGHTS_MET", f64::from(met)));
         let mut reads = vec![
             GATHER_FRAME,
             GATHER_HIT_LIGHT,
+            GATHER_EMISSION,
             rays.rays,
             rays.hits,
             batch.samples,
+            pdf_batch.densities,
         ];
         reads.extend(rays.surfaces);
         Self {
@@ -1113,6 +1204,7 @@ impl GiGatherShadowPass {
             rays,
             shadows,
             batch,
+            pdf_batch,
             answers,
         }
     }
@@ -1134,14 +1226,26 @@ impl RenderPass for GiGatherShadowPass {
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.answers.begin();
         let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let (Some(frame), Some(hit_light), Some(rays), Some(hits), Some(surfaces), Some(samples)) = (
+        let (
+            Some(frame),
+            Some(hit_light),
+            Some(emission),
+            Some(rays),
+            Some(hits),
+            Some(surfaces),
+            Some(samples),
+            Some(pdf_densities),
+        ) = (
             binding(GATHER_FRAME),
             binding(GATHER_HIT_LIGHT),
+            binding(GATHER_EMISSION),
             binding(self.rays.rays),
             binding(self.rays.hits),
             self.rays.surfaces.and_then(binding),
             binding(self.batch.samples),
-        ) else {
+            binding(self.pdf_batch.densities),
+        )
+        else {
             return Ok(());
         };
         let traced = traced_of(&self.signal, ctx);
@@ -1173,6 +1277,8 @@ impl RenderPass for GiGatherShadowPass {
                     entry(32, &buffers.hits),
                     entry(33, &buffers.header),
                     entry(38, &self.stats),
+                    entry(43, pdf_densities),
+                    entry(44, emission),
                 ],
             },
         );
@@ -1184,7 +1290,7 @@ impl RenderPass for GiGatherShadowPass {
             &mut cmds,
             "GI gather: shadow",
             &group,
-            &[(&self.shadow, [n.div_ceil(64), 1]), (&self.header, [1, 1])],
+            &[(&self.shadow, stream_rows(n)), (&self.header, [1, 1])],
         );
         Ok(())
     }
@@ -1645,7 +1751,9 @@ pub(crate) fn build(
     let stream = pixel_stream(traced);
     let shadows = shadow_stream(traced);
     let visibility = visibility_stream(traced);
-    let batch = LightBatch::new("gi_pixels", traced[0] * traced[1]);
+    let hit_samples = config.hit_samples.clamp(1, 16);
+    let batch = LightBatch::new("gi_pixels", traced[0] * traced[1] * hit_samples);
+    let pdf_batch = LightPdfBatch::new("gi_pixels", traced[0] * traced[1], stream);
     let [answers, shadow_answers, visibility_answers] =
         [stream, shadows, visibility].map(|s| stream::answers(build.env, &s));
     let device = build.env.device.clone();
@@ -1664,16 +1772,21 @@ pub(crate) fn build(
         signal,
         stream,
         batch,
+        pdf_batch,
+        hit_samples,
         pixels_word,
         &stats,
     )));
     light_samples::sample(build, &batch)?;
+    let met = light_samples::pdf(build, &pdf_batch)?;
     build.graph.add_pass(Box::new(GiGatherShadowPass::new(
         &device,
         signal,
         stream,
         shadows,
         batch,
+        pdf_batch,
+        met,
         shadow_answers,
         &stats,
     )));
@@ -1782,9 +1895,11 @@ mod tests {
         // Spatial neighbours times the M cap cover the disc's texels.
         let disc = (std::f32::consts::PI * SPATIAL_RADIUS * SPATIAL_RADIUS).round();
         assert!(4.0 * M_CAP >= disc, "{disc}");
-        // The rays' start offset is `gi_ray_offset`'s constant part.
-        assert!(include_str!("../shaders/gi_rays.wgsl").contains("return 0.002 + "));
-        assert_eq!(OCCLUSION_START, 0.002);
+        // The rays' start offset is `scene_surface_offset`'s constant part.
+        assert_eq!(
+            helio_frame_api::rays::stream::surface_offset([0.0; 3], 0.0),
+            OCCLUSION_START
+        );
         // The cache noise a re-traced light may show: 1 / sqrt(32).
         assert!(include_str!("../shaders/gi_gather.wgsl").contains(&format!(
             "const CACHE_NOISE: f32 = {:.8};",
@@ -1835,7 +1950,7 @@ fn kept_check(@builtin(global_invocation_id) id: vec3<u32>) {
     let across = normalize(cross(along, up));
     // The shading normal, 5 degrees toward the step.
     let n = normalize(up + 0.0875 * along);
-    let a = 3.0 * gi_ray_offset(x);
+    let a = 3.0 * scene_surface_offset(x, 0.0);
     var y = x + along * a + up * a * select(0.3, 0.03, kind == 1u);
     var sn = -along;
     if kind >= 2u {

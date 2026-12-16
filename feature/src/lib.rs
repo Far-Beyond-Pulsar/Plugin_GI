@@ -21,9 +21,9 @@
 //!    claimer otherwise); a light
 //!    query at each cache ray's hit and at its cell into the cache's light
 //!    batch ([`light_batch`]).
-//! 5. The frame's light samplers answer it (`light_samples::sample`): one
-//!    light a query, from every kind of light that registered a sampler (the
-//!    sun among them).
+//! 5. The frame answers it (`light_samples::sample`): one light a query,
+//!    chosen by the frame's light tree over every kind's lights (the sun
+//!    among them) and evaluated by the kind that published it.
 //! 6. [`GiShadowPass`]: each cache ray's light samples, waiting on shadow
 //!    rays, into the shadow stream ([`shadow_stream`]).
 //! 7. The tracers answer that (what gets through each).
@@ -43,9 +43,10 @@ use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as
 use helio_frame_api::lighting::{
     VIEW_REMAPS, VIEW_REMAPS_BYTES, VIEW_REMAP_SPACES, VIEW_REMAP_SPACES_BYTES,
 };
-use helio_frame_api::rays::light_samples::LightBatch;
+use helio_frame_api::rays::light_samples::{LightBatch, LightPdfBatch};
 use helio_frame_api::rays::radiance_cache;
 use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, SurfaceDetail};
+use helio_frame_api::sampling::HASH_SNIPPET;
 use std::collections::VecDeque;
 
 pub mod cache;
@@ -61,11 +62,12 @@ pub use gather::{
     GatherConfig, GiGatherHitsPass, GiGatherPass, GiGatherShadePass, GiGatherShadowPass,
     GiGatherSignalPass,
 };
-pub use integrate::{GiIntegratePass, Held};
+pub use integrate::GiIntegratePass;
 pub use light::{GiLightPass, GiShadowPass};
 pub use reflections::{
     reflection_stream, GiReflectApplyPass, GiReflectBouncePass, GiReflectLightPass,
-    GiReflectRaysPass, ReflectionConfig, MAX_REFLECTION_BOUNCES,
+    GiReflectRaysPass, GiReflectResolvePass, GiReflectShadowPass, ReflectionConfig,
+    MAX_REFLECTION_BOUNCES,
 };
 pub use settings::{GiQuality, GiSettings, ReflectionQuality, GI};
 
@@ -101,12 +103,24 @@ pub fn shadow_stream(cache: &CacheConfig) -> Stream {
     )
 }
 
-/// GI's stream's hits asking the frame's light samplers for one light each:
+/// GI's stream's hits asking the frame for one light sample each:
 /// a cache ray's at its hit and at its cell, a probe ray's hit the cache has
 /// no light for (lit on the spot); as many queries as that this frame,
 /// packed from 0 (the light pass writes the count on the GPU).
 pub fn light_batch(cache: &CacheConfig) -> LightBatch {
     LightBatch::new("radiance_cache", MAX_RAYS + 2 * cache.rays)
+}
+
+/// The density questions about the cache rays' and probe hits' emissions
+/// (cache rays 0..cached, probe hits with emission after them): what the
+/// samplers give each ray's direction, so sampled emission is counted once
+/// (`gi_light.wgsl`).
+pub fn pdf_batch(config: &GiConfig) -> LightPdfBatch {
+    LightPdfBatch::new(
+        "radiance_cache",
+        MAX_RAYS + config.cache.rays,
+        gi_stream(config),
+    )
 }
 
 /// GI's own graph keys between its passes: this frame's update and reset
@@ -115,7 +129,9 @@ pub fn light_batch(cache: &CacheConfig) -> LightBatch {
 const GI_LISTS: &str = "gi_lists";
 const GI_TRACE: &str = "gi_trace";
 const GI_PENDING: &str = "gi_pending";
+const GI_PROBE_EMISSION: &str = "gi_probe_emission";
 const GI_ANSWERED: &str = "gi_answered";
+const GI_HELD: &str = "gi_held";
 
 /// `GiTrace` (`gi_rays.wgsl`).
 #[repr(C)]
@@ -140,8 +156,12 @@ const RESOLVE_SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
 ];
 
 /// The snippets `gi_update.wgsl` is built with.
-const UPDATE_SNIPPETS: [helio_core::shader::ShaderSnippet; 3] =
-    [stream::SNIPPET, GI_COMMON_SNIPPET, GI_RAYS_SNIPPET];
+const UPDATE_SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
+    stream::SNIPPET,
+    HASH_SNIPPET,
+    GI_COMMON_SNIPPET,
+    GI_RAYS_SNIPPET,
+];
 
 /// The probe rays' WGSL (`gi_rays.wgsl`, `//!use gi_rays`).
 const GI_RAYS_SNIPPET: helio_core::shader::ShaderSnippet =
@@ -383,6 +403,8 @@ struct Probes {
     lists: wgpu::Buffer,
     trace: wgpu::Buffer,
     answered: wgpu::Buffer,
+    /// Fixed-delay GPU ring buffer of held probes (`HELD_SLOTS * MAX_UPDATES` u32s).
+    held: wgpu::Buffer,
     rays: StreamBuffers,
     clipmap: Option<Clipmap>,
     schedule: Schedule,
@@ -410,6 +432,12 @@ impl Probes {
             ),
             trace: buffer(device, "GI trace", TRACE_BYTES, uniform),
             answered: buffer(device, "GI answered", 16, storage),
+            held: buffer(
+                device,
+                "GI held probes",
+                u64::from(integrate::HELD_SLOTS * MAX_UPDATES) * 4,
+                storage,
+            ),
             rays: StreamBuffers::new(device, stream),
             clipmap: None,
             schedule: Schedule::new(),
@@ -446,6 +474,7 @@ pub struct GiPass {
     answers: std::sync::Arc<stream::Answers>,
     state: Probes,
     layout: wgpu::BindGroupLayout,
+    merge_held: helio_core::shader::DeferredCompute,
     reset: helio_core::shader::DeferredCompute,
     rays: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
@@ -456,32 +485,33 @@ pub struct GiPass {
     /// This frame's probe counts: updated, reset; its probes to update and
     /// those that came in.
     counts: [u32; 2],
-    /// The probes the integration held for want of the cache's light, as
-    /// their list comes back: first in the next update.
-    held: integrate::Held,
     list: Vec<u32>,
     entered: Vec<u32>,
 }
 
 impl GiPass {
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
+        [
+            uniform(0, FRAME_BYTES),
+            storage(1, false),
+            storage(2, false),
+            storage(3, false),
+            storage(4, false),
+            uniform(5, TRACE_BYTES),
+            storage(6, false),
+        ]
+    }
+
     /// The pass, GI's stream's answers `answers` ([`stream::answers`]).
     pub fn new(
         device: &wgpu::Device,
         config: GiConfig,
         stats: &helio_core::FrameStats,
         answers: std::sync::Arc<stream::Answers>,
-        held: integrate::Held,
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GI update"),
-            entries: &[
-                uniform(0, FRAME_BYTES),
-                storage(1, false),
-                storage(2, false),
-                storage(3, false),
-                storage(4, true),
-                uniform(5, TRACE_BYTES),
-            ],
+            entries: &Self::layout_entries(),
         });
         let module = helio_core::shader::module_with(
             device,
@@ -497,6 +527,7 @@ impl GiPass {
             stream,
             answers,
             state: Probes::new(device, &stream),
+            merge_held: pipeline("gi_merge_held"),
             reset: pipeline("gi_reset"),
             rays: pipeline("gi_rays_main"),
             layout,
@@ -509,12 +540,12 @@ impl GiPass {
                 GI_LISTS,
                 GI_TRACE,
                 GI_ANSWERED,
+                GI_HELD,
                 stream.header,
                 stream.rays,
                 stream.hits,
             ]),
             counts: [0; 2],
-            held,
             list: Vec::with_capacity(MAX_UPDATES as usize),
             entered: Vec::new(),
         }
@@ -540,9 +571,6 @@ impl GiPass {
         for &index in &self.entered {
             state.schedule.enter(index);
         }
-        for index in self.held.take() {
-            state.schedule.enter(index);
-        }
         state.clipmap = Some(clipmap);
         state.schedule.next(&mut self.list);
         let updated = self.list.len() as u32;
@@ -553,7 +581,8 @@ impl GiPass {
             rotation: rotation(frame),
             updated,
             reset: self.entered.len() as u32,
-            _pad: [0; 2],
+            held_slot: (frame % u64::from(integrate::HELD_SLOTS)) as u32,
+            _pad: 0,
         };
         let trace = GpuTrace {
             eye: frame_eye.extend(0.0).to_array(),
@@ -594,21 +623,33 @@ impl GiPass {
                     entry(3, &s.rays.hits),
                     entry(4, &s.lists),
                     entry(5, &s.trace),
+                    entry(6, &s.held),
                 ],
             },
         );
         // Whether any ray of this frame meets anything (`gi_light`).
         cmds.clear_buffer(&s.answered, 0, None);
-        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("GI update"),
-            timestamp_writes: None,
-        });
-        pass.set_bind_group(0, Some(&group), &[]);
-        if self.counts[1] > 0 {
-            pass.set_pipeline(&self.reset);
-            pass.dispatch_workgroups(self.counts[1].div_ceil(64), 1, 1);
+        if self.counts[1] > 0 || self.counts[0] > 0 {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("GI update prep"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, Some(&group), &[]);
+            if self.counts[1] > 0 {
+                pass.set_pipeline(&self.reset);
+                pass.dispatch_workgroups(self.counts[1].div_ceil(64), 1, 1);
+            }
+            if self.counts[0] > 0 {
+                pass.set_pipeline(&self.merge_held);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
         }
         if self.counts[0] > 0 {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("GI update rays"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, Some(&group), &[]);
             pass.set_pipeline(&self.rays);
             pass.dispatch_workgroups((self.counts[0] * RAYS).div_ceil(64), 1, 1);
         }
@@ -697,6 +738,7 @@ impl RenderPass for GiPass {
         frame.write_buffer_binding(GI_LISTS, &s.lists, "GI");
         frame.write_buffer_binding(GI_TRACE, &s.trace, "GI");
         frame.write_buffer_binding(GI_ANSWERED, &s.answered, "GI");
+        frame.write_buffer_binding(GI_HELD, &s.held, "GI");
         s.rays.publish(&self.stream, frame, "GI");
     }
 }
@@ -750,7 +792,7 @@ impl GiResolvePass {
     ) -> Self {
         let mut pass = Self::new(device);
         let mut entries = Self::entries();
-        entries.extend([uniform(13, 16), texture(14), texture(15), texture(16)]);
+        entries.extend(Self::gather_extra_entries());
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GI resolve pixels"),
             entries: &entries,
@@ -786,6 +828,10 @@ impl GiResolvePass {
             reads: helio_frame_api::static_names(&reads),
         });
         pass
+    }
+
+    fn gather_extra_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
+        [uniform(13, 16), texture(14), texture(15), texture(16)]
     }
 
     /// The probes' resolve's bindings (0..12 of `gi_resolve.wgsl`).
@@ -1356,5 +1402,113 @@ mod shader_tests {
             include_str!("../shaders/gi_gather.wgsl"),
             &gather::SNIPPETS,
         );
+    }
+
+    #[test]
+    fn entry_layouts_match_wgsl() {
+        let update_src = helio_core::shader::resolve_with(
+            include_str!("../shaders/gi_update.wgsl"),
+            &UPDATE_SNIPPETS,
+        );
+        let update_entries = GiPass::layout_entries();
+        for entry in ["gi_reset", "gi_merge_held", "gi_rays_main"] {
+            helio_core::shader::verify_entry_layout(&update_src, entry, &[(0, &update_entries)])
+                .unwrap_or_else(|e| panic!("gi_update::{entry}: {e}"));
+        }
+
+        let integrate_src = helio_core::shader::resolve_with(
+            include_str!("../shaders/gi_integrate.wgsl"),
+            &integrate::SNIPPETS,
+        );
+        let integrate_entries = GiIntegratePass::layout_entries();
+        helio_core::shader::verify_entry_layout(
+            &integrate_src,
+            "gi_integrate",
+            &[(0, &integrate_entries)],
+        )
+        .unwrap_or_else(|e| panic!("gi_integrate: {e}"));
+
+        let light_src = helio_core::shader::resolve_with(
+            include_str!("../shaders/gi_light.wgsl"),
+            &light::SNIPPETS,
+        );
+        let light_entries = GiLightPass::layout_entries();
+        for entry in ["gi_light", "gi_light_header"] {
+            helio_core::shader::verify_entry_layout(&light_src, entry, &[(0, &light_entries)])
+                .unwrap_or_else(|e| panic!("gi_light::{entry}: {e}"));
+        }
+        let shadow_entries = GiShadowPass::layout_entries();
+        for entry in ["gi_shadow", "gi_shadow_header"] {
+            helio_core::shader::verify_entry_layout(&light_src, entry, &[(0, &shadow_entries)])
+                .unwrap_or_else(|e| panic!("gi_shadow::{entry}: {e}"));
+        }
+
+        let resolve_src = helio_core::shader::resolve_with(
+            include_str!("../shaders/gi_resolve.wgsl"),
+            &RESOLVE_SNIPPETS,
+        );
+        let resolve_entries = GiResolvePass::entries();
+        helio_core::shader::verify_entry_layout(
+            &resolve_src,
+            "gi_resolve",
+            &[(0, &resolve_entries)],
+        )
+        .unwrap_or_else(|e| panic!("gi_resolve: {e}"));
+        let mut resolve_pixels_entries = GiResolvePass::entries();
+        resolve_pixels_entries.extend(GiResolvePass::gather_extra_entries());
+        helio_core::shader::verify_entry_layout(
+            &resolve_src,
+            "gi_resolve_pixels",
+            &[(0, &resolve_pixels_entries)],
+        )
+        .unwrap_or_else(|e| panic!("gi_resolve_pixels: {e}"));
+
+        let cache_src = helio_core::shader::resolve_with(
+            include_str!("../shaders/gi_cache.wgsl"),
+            &cache::SNIPPETS,
+        );
+        let cache_entries = RadianceCache::layout_entries();
+        let cache_args_entries = RadianceCache::args_layout_entries();
+        for entry in ["cache_begin", "cache_end"] {
+            helio_core::shader::verify_entry_layout(
+                &cache_src,
+                entry,
+                &[
+                    (0, cache_entries.as_slice()),
+                    (1, cache_args_entries.as_slice()),
+                ],
+            )
+            .unwrap_or_else(|e| panic!("gi_cache::{entry}: {e}"));
+        }
+        for entry in ["cache_scan", "cache_plan_main", "cache_select", "cache_rays"] {
+            helio_core::shader::verify_entry_layout(&cache_src, entry, &[(0, &cache_entries)])
+                .unwrap_or_else(|e| panic!("gi_cache::{entry}: {e}"));
+        }
+        let fold_entries = RadianceCacheFold::layout_entries();
+        helio_core::shader::verify_entry_layout(&cache_src, "cache_fold", &[(0, &fold_entries)])
+            .unwrap_or_else(|e| panic!("gi_cache::cache_fold: {e}"));
+
+        let gather_src = helio_core::shader::resolve_with(
+            include_str!("../shaders/gi_gather.wgsl"),
+            &gather::SNIPPETS,
+        );
+        let gather_hits_entries = gather::GiGatherHitsPass::layout_entries();
+        for entry in ["gather_hits", "gather_hits_header"] {
+            helio_core::shader::verify_entry_layout(
+                &gather_src,
+                entry,
+                &[(0, &gather_hits_entries)],
+            )
+            .unwrap_or_else(|e| panic!("gi_gather::{entry}: {e}"));
+        }
+        let gather_shadow_entries = gather::GiGatherShadowPass::layout_entries();
+        for entry in ["gather_shadow", "gather_shadow_header"] {
+            helio_core::shader::verify_entry_layout(
+                &gather_src,
+                entry,
+                &[(0, &gather_shadow_entries)],
+            )
+            .unwrap_or_else(|e| panic!("gi_gather::{entry}: {e}"));
+        }
     }
 }

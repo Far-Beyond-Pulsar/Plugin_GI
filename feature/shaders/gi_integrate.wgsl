@@ -1,5 +1,6 @@
 //!use frame_ray_stream
 //!use gi_common
+//!use frame_hash
 //!use gi_rays
 // This frame's probe rays into their probes (README.md, "The frame"): a
 // workgroup a probe, a lane a ray. A ray's radiance is what `gi_light` left
@@ -26,11 +27,10 @@
 // what a probe's own light sample waits on.
 @group(0) @binding(4) var<storage, read> shadow_hits: array<SceneHit>;
 @group(0) @binding(5) var<storage, read> gi_answered: array<u32, 4>;
-// The probes held since the list was last read back: their count, then
-// their indices (GI_HELD places; past them a held probe waits its turn).
-@group(0) @binding(6) var<storage, read_write> gi_held: array<atomic<u32>>;
-
-override GI_HELD: u32 = 0u;
+// Fixed-delay GPU ring buffer of held probes (`4 * GI_MAX_UPDATES` entries,
+// each `index + 1u` or `0u` when not held). Every workgroup writes its own
+// deterministic slot so no atomic ordering or CPU readback can shift retries.
+@group(0) @binding(6) var<storage, read_write> gi_held: array<u32>;
 
 const PI: f32 = 3.14159265;
 const LUMINANCE: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
@@ -77,8 +77,7 @@ fn gi_integrate(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
         w_hold = u32(updates == 0u && (state & GI_HELD_ONCE) == 0u && atomicLoad(&w_waiting) * 32u > atomicLoad(&w_hits));
         if w_hold != 0u {
             gi_probes[at + GI_STATE_WORD] = state | GI_HELD_ONCE;
-            let k = atomicAdd(&gi_held[0], 1u);
-            if k < GI_HELD { atomicStore(&gi_held[1u + k], index); }
+            gi_held[frame_gi.held_slot * GI_MAX_UPDATES + wg.x] = index + 1u;
         }
     }
     if workgroupUniformLoad(&w_hold) != 0u { return; }
