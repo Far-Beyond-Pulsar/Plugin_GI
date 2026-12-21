@@ -240,6 +240,7 @@ const NEAR_SLICES: u32 = 4u;
 // (37).
 @group(0) @binding(36) var<storage, read_write> visibility_rays: array<SceneRay>;
 @group(0) @binding(37) var<storage, read> visibility_answers: array<SceneHit>;
+@group(0) @binding(45) var<storage, read_write> visibility_hits: array<SceneHit>;
 // The frame's statistics: the shadow stream's count (`rays.gi_pixels_shadow`).
 @group(0) @binding(38) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(40) var<storage, read_write> ray_origins: array<u32>;
@@ -1198,6 +1199,7 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let b = vec2<i32>(id.xy);
     let own = res_unpack(reservoirs[i], gather.eye.xyz);
     visibility_rays[i] = no_ray();
+    visibility_hits[i] = SceneHit(0.0, 0u, 0u, 0u);
     if !own.valid { return; }
     // The receiver as its reservoir keeps it: the targets the weights here
     // are taken against are the ones its W was (`Res::geometry`).
@@ -1278,6 +1280,9 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         let cone = scene_cone_in_space(scene_ray_cone(footprint, 0.0, RAY_MASK_ALL), gather.info.w);
         visibility_rays[i] = SceneRay(o, max(reach, 1e-4), dir, cone);
+        // Mark the origin as a primary-view surface so tracers skip its own
+        // slope steps (`STEPS`) instead of self-occluding spatial reuse rays.
+        visibility_hits[i] = scene_occlusion_ask(0u, SCENE_ORIGIN_SURFACE);
     }
 }
 

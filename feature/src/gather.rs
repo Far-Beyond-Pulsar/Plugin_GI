@@ -1352,6 +1352,7 @@ impl GiGatherShadePass {
             storage(34, true),
             storage(35, false),
             storage(36, false),
+            storage(45, false),
         ]);
         entries.extend(HitLighting::entries());
         let layout = layout(device, "GI gather shade", &entries);
@@ -1494,6 +1495,7 @@ impl RenderPass for GiGatherShadePass {
             entry(34, shadow_answers),
             entry(35, picks),
             entry(36, &buffers.rays),
+            entry(45, &buffers.hits),
         ];
         entries.extend(lit);
         self.cache.end_frame();
