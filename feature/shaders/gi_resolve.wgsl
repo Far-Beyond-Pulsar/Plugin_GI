@@ -176,7 +176,7 @@ fn gathered_at(id: vec2<u32>, size: vec2<u32>, px: Pixel) -> vec4<f32> {
     let n = px.normal;
     if resolve_gather.z != 0u {
         let o0 = textureLoad(gathered0, vec2<i32>(id), 0);
-        if o0.w < 0.0 { return vec4<f32>(-1.0); }
+        if o0.w <= 0.0 { return vec4<f32>(-1.0); }
         let o1 = textureLoad(gathered1, vec2<i32>(id), 0);
         var prior = vec4<f32>(0.0);
         if denoise_irradiance_samples(o0) < DENOISE_SETTLED_SAMPLES {
