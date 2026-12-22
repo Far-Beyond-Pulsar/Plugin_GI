@@ -52,6 +52,7 @@ type = "path_traced"
 id = "indirect_pt"
 frames = "f_*.png"
 reference = "gi_cathedral_path_traced"
+max = { mre = 0.2 }
 
 [[case.metric]]
 type = "image"
@@ -99,6 +100,7 @@ type = "path_traced"
 id = "indirect_pt"
 frames = "f_*.png"
 reference = "gi_cathedral_path_traced"
+max = { mre = 0.15 }
 
 [[case.metric]]
 type = "image"
@@ -209,6 +211,7 @@ type = "path_traced"
 id = "direct_pt"
 frames = "f_*.png"
 reference = "gi_cathedral_reference_direct"
+max = { mre = 0.06 }
 
 [[case.metric]]
 type = "image"
