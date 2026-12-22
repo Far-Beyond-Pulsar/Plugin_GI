@@ -197,11 +197,12 @@ pub struct GpuFrame {
     pub ground: [f32; 4],
     /// This frame's ray rotation (a unit quaternion).
     pub rotation: [f32; 4],
-    /// Probes updated this frame, probes reset this frame, and the GPU-side
-    /// held-probe ring slot (`frame % 4`).
+    /// Probes updated this frame, probes reset this frame.
     pub updated: u32,
     pub reset: u32,
-    pub held_slot: u32,
+    /// 1 where the view's pixels sample the lights the probes' rays meet
+    /// (`light_samples::PixelsSampled`): their direct light holds those.
+    pub pixels_sampled: u32,
     pub _pad: u32,
 }
 

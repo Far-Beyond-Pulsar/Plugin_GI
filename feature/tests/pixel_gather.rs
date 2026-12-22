@@ -14,6 +14,7 @@ use helio::{
     RendererBuilder, RendererConfig,
 };
 use helio_frame_api::denoise::TraceBlock;
+use helio_light_api::{DirectQuality, DirectSettings};
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_pass_gi::{GiGatherPass, GiGatherSignalPass, GiQuality, GiResolvePass, GiSettings};
 
@@ -49,6 +50,17 @@ impl Run {
         camera: Camera,
         fill: impl FnOnce(&mut pulsar_scenedb::World),
     ) -> Option<Self> {
+        Self::with_direct(quality, reuse, DirectSettings::default(), camera, fill)
+    }
+
+    /// [`Self::new`] with the direct pass as `direct` asks.
+    fn with_direct(
+        quality: GiQuality,
+        reuse: bool,
+        direct: DirectSettings,
+        camera: Camera,
+        fill: impl FnOnce(&mut pulsar_scenedb::World),
+    ) -> Option<Self> {
         let adapter = adapter()?;
         let features = required_wgpu_features(helio::usable_adapter_features(&adapter));
         if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
@@ -65,13 +77,13 @@ impl Run {
         let (device, queue) = (Arc::new(device), Arc::new(queue));
         let mut scene = scene_db(&device, &queue);
         fill(&mut scene.world);
-        let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(
-            GiSettings {
+        let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
+            .with_feature(GiSettings {
                 quality,
                 pixel_reuse: reuse,
                 ..Default::default()
-            },
-        );
+            })
+            .with_feature(direct);
         let renderer =
             RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
                 .with_graph(helio_mesh_host::presets::with(
@@ -289,23 +301,40 @@ fn room_camera() -> Camera {
 
 /// A furnace (a closed box of albedo 1/2 glowing with radiance 1): the light
 /// arriving anywhere is pi times the radiance everywhere, 1 / (1 - 1/2) = 2,
-/// so the indirect diffuse (irradiance / pi) is 2 at every pixel, at every
-/// quality. Checked where the near field leaves the block whole (a block
+/// of which 1 comes straight from the walls and 1 has bounced. With the direct
+/// pass sampling lights at the pixels, the indirect diffuse (irradiance / pi)
+/// is the bounced 1 (the direct light holds the rest); with direct light in
+/// closed form, or off, nothing else brings the walls' glow and it is 2. At
+/// every pixel, at every quality. Checked where the near field leaves the block whole (a block
 /// with an occluded pixel moves light between its pixels by the AO
 /// approximation, reported).
 #[test]
 fn a_glowing_box_s_indirect_diffuse_is_its_radiance_at_every_quality() {
-    for quality in [
-        GiQuality::Probes,
-        GiQuality::Pixels(TraceBlock::Sixteen),
-        GiQuality::Pixels(TraceBlock::Four),
-        GiQuality::Pixels(TraceBlock::One),
+    let sampled = DirectSettings::default();
+    assert_eq!(sampled.quality, DirectQuality::Resampled);
+    let analytic = DirectSettings {
+        quality: DirectQuality::Analytic,
+        ..sampled
+    };
+    let off = DirectSettings {
+        enabled: false,
+        ..sampled
+    };
+    for (quality, direct, truth) in [
+        (GiQuality::Probes, sampled, 1.0f32),
+        (GiQuality::Pixels(TraceBlock::Sixteen), sampled, 1.0),
+        (GiQuality::Pixels(TraceBlock::Four), sampled, 1.0),
+        (GiQuality::Pixels(TraceBlock::One), sampled, 1.0),
+        (GiQuality::Probes, analytic, 2.0),
+        (GiQuality::Pixels(TraceBlock::Four), analytic, 2.0),
+        (GiQuality::Pixels(TraceBlock::Four), off, 2.0),
     ] {
-        let Some(mut run) = Run::new(quality, true, furnace_camera(), |w| furnace(w, 0.5, 1.0))
-        else {
+        let Some(mut run) = Run::with_direct(quality, true, direct, furnace_camera(), |w| {
+            furnace(w, 0.5, 1.0)
+        }) else {
             return;
         };
-        run.settle(&format!("{quality:?}"));
+        run.settle(&format!("{quality:?} {truth}"));
         let mean = run.mean(32);
         let open: Vec<bool> = match quality {
             GiQuality::Probes => vec![true; mean.len()],
@@ -316,11 +345,6 @@ fn a_glowing_box_s_indirect_diffuse_is_its_radiance_at_every_quality() {
                 .map(|v| v[0] >= 0.999)
                 .collect(),
         };
-        // Both probes and pixel gather drop direct sampled-emitter emission
-        // (taken by `DirectLight`), so `GiResolvePass::irradiance` holds only
-        // the bounced indirect share `albedo / (1 - albedo) = 1.0` at every
-        // quality.
-        let truth = 1.0f32;
         let (mut sum, mut error, mut count, mut corner, mut corners) = (0.0, 0.0, 0, 0.0, 0);
         for (p, open) in mean.iter().zip(&open) {
             if p[3] < 0.999 {
@@ -339,7 +363,7 @@ fn a_glowing_box_s_indirect_diffuse_is_its_radiance_at_every_quality() {
         let ratio = sum / count.max(1) as f32 / truth;
         let relative = error / count.max(1) as f32;
         eprintln!(
-            "{quality:?}: {count} open pixels, mean / truth {ratio:.4}, mean |relative error| \
+            "{quality:?}, truth {truth}: {count} open pixels, mean / truth {ratio:.4}, mean |relative error| \
              {relative:.4}; {corners} near-field pixels at {:.4}",
             corner / corners.max(1) as f32 / truth
         );
@@ -349,8 +373,11 @@ fn a_glowing_box_s_indirect_diffuse_is_its_radiance_at_every_quality() {
         // Every hit is lit from the radiance cache, whose closed box reads
         // within 10% of a radiosity solution (its own test's bound; 5-8% low
         // measured): the probes and the gather alike.
-        assert!((ratio - 1.0).abs() < 0.10, "{quality:?}: {ratio}");
-        assert!(relative < 0.12, "{quality:?}: {relative}");
+        assert!(
+            (ratio - 1.0).abs() < 0.10,
+            "{quality:?}, truth {truth}: {ratio}"
+        );
+        assert!(relative < 0.12, "{quality:?}, truth {truth}: {relative}");
     }
 }
 
