@@ -281,22 +281,45 @@ fn reflections_of_what_the_screen_showed_have_its_light() {
     }
 }
 
-/// A small point lamp lights a white wall behind the camera, with an occluder
-/// casting a shadow over the left half of the wall, seen in a smooth mirror:
-/// finer-than-cache reflection hits must take their own direct-light sample
-/// and shadow ray (`GiReflectLightPass` + `GiReflectShadowPass`) rather than
-/// reading the coarse radiance cache, matching `helio-pass-reference` on the
-/// same `SceneDb` and `Camera` (and a black-albedo dielectric mirror strip
-/// reflects via `bsdf_directional_albedo` without being treated as dark).
-#[test]
-fn mirror_reflects_a_shadowed_small_lamp_matching_reference() {
-    let Some(adapter) = adapter() else {
-        return;
-    };
+/// What a smooth mirror shows of a wall behind the camera, lit by a small
+/// point lamp with an occluder's shadow over its left half: the frame and
+/// `helio-pass-reference`'s image of the same `SceneDb` and `Camera`.
+struct MirrorRoom {
+    size: [u32; 2],
+    reference: Vec<u32>,
+    frame: Vec<u32>,
+}
+
+impl MirrorRoom {
+    /// The mean luminance over `xs` by `ys` (percent of the image): the
+    /// frame's, then the reference's.
+    fn means(&self, xs: std::ops::Range<u32>, ys: std::ops::Range<u32>) -> [f32; 2] {
+        let [w, h] = self.size;
+        let mean = |words: &[u32], paths: bool| {
+            let px: &[[f32; 4]] = bytemuck::cast_slice(words);
+            let (mut sum, mut count) = (0.0f32, 0usize);
+            for y in (h * ys.start / 100)..(h * ys.end / 100) {
+                for x in (w * xs.start / 100)..(w * xs.end / 100) {
+                    let p = px[(y * w + x) as usize];
+                    let n = if paths { p[3].max(1.0) } else { 1.0 };
+                    sum += (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]) / n;
+                    count += 1;
+                }
+            }
+            sum / count.max(1) as f32
+        };
+        [mean(&self.frame, false), mean(&self.reference, true)]
+    }
+}
+
+/// [`MirrorRoom`] with a wall of base colour `albedo`, `roughness` and
+/// `metallic`; `None` without an adapter that has ray queries.
+fn mirror_room(albedo: [f32; 3], roughness: f32, metallic: f32) -> Option<MirrorRoom> {
+    let adapter = adapter()?;
     let features = required_wgpu_features(helio::usable_adapter_features(&adapter));
     if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
         eprintln!("no ray queries: skipped");
-        return;
+        return None;
     }
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: features,
@@ -337,16 +360,16 @@ fn mirror_reflects_a_shadowed_small_lamp_matching_reference() {
         0.01,
         0.0,
     );
-    // White diffuse wall behind the camera (z = 4.0), tall enough that the upper
+    // The wall behind the camera (z = 4.0), tall enough that the upper
     // black dielectric strip reflects the lit wall rather than the dark ceiling.
     mesh_scene::spawn_surface_box(
         &mut scene.world,
         Vec3::new(0.0, 2.25, 4.0),
         Vec3::new(4.0, 2.75, 0.25),
-        [0.8, 0.8, 0.8],
+        albedo,
         0.0,
-        0.85,
-        0.0,
+        roughness,
+        metallic,
     );
     // Occluder between the lamp (x = +1.4, z = 2.6) and the left side of the wall (x < 0).
     mesh_scene::spawn_surface_box(
@@ -431,7 +454,7 @@ fn mirror_reflects_a_shadowed_small_lamp_matching_reference() {
 
     let start = Instant::now();
     let mut ref_frames = 0u32;
-    let (size, ref_words, snap_words) = loop {
+    loop {
         assert!(start.elapsed() < GUARD, "mirror scene did not settle");
         scene.world.flush_gpu_mirror(&queue);
         rays.prepare(&scene.world).unwrap();
@@ -451,82 +474,36 @@ fn mirror_reflects_a_shadowed_small_lamp_matching_reference() {
         ref_frames = img.frames;
         if ref_frames >= 48 {
             if let Some(snap) = img.snapshot.as_ref() {
-                break (
-                    img.size,
-                    mesh_scene::read(&device, &queue, &img.image),
-                    mesh_scene::read(&device, &queue, snap),
-                );
+                return Some(MirrorRoom {
+                    size: img.size,
+                    reference: mesh_scene::read(&device, &queue, &img.image),
+                    frame: mesh_scene::read(&device, &queue, snap),
+                });
             }
         }
-    };
+    }
+}
 
-    let [w, h] = size;
-    let ref_px: &[[f32; 4]] = bytemuck::cast_slice(&ref_words);
-    let rt_px: &[[f32; 4]] = bytemuck::cast_slice(&snap_words);
-    let lum = |c: [f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-    let avg_rect = |px: &[[f32; 4]],
-                    is_ref: bool,
-                    xs: std::ops::Range<u32>,
-                    ys: std::ops::Range<u32>|
-     -> f32 {
-        let mut sum = 0.0f32;
-        let mut count = 0usize;
-        for y in ys {
-            for x in xs.clone() {
-                let p = px[(y * w + x) as usize];
-                let c = if is_ref {
-                    let n = p[3].max(1.0);
-                    [p[0] / n, p[1] / n, p[2] / n, 1.0]
-                } else {
-                    p
-                };
-                sum += lum(c);
-                count += 1;
-            }
-        }
-        sum / count.max(1) as f32
+/// A small point lamp lights a white wall behind the camera, with an occluder
+/// casting a shadow over the left half of the wall, seen in a smooth mirror:
+/// finer-than-cache reflection hits must take their own direct-light sample
+/// and shadow ray (`GiReflectLightPass` + `GiReflectShadowPass`) rather than
+/// reading the coarse radiance cache, matching `helio-pass-reference` on the
+/// same `SceneDb` and `Camera` (and a black-albedo dielectric mirror strip
+/// reflects via `bsdf_directional_albedo` without being treated as dark).
+#[test]
+fn mirror_reflects_a_shadowed_small_lamp_matching_reference() {
+    let Some(room) = mirror_room([0.8, 0.8, 0.8], 0.85, 0.0) else {
+        return;
     };
-    // Center band of the silver mirror: right quarter sees the unoccluded lit wall,
-    // left quarter sees the occluder's shadow on the wall.
-    let lit_rt = avg_rect(
-        rt_px,
-        false,
-        (w * 60 / 100)..(w * 82 / 100),
-        (h * 42 / 100)..(h * 68 / 100),
-    );
-    let lit_ref = avg_rect(
-        ref_px,
-        true,
-        (w * 60 / 100)..(w * 82 / 100),
-        (h * 42 / 100)..(h * 68 / 100),
-    );
-    let shad_rt = avg_rect(
-        rt_px,
-        false,
-        (w * 18 / 100)..(w * 38 / 100),
-        (h * 42 / 100)..(h * 68 / 100),
-    );
-    let shad_ref = avg_rect(
-        ref_px,
-        true,
-        (w * 18 / 100)..(w * 38 / 100),
-        (h * 42 / 100)..(h * 68 / 100),
-    );
-    // Upper band of the viewport hits the black-albedo dielectric mirror strip.
-    let black_rt = avg_rect(
-        rt_px,
-        false,
-        (w * 58 / 100)..(w * 82 / 100),
-        (h * 10 / 100)..(h * 18 / 100),
-    );
-    let black_ref = avg_rect(
-        ref_px,
-        true,
-        (w * 58 / 100)..(w * 82 / 100),
-        (h * 10 / 100)..(h * 18 / 100),
-    );
+    // Centre band of the silver mirror: the right quarter sees the unoccluded
+    // lit wall, the left quarter the occluder's shadow on it.
+    let [lit_rt, lit_ref] = room.means(60..82, 42..68);
+    let [shad_rt, shad_ref] = room.means(18..38, 42..68);
+    // The upper band hits the black-albedo dielectric mirror strip.
+    let [black_rt, black_ref] = room.means(58..82, 10..18);
     eprintln!(
-        "mirror vs reference ({ref_frames} frames): lit rt={lit_rt:.4} ref={lit_ref:.4}, \
+        "mirror vs reference: lit rt={lit_rt:.4} ref={lit_ref:.4}, \
          shadowed rt={shad_rt:.4} ref={shad_ref:.4}, black-dielectric rt={black_rt:.4} ref={black_ref:.4}"
     );
     assert!(
@@ -545,4 +522,28 @@ fn mirror_reflects_a_shadowed_small_lamp_matching_reference() {
         black_rt > 0.005 && (black_rt / black_ref.max(1e-4) - 1.0).abs() < 0.25,
         "black-albedo dielectric mirror must still reflect via bsdf_directional_albedo: rt={black_rt} vs ref={black_ref}"
     );
+}
+
+/// A rough metal wall in the same mirror shows the lamp as a highlight, not
+/// as an evenly lit wall: near the highlight's centre and out on the wall,
+/// the reflection has the path tracer's light. (Lit as if it were diffuse,
+/// the metal is as bright away from the highlight as in it.)
+#[test]
+fn a_rough_metal_seen_in_a_mirror_keeps_its_highlight() {
+    let Some(room) = mirror_room([0.9, 0.7, 0.4], 0.65, 1.0) else {
+        return;
+    };
+    let mut failed = Vec::new();
+    for (name, xs, ys) in [
+        ("highlight", 60..75, 30..45),
+        ("middle", 60..75, 50..65),
+        ("edge", 85..97, 50..65),
+    ] {
+        let [frame, reference] = room.means(xs, ys);
+        eprintln!("metal in the mirror, {name}: {frame:.4}, reference {reference:.4}");
+        if (frame / reference - 1.0).abs() > 0.2 {
+            failed.push(name);
+        }
+    }
+    assert!(failed.is_empty(), "off: {failed:?}");
 }
