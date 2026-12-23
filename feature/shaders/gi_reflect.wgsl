@@ -668,6 +668,14 @@ fn traced_light(p: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(value.rgb, select(0.0, 1.0, value.w >= 0.0));
 }
 
+// The layer where traced light shows with weight `shown` over the probes'. At
+// 0 and at 1 the other one is not read.
+fn reflect_layer(probes: vec4<f32>, traced: vec3<f32>, shown: f32) -> vec4<f32> {
+    if shown <= 0.0 { return probes; }
+    if shown >= 1.0 { return vec4<f32>(traced, 1.0); }
+    return mix(probes, vec4<f32>(traced, 1.0), shown);
+}
+
 @compute @workgroup_size(8, 8)
 fn reflect_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= reflect_frame.size.xy) { return; }
@@ -677,16 +685,16 @@ fn reflect_apply(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(layer_out, p, vec4<f32>(0.0));
         return;
     }
-    // The layer's rgb is radiance before Fresnel, a its coverage.
-    let v = normalize(reflect_frame.eye.xyz - r.x);
-    let probes = reflect_probes(r.x - gi_trace.eye.xyz, v, r.n, r.roughness);
-    var layer = vec4<f32>(probes.rgb, probes.a);
+    // The layer's rgb is radiance before Fresnel, a its coverage. The probes
+    // are read only where some of their light shows.
     let share = reflect_traced_share(r.roughness);
-    if share > 0.0 {
-        let traced = traced_light(p);
-        if traced.w > 0.0 {
-            layer = vec4<f32>(mix(probes.rgb, traced.rgb, share), mix(probes.a, 1.0, share));
-        }
+    var traced = vec4<f32>(0.0);
+    if share > 0.0 { traced = traced_light(p); }
+    let shown = select(0.0, share, traced.w > 0.0);
+    var probes = vec4<f32>(0.0);
+    if shown < 1.0 {
+        let v = normalize(reflect_frame.eye.xyz - r.x);
+        probes = reflect_probes(r.x - gi_trace.eye.xyz, v, r.n, r.roughness);
     }
-    textureStore(layer_out, p, layer);
+    textureStore(layer_out, p, reflect_layer(probes, traced.rgb, shown));
 }

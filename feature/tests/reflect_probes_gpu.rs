@@ -3,7 +3,7 @@
 //! edge of the grids is left to the sky. Runs on a software adapter only: it never takes the machine's
 //! GPU.
 
-const COUNT: u64 = 4;
+const COUNT: u64 = 7;
 
 const KERNEL: &str = r#"
 @group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
@@ -23,6 +23,10 @@ fn main() {
     out[1] = reflect_probes(vec3<f32>(0.0, 1.0, 0.0), z, z, 0.5);
     out[2] = reflect_probes(vec3<f32>(0.25, 0.5, 0.0), z, z, 0.5);
     out[3] = reflect_probes(vec3<f32>(0.0, 0.0, 0.0), z, z, 0.5);
+    let probes = vec4<f32>(3.0, 2.0, 1.0, 0.5);
+    out[4] = reflect_layer(probes, vec3<f32>(9.0), 0.0);
+    out[5] = reflect_layer(probes, vec3<f32>(1.0, 4.0, 5.0), 0.5);
+    out[6] = reflect_layer(vec4<f32>(0.0), vec3<f32>(1.0, 4.0, 5.0), 1.0);
 }
 "#;
 
@@ -59,8 +63,9 @@ fn a_point_hidden_from_the_probes_does_not_reflect_the_open_sky() {
         return;
     };
     let source = format!(
-        "{KERNEL}\n{}",
-        function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_probes")
+        "{KERNEL}\n{}{}",
+        function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_probes"),
+        function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_layer")
     );
     #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -122,4 +127,11 @@ fn a_point_hidden_from_the_probes_does_not_reflect_the_open_sky() {
         "half hidden at the grids' edge: a mix, and the sky for the rest"
     );
     assert_eq!(v[3], [0.0; 4], "outside the grids: the sky's");
+    assert_eq!(v[4], [3.0, 2.0, 1.0, 0.5], "no traced light: the probes'");
+    assert_eq!(v[5], [2.0, 3.0, 3.0, 0.75], "between the two: their mix");
+    assert_eq!(
+        v[6],
+        [1.0, 4.0, 5.0, 1.0],
+        "traced light alone: the probes, not read, leave no trace"
+    );
 }
