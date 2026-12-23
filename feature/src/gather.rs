@@ -309,6 +309,8 @@ pub struct GiGatherPass {
     stat: helio_core::StatSlot,
     views: Vec<GatherView>,
     active: Option<usize>,
+    /// The stream's header, and this frame's rows.
+    header: wgpu::Buffer,
     rays: Option<StreamBuffers>,
     rows: u32,
     near: Option<(wgpu::Texture, wgpu::TextureView, [u32; 2])>,
@@ -379,6 +381,7 @@ impl GiGatherPass {
             stat: stream.stat(stats),
             views: Vec::new(),
             active: None,
+            header: stream::header_buffer(device, "GI gather ray header"),
             rays: None,
             rows: 0,
             near: None,
@@ -525,19 +528,9 @@ impl RenderPass for GiGatherPass {
         let frame = ctx.frame_num as u32;
         let n = traced[0] * traced[1];
         let (phase, retraced) = retrace_phase(n, frame);
-        let rows = rows(traced);
-        if self.rows < rows || self.rays.is_none() {
-            let stream = Stream {
-                capacity: rows,
-                ..self.stream
-            };
-            self.rays = Some(StreamBuffers::new(ctx.device, &stream));
-            self.rows = rows;
-        }
+        self.rows = rows(traced);
         let count = n + if self.config.reuse { retraced } else { 0 };
-        if let Some(rays) = &self.rays {
-            rays.set_count(ctx.queue, count);
-        }
+        stream::set_count(ctx.queue, &self.header, count);
         self.stats.add(self.stat, u64::from(count));
         let p = ctx.camera_data.proj;
         let flags = (u32::from(has_previous) * HAS_PREVIOUS)
@@ -570,6 +563,7 @@ impl RenderPass for GiGatherPass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.answers.begin();
+        self.rays = None;
         let Some(index) = self.active else {
             return Ok(());
         };
@@ -597,9 +591,16 @@ impl RenderPass for GiGatherPass {
             let view = texture.create_view(&Default::default());
             self.near = Some((texture, view, size));
         }
-        let (Some((_, near, _)), Some(rays)) = (&self.near, &self.rays) else {
+        let Some((_, near, _)) = &self.near else {
             return Ok(());
         };
+        let stream = Stream {
+            capacity: self.rows,
+            ..self.stream
+        };
+        let rays = &*self
+            .rays
+            .insert(StreamBuffers::of_frame(ctx, &stream, &self.header));
         let mut gpu = self.gpu;
         if g.tags.is_some() {
             gpu.info[2] |= TAGS;
@@ -865,24 +866,12 @@ pub(crate) fn dispatch(
     ctx.end_gpu_scope(cmds, scope);
 }
 
-/// A storage buffer of `bytes`, remade when a frame needs more.
-pub(crate) fn grow(
-    device: &wgpu::Device,
-    slot: &mut Option<(wgpu::Buffer, u64)>,
-    label: &str,
-    bytes: u64,
-) {
-    if slot.as_ref().is_none_or(|(_, b)| *b < bytes) {
-        *slot = Some((
-            buffer(
-                device,
-                label,
-                bytes.max(16),
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            ),
-            bytes,
-        ));
-    }
+/// What [`GiGatherHitsPass`] writes in a frame.
+struct HitRows {
+    lights: LightBatchBuffers,
+    pdfs: LightPdfBatchBuffers,
+    hit_light: wgpu::Buffer,
+    emission: wgpu::Buffer,
 }
 
 /// Each texel's hit lit: from the cache, and where it has no light a light
@@ -893,10 +882,10 @@ pub struct GiGatherHitsPass {
     batch: LightBatch,
     pdf_batch: LightPdfBatch,
     hit_samples: u32,
-    lights: Option<(LightBatchBuffers, u32)>,
-    pdfs: Option<(LightPdfBatchBuffers, u32)>,
-    hit_light: Option<(wgpu::Buffer, u64)>,
-    emission: Option<(wgpu::Buffer, u64)>,
+    light_header: wgpu::Buffer,
+    pdf_header: wgpu::Buffer,
+    /// This frame's rows.
+    rows: Option<HitRows>,
     answer: AnswerWord,
     lighting: HitLighting,
     layout: wgpu::BindGroupLayout,
@@ -971,10 +960,9 @@ impl GiGatherHitsPass {
             ),
             stats: stats.buffer().clone(),
             layout,
-            lights: None,
-            pdfs: None,
-            hit_light: None,
-            emission: None,
+            light_header: stream::header_buffer(device, "GI gather light header"),
+            pdf_header: stream::header_buffer(device, "GI gather density header"),
+            rows: None,
             answer,
             lighting: HitLighting::new(device),
             cache: helio_core::gpu_cache::GpuCache::new(),
@@ -1020,6 +1008,7 @@ impl RenderPass for GiGatherHitsPass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.answer.write(ctx.queue);
+        self.rows = None;
         let binding = |name: &str| ctx.registry.buffer_binding(name);
         let (Some(frame), Some(rays), Some(hits), Some(surfaces), Some(lit)) = (
             binding(GATHER_FRAME),
@@ -1032,38 +1021,30 @@ impl RenderPass for GiGatherHitsPass {
         };
         let traced = traced_of(&self.signal, ctx);
         let n = traced[0] * traced[1];
-        let batch_cap = n * self.hit_samples.max(1);
-        if self.lights.as_ref().is_none_or(|(_, c)| *c < batch_cap) {
-            let batch = LightBatch {
-                capacity: batch_cap,
-                ..self.batch
-            };
-            self.lights = Some((LightBatchBuffers::new(ctx.device, &batch), batch_cap));
-        }
-        if self.pdfs.as_ref().is_none_or(|(_, c)| *c < n) {
-            let pdf_batch = LightPdfBatch {
-                capacity: n,
-                ..self.pdf_batch
-            };
-            self.pdfs = Some((LightPdfBatchBuffers::new(ctx.device, &pdf_batch), n));
-        }
-        grow(
-            ctx.device,
-            &mut self.hit_light,
-            "GI gather hit light",
-            u64::from(n) * HIT_LIGHT_BYTES,
-        );
-        grow(
-            ctx.device,
-            &mut self.emission,
-            "GI gather hit emission",
-            u64::from(n) * 8,
-        );
-        let (Some((lights, _)), Some((pdfs, _)), Some((hit_light, _)), Some((emission, _))) =
-            (&self.lights, &self.pdfs, &self.hit_light, &self.emission)
-        else {
-            return Ok(());
+        let batch = LightBatch {
+            capacity: n * self.hit_samples.max(1),
+            ..self.batch
         };
+        let pdf_batch = LightPdfBatch {
+            capacity: n,
+            ..self.pdf_batch
+        };
+        let rows = &*self.rows.insert(HitRows {
+            lights: LightBatchBuffers::of_frame(ctx, &batch, &self.light_header),
+            pdfs: LightPdfBatchBuffers::of_frame(ctx, &pdf_batch, &self.pdf_header),
+            hit_light: ctx.lease_buffer(
+                GATHER_HIT_LIGHT,
+                "GI gather hit light",
+                u64::from(n) * HIT_LIGHT_BYTES,
+            ),
+            emission: ctx.lease_buffer(GATHER_EMISSION, "GI gather hit emission", u64::from(n) * 8),
+        });
+        let HitRows {
+            lights,
+            pdfs,
+            hit_light,
+            emission,
+        } = rows;
         let mut entries = vec![
             entry(0, frame),
             entry(11, hits),
@@ -1105,13 +1086,11 @@ impl RenderPass for GiGatherHitsPass {
     }
 
     fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        if let (Some((lights, _)), Some((pdfs, _)), Some((hit_light, _)), Some((emission, _))) =
-            (&self.lights, &self.pdfs, &self.hit_light, &self.emission)
-        {
-            frame.write_buffer_binding(GATHER_HIT_LIGHT, hit_light, "GIGatherHits");
-            frame.write_buffer_binding(GATHER_EMISSION, emission, "GIGatherHits");
-            lights.publish(&self.batch, frame, "GIGatherHits");
-            pdfs.publish(&self.pdf_batch, frame, "GIGatherHits");
+        if let Some(rows) = &self.rows {
+            frame.write_buffer_binding(GATHER_HIT_LIGHT, &rows.hit_light, "GIGatherHits");
+            frame.write_buffer_binding(GATHER_EMISSION, &rows.emission, "GIGatherHits");
+            rows.lights.publish(&self.batch, frame, "GIGatherHits");
+            rows.pdfs.publish(&self.pdf_batch, frame, "GIGatherHits");
         }
     }
 }
@@ -1131,7 +1110,9 @@ pub struct GiGatherShadowPass {
     batch: LightBatch,
     pdf_batch: LightPdfBatch,
     answers: Arc<stream::Answers>,
-    buffers: Option<(StreamBuffers, u32)>,
+    /// The shadow stream's header, and this frame's rows.
+    shadow_header: wgpu::Buffer,
+    buffers: Option<StreamBuffers>,
     layout: wgpu::BindGroupLayout,
     shadow: helio_core::shader::DeferredCompute,
     header: helio_core::shader::DeferredCompute,
@@ -1204,6 +1185,7 @@ impl GiGatherShadowPass {
                 &constants,
             ),
             layout,
+            shadow_header: stream::header_buffer(device, "GI gather shadow header"),
             buffers: None,
             stats: stats.buffer().clone(),
             cache: helio_core::gpu_cache::GpuCache::new(),
@@ -1239,6 +1221,7 @@ impl RenderPass for GiGatherShadowPass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.answers.begin();
+        self.buffers = None;
         let binding = |name: &str| ctx.registry.buffer_binding(name);
         let (
             Some(frame),
@@ -1264,16 +1247,14 @@ impl RenderPass for GiGatherShadowPass {
         };
         let traced = traced_of(&self.signal, ctx);
         let n = traced[0] * traced[1];
-        if self.buffers.as_ref().is_none_or(|(_, c)| *c < n) {
-            let stream = Stream {
-                capacity: n,
-                ..self.shadows
-            };
-            self.buffers = Some((StreamBuffers::new(ctx.device, &stream), n));
-        }
-        let Some((buffers, _)) = &self.buffers else {
-            return Ok(());
+        let stream = Stream {
+            capacity: n,
+            ..self.shadows
         };
+        let buffers =
+            &*self
+                .buffers
+                .insert(StreamBuffers::of_frame(ctx, &stream, &self.shadow_header));
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
@@ -1310,7 +1291,7 @@ impl RenderPass for GiGatherShadowPass {
     }
 
     fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        if let Some((buffers, _)) = &self.buffers {
+        if let Some(buffers) = &self.buffers {
             buffers.publish(&self.shadows, frame, "GIGatherShadow");
         }
     }
@@ -1326,8 +1307,9 @@ pub struct GiGatherShadePass {
     visibility: Stream,
     answers: Arc<stream::Answers>,
     answer: AnswerWord,
-    buffers: Option<(StreamBuffers, u32)>,
-    picks: Option<(wgpu::Buffer, u64)>,
+    /// The visibility stream's header, and this frame's rows and picks.
+    header: wgpu::Buffer,
+    rows: Option<(StreamBuffers, wgpu::Buffer)>,
     stats: helio_core::FrameStats,
     stat: helio_core::StatSlot,
     lighting: HitLighting,
@@ -1391,8 +1373,8 @@ impl GiGatherShadePass {
             temporal: pipeline("gather_temporal"),
             spatial: pipeline("gather_spatial"),
             layout,
-            buffers: None,
-            picks: None,
+            header: stream::header_buffer(device, "GI gather visibility header"),
+            rows: None,
             stats: stats.clone(),
             stat: visibility.stat(stats),
             lighting: HitLighting::new(device),
@@ -1439,6 +1421,7 @@ impl RenderPass for GiGatherShadePass {
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.answers.begin();
         self.answer.write(ctx.queue);
+        self.rows = None;
         let binding = |name: &str| ctx.registry.buffer_binding(name);
         let view = |name: &'static str| ctx.registry.texture_view(ResourceKey::new(name));
         let (
@@ -1473,22 +1456,14 @@ impl RenderPass for GiGatherShadePass {
         };
         let traced = traced_of(&self.signal, ctx);
         let n = traced[0] * traced[1];
-        if self.buffers.as_ref().is_none_or(|(_, c)| *c < n) {
-            let stream = Stream {
-                capacity: n,
-                ..self.visibility
-            };
-            self.buffers = Some((StreamBuffers::new(ctx.device, &stream), n));
-        }
-        grow(
-            ctx.device,
-            &mut self.picks,
-            "GI gather picks",
-            u64::from(n) * 16,
-        );
-        let (Some((buffers, _)), Some((picks, _))) = (&self.buffers, &self.picks) else {
-            return Ok(());
+        let stream = Stream {
+            capacity: n,
+            ..self.visibility
         };
+        let (buffers, picks) = &*self.rows.insert((
+            StreamBuffers::of_frame(ctx, &stream, &self.header),
+            ctx.lease_buffer(GATHER_PICKS, "GI gather picks", u64::from(n) * 16),
+        ));
         buffers.set_count(ctx.queue, n);
         self.stats.add(self.stat, u64::from(n));
         let mut entries = vec![
@@ -1536,7 +1511,7 @@ impl RenderPass for GiGatherShadePass {
     }
 
     fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        if let (Some((buffers, _)), Some((picks, _))) = (&self.buffers, &self.picks) {
+        if let Some((buffers, picks)) = &self.rows {
             frame.write_buffer_binding(GATHER_PICKS, picks, "GIGatherShade");
             buffers.publish(&self.visibility, frame, "GIGatherShade");
         }
