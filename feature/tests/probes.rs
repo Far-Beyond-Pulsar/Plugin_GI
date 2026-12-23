@@ -591,6 +591,45 @@ fn glowing_ground_lights_probes() {
     assert!(over.len() > 1000, "{} probes over the floor", over.len());
 }
 
+/// A pane of coloured glass 2 m over a floor that glows with radiance 1,
+/// under a sky of radiance 1: a probe sees each through the glass where the
+/// glass is between them, and as it is where it is not (a hit's light and a
+/// miss's alike).
+#[test]
+fn a_pane_tints_what_probes_see_through_it() {
+    let tint = Vec3::new(1.0, 0.5, 0.125);
+    let setup = Setup {
+        sky: 1.0,
+        ..Default::default()
+    };
+    let shapes = vec![Shape::ground(0.0, 0.0).glowing(1.0), Shape::pane(2.0, tint)];
+    let Some(mut h) = harness(setup, shapes) else {
+        return;
+    };
+    let clipmap = h.clipmap();
+    let under = |at: DVec3| (0.5..1.5).contains(&at.y);
+    let over = |at: DVec3| at.y >= 2.5;
+    let words = frames_until(&mut h, "probes about the pane update", |words| {
+        updated(words, &clipmap, under).len() > 100 && updated(words, &clipmap, over).len() > 1000
+    });
+    let mut seen = [0; 2];
+    for (index, at) in updated(&words, &h.clipmap(), |at| under(at) || over(at)) {
+        let up = probe(&words, index, Vec3::Y).0;
+        let down = probe(&words, index, Vec3::NEG_Y).0;
+        let (sky, floor) = if over(at) {
+            (Vec3::ONE, tint)
+        } else {
+            (tint, Vec3::ONE)
+        };
+        assert!(
+            (up - sky).abs().max_element() < 0.05 && (down - floor).abs().max_element() < 0.05,
+            "probe at {at}: up {up} for {sky}, down {down} for {floor}"
+        );
+        seen[usize::from(over(at))] += 1;
+    }
+    println!("{} probes under the pane, {} over it", seen[0], seen[1]);
+}
+
 /// No sky; the sun (illuminance 2) straight down on a canopy at height 4.5
 /// that lets a leaf's share of light through (77/255; base colour 128/255).
 /// A probe under it sees the canopy's underside give that share of the sun

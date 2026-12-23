@@ -134,7 +134,7 @@ const REFLECT_FRAME: &str = "gi_reflect_frame";
 const REFLECT_HIT_LIGHT: &str = "gi_reflect_hit_light";
 const REFLECT_HIT_HEAD: &str = "gi_reflect_hit_head";
 /// `ReflectOwnHit`'s bytes (`gi_reflect.wgsl`).
-const HIT_LIGHT_BYTES: u64 = 96;
+const HIT_LIGHT_BYTES: u64 = 112;
 
 fn module(device: &wgpu::Device) -> wgpu::ShaderModule {
     helio_core::shader::module_with(

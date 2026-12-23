@@ -503,6 +503,8 @@ fn reflect_step(i: u32, texel: u32, more: bool) -> ReflectStep {
     if path.distance >= 0.0 && ray.t_max > 0.0 {
         if answered {
             let segment = reflect_segment(i, texel, ray, more);
+            // All of it comes back through the glass the ray passed.
+            path.throughput *= scene_way_through(hits[i], surfaces[i]);
             path.radiance += path.throughput * segment.light;
             if segment.own != 0u {
                 own = segment.own;

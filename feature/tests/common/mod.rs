@@ -130,6 +130,7 @@ const GROUND: u32 = 0;
 const BOX: u32 = 1;
 const SHEET: u32 = 2;
 const ROOM: u32 = 3;
+const PANE: u32 = 4;
 
 impl Shape {
     /// Solid ground below height `y`, of base colour `base`.
@@ -183,6 +184,16 @@ impl Shape {
             base: Vec3::splat(base),
             emissive: Vec3::ZERO,
             space: 0,
+        }
+    }
+
+    /// A horizontal pane of glass at height `y`, as wide as anything sees,
+    /// letting `tint` of the light through: no ray meets it.
+    pub fn pane(y: f64, tint: Vec3) -> Self {
+        Self {
+            kind: PANE,
+            base: tint,
+            ..Self::sheet(y, 0.0, 1.0)
         }
     }
 
@@ -444,8 +455,9 @@ pub fn analytic_tracer(shapes: Shapes, origin: Origin) -> Tracer {
             build.graph.add_pass(Box::new(pass));
             Ok(())
         }),
-        // The trace pass writes its hits' surfaces.
+        // The trace pass writes its hits' surfaces and its panes' ways.
         surface: Arc::new(|_, _, _| Ok(())),
+        way: stream::no_way(),
     }
 }
 
@@ -495,6 +507,7 @@ pub fn late_tracer(late: Arc<std::sync::atomic::AtomicBool>) -> Tracer {
             Ok(())
         }),
         surface: Arc::new(|_, _, _| Ok(())),
+        way: stream::no_way(),
     }
 }
 

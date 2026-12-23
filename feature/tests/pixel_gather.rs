@@ -16,6 +16,7 @@ use helio::{
 use helio_frame_api::denoise::TraceBlock;
 use helio_light_api::{DirectQuality, DirectSettings};
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
+use helio_pass_denoise::RadianceDenoisePass;
 use helio_pass_gi::{GiGatherPass, GiGatherSignalPass, GiQuality, GiResolvePass, GiSettings};
 
 mod mesh_scene;
@@ -148,6 +149,19 @@ impl Run {
             &self.queue,
             pass.irradiance()?,
         )))
+    }
+
+    /// The mean radiance of the filtered reflections.
+    fn reflections(&self) -> Option<Vec3> {
+        let pass = self
+            .renderer
+            .find_pass_matching::<RadianceDenoisePass>(|p| p.signal().name == "gi_reflections")?;
+        let texels = read_texture(&self.device, &self.queue, &pass.textures()?[0]);
+        let sum = texels
+            .chunks(4)
+            .map(|t| Vec3::new(t[0], t[1], t[2]))
+            .sum::<Vec3>();
+        Some(sum / (texels.len() / 4) as f32)
     }
 
     fn near_field(&self) -> Option<Vec<f32>> {
@@ -287,6 +301,19 @@ fn furnace_camera() -> Camera {
     )
 }
 
+/// Straight down at the floor's middle.
+fn floor_camera() -> Camera {
+    Camera::perspective_look_at(
+        Vec3::new(0.0, 3.0, 0.0),
+        Vec3::ZERO,
+        Vec3::Z,
+        1.0,
+        1.0,
+        0.1,
+        100.0,
+    )
+}
+
 fn room_camera() -> Camera {
     Camera::perspective_look_at(
         Vec3::new(-2.0, 1.7, 3.0),
@@ -378,6 +405,45 @@ fn a_glowing_box_s_indirect_diffuse_is_its_radiance_at_every_quality() {
             "{quality:?}, truth {truth}: {ratio}"
         );
         assert!(relative < 0.12, "{quality:?}, truth {truth}: {relative}");
+    }
+}
+
+/// A box that glows with radiance 1 and reflects nothing diffusely, a pane of
+/// coloured glass 5 cm over its whole floor: the floor sees the walls' glow
+/// through the pane whichever way it looks, so its indirect diffuse is the
+/// pane's tint, from its own rays and from reused ones alike (a neighbour's
+/// sample is seen through this receiver's glass, once), and so is what it
+/// reflects.
+#[test]
+fn a_pane_tints_what_the_floor_under_it_gathers_and_reflects() {
+    let tint = Vec3::new(1.0, 0.5, 0.25);
+    let direct = DirectSettings {
+        enabled: false,
+        ..Default::default()
+    };
+    for reuse in [false, true] {
+        let quality = GiQuality::Pixels(TraceBlock::Four);
+        let Some(mut run) = Run::with_direct(quality, reuse, direct, floor_camera(), |world| {
+            mesh_scene::furnace_of(world, 0.0, 1.0, 0.2, 0.0);
+            mesh_scene::spawn_pane(world, Vec3::new(0.0, 0.05, 0.0), 5.0, tint);
+        }) else {
+            return;
+        };
+        run.settle(&format!("the floor under the pane, reuse {reuse}"));
+        let image = run.mean(32);
+        let gathered = image
+            .iter()
+            .map(|p| Vec3::new(p[0], p[1], p[2]))
+            .sum::<Vec3>()
+            / image.len() as f32;
+        let reflected = run.reflections().unwrap();
+        eprintln!("reuse {reuse}: gathered {gathered}, reflected {reflected} for {tint}");
+        for (what, got) in [("gathered", gathered), ("reflected", reflected)] {
+            assert!(
+                ((got - tint) / tint).abs().max_element() < 0.10,
+                "reuse {reuse}: {what} {got} for {tint}"
+            );
+        }
     }
 }
 

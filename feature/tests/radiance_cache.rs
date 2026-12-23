@@ -538,6 +538,43 @@ fn a_thin_card_lets_the_sun_through_to_the_floor_under_it() {
     }
 }
 
+/// A pane of coloured glass a metre over a black floor, a sky of radiance 1
+/// and the sun (2) straight down: the floor's cell holds both through the
+/// glass, the sun its shadow ray's tint (2 per channel times it) and the sky
+/// its own rays' (pi times it).
+#[test]
+fn a_pane_tints_the_sky_a_cell_sees_as_it_tints_the_sun() {
+    let tint = Vec3::new(1.0, 0.5, 0.125);
+    let setup = Setup {
+        sun: Some(2.0),
+        sky: 1.0,
+        ..Default::default()
+    };
+    let c = setup.world_eye();
+    let floor = c.y - 1.5;
+    let shapes = vec![Shape::pane(floor + 1.0, tint), Shape::ground(floor, 0.0)];
+    let Some(mut h) = harness(setup, shapes) else {
+        return;
+    };
+    h.read_cache(
+        vec![CacheQuery {
+            world: DVec3::new(c.x + 0.4, floor, c.z - 0.3),
+            normal: Vec3::Y,
+            space: space_of_slot(0),
+        }],
+        true,
+    );
+    settle(&mut h, "the floor under the pane settles");
+    let (direct, indirect) = mean_reads(&mut h, 64)[0];
+    println!("direct {direct}, indirect {indirect}, through {tint}");
+    let near = |got: Vec3, want: Vec3| ((got - want) / want).abs().max_element() < 0.03;
+    assert!(near(direct, 2.0 * tint), "direct {direct}");
+    assert!(
+        near(indirect, std::f32::consts::PI * tint),
+        "indirect {indirect}"
+    );
+}
+
 /// The lit box split by a wall 5 cm thick, the light on one side: the far
 /// side gets no light at all. Read on the dark side next to the wall with
 /// the eye as far from the reads as makes their surfaces' cells 1/8 m to

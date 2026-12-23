@@ -51,7 +51,7 @@
 // - `gather_spatial` (a texel): that combined with neighbours' (not kept:
 //   only the temporal reservoirs carry over); a visibility ray from the
 //   receiver to the sample it chose, where that sample came from another
-//   receiver (`gi_pixels_visibility`).
+//   receiver or through glass (`gi_pixels_visibility`).
 // - `gather_signal` (a texel): the chosen sample's estimate where the
 //   receiver sees it (this frame's own sample where it does not), into the
 //   signal.
@@ -124,13 +124,19 @@ struct GatherReservoir {
     geometry: f32,
 }
 
-// `GatherReservoir::m_sky`: M in its low 16 bits (16ths), the sky this bit.
+// `GatherReservoir::m_sky`: M in its low 16 bits (16ths), the sky and the
+// sample's glass (`Res::glass`) these bits.
 const RES_SKY: u32 = 0x10000u;
+const RES_GLASS: u32 = 0x20000u;
 
 // A reservoir unpacked, with the words it keeps (packed again bit for bit).
 struct Res {
     valid: bool,
     sky: bool,
+    // The ray that found the sample passed glass. The radiance is the
+    // sample's own, before it: each receiver sees the sample through the
+    // glass on its own way, which its visibility ray finds.
+    glass: bool,
     receiver: vec3<f32>,
     normal: vec3<f32>,
     // The sample's point, or the sky's direction.
@@ -362,6 +368,7 @@ fn res_unpack(r: GatherReservoir, eye: vec3<f32>) -> Res {
     x.normal = reservoir_normal(x.normal_word);
     x.cache_y = half_value(r.receiver_normal_y >> 16u);
     x.sky = (r.m_sky & RES_SKY) != 0u;
+    x.glass = (r.m_sky & RES_GLASS) != 0u;
     x.sample_from_eye = vec3<f32>(r.sample_x, r.sample_y, r.sample_z);
     x.sample = select(eye + x.sample_from_eye, x.sample_from_eye, x.sky);
     x.sample_normal_word = r.sample_normal;
@@ -385,7 +392,7 @@ fn res_pack(x: Res) -> GatherReservoir {
     r.sample_y = x.sample_from_eye.y;
     r.sample_z = x.sample_from_eye.z;
     r.sample_normal = select(x.sample_normal_word, 0u, x.sky);
-    r.m_sky = reservoir_m_bits(x.m) | select(0u, RES_SKY, x.sky);
+    r.m_sky = reservoir_m_bits(x.m) | select(0u, RES_SKY, x.sky) | select(0u, RES_GLASS, x.glass);
     r.radiance = x.radiance;
     r.weight = x.weight;
     r.geometry = x.geometry;
@@ -791,6 +798,11 @@ fn met(row: u32) -> Met {
     return m;
 }
 
+// Whether the ray of row `row` passed glass on its way (`Res::glass`).
+fn passed_glass(row: u32) -> bool {
+    return any(scene_way_through(hits[row], surfaces[row]) < vec3<f32>(1.0));
+}
+
 var<workgroup> w_rows: atomic<u32>;
 var<workgroup> w_base: u32;
 var<workgroup> w_pdf_rows: atomic<u32>;
@@ -1064,6 +1076,7 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         r.cache_y = now;
         r.m *= confidence;
+        r.glass = passed_glass(row);
     } else {
         // No sample's worth left; the receiver stays, by which the texels
         // that follow this surface find the confidence (`gather_temporal`).
@@ -1105,6 +1118,7 @@ fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         f = res_sample(here, select(m.point, m.normal, sky), m.normal, sky, eye);
         f.radiance = scene_pack_radiance(l);
         f.cache_y = hit_light[i].cache_y;
+        f.glass = passed_glass(i);
         f.m = 1.0;
         f.weight = select(0.0, PI / f.geometry, f.geometry > 0.0);
         texels[i].x = select(GATHER_NO_HIT, m.t, m.t > 0.0);
@@ -1286,14 +1300,17 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     // A neighbour's sample is assumed visible by the resampling: a
     // visibility ray from this receiver to it decides (`gather_signal`).
     // The texel's own temporal reservoir was traced from this surface point
-    // (`gather_temporal`'s rejection), as ReSTIR GI takes it.
-    if chosen != 0u {
+    // (`gather_temporal`'s rejection), as ReSTIR GI takes it, unless through
+    // glass, whose tint its ray brings.
+    if chosen != 0u || r.glass {
         let o = x + n * scene_surface_offset(x, footprint);
         var reach = GI_RAY_REACH;
         if !r.sky {
             reach = max(distance(r.sample, o) - 2.0 * scene_surface_offset(r.sample, footprint), 0.0);
         }
-        let cone = scene_cone_in_space(scene_ray_cone(footprint, 0.0, RAY_MASK_ALL), gather.info.w);
+        // The ray that found the texel's own sample passed coarse volumes.
+        let mask = select(RAY_MASK_ALL, RAY_MASK_SURFACES, chosen == 0u);
+        let cone = scene_cone_in_space(scene_ray_cone(footprint, 0.0, mask), gather.info.w);
         visibility_rays[i] = SceneRay(o, max(reach, 1e-4), dir, cone);
         // Mark the origin as a primary-view surface so tracers skip its own
         // slope steps (`STEPS`) instead of self-occluding spatial reuse rays.
