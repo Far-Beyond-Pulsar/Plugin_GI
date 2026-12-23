@@ -152,3 +152,16 @@ fn gi_irradiance_with(p: vec3<f32>, n: vec3<f32>, visibility: bool) -> vec4<f32>
     if held <= 1e-3 { return vec4<f32>(0.0); }
     return vec4<f32>(sum / held, held);
 }
+
+// `gi_irradiance` for a reader with nothing better than the open sky for what
+// the probes do not hold: where the point is hidden from the probes around it,
+// their light without the visibility test stands in for the hidden part. `a`
+// then falls below 1 only toward the outer edge of the probes' grids (and
+// beyond them, 0), where the sky does take over.
+fn gi_irradiance_filled(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
+    let seen = gi_irradiance(p, n);
+    if seen.w >= 1.0 { return seen; }
+    let open = gi_irradiance_with(p, n, false);
+    if open.w <= seen.w { return seen; }
+    return vec4<f32>(mix(open.rgb, seen.rgb, seen.w / open.w), open.w);
+}
