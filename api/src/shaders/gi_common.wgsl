@@ -38,11 +38,13 @@ struct GiFrame {
     ground: vec4<f32>,
     // This frame's ray rotation (a unit quaternion).
     rotation: vec4<f32>,
-    // Probes updated this frame, probes reset this frame, and the GPU-side
-    // held-probe ring slot (`frame % 4`).
+    // Probes updated this frame, probes reset this frame.
     updated: u32,
     reset: u32,
-    held_slot: u32,
+    // 1: the lights a ray meets are sampled at the view's pixels, whose direct
+    // light holds them (the frame's `PixelsSampled`); 0: nothing else brings
+    // an emitter's light to a pixel, so what the probes' rays meet keeps it.
+    pixels_sampled: u32,
     _pad: u32,
 }
 

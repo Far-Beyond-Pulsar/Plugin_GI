@@ -8,11 +8,10 @@
 //! world without it, and their history keeps what it is taught for many
 //! updates.
 //!
-//! A probe never updated whose hits met cells still new holds once and writes
-//! its index into the fixed-delay GPU ring buffer (`GI_HELD`, 4 frames deep).
-//! `GiPass` merges the slot written 4 frames earlier back into `gi_lists` on
-//! the GPU (`gi_merge_held`) — zero CPU readback, zero atomics, and identical
-//! retry timing regardless of CPU/GPU load.
+//! A probe never updated whose hits met cells still new holds once: the
+//! schedule (`Schedule`, `READY_FRAMES`) updates every probe that came in a
+//! second time once those cells are lit, so nothing is read back and the
+//! order depends on neither the CPU's nor the GPU's load.
 
 use std::sync::Arc;
 
@@ -22,7 +21,7 @@ use helio_frame_api::sampling::HASH_SNIPPET;
 
 use crate::{
     compute, entry, pipeline_layout, storage, uniform, FRAME_BYTES, GI_ANSWERED, GI_COMMON_SNIPPET,
-    GI_FRAME, GI_HELD, GI_LISTS, GI_PENDING, GI_PROBES, GI_RAYS_SNIPPET, MAX_UPDATES,
+    GI_FRAME, GI_LISTS, GI_PENDING, GI_PROBES, GI_RAYS_SNIPPET, MAX_UPDATES,
 };
 
 /// The snippets `gi_integrate.wgsl` is built with.
@@ -32,9 +31,6 @@ pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
     GI_COMMON_SNIPPET,
     GI_RAYS_SNIPPET,
 ];
-
-/// Fixed delay (in frames) before a held probe is merged back into `gi_lists`.
-pub(crate) const HELD_SLOTS: u32 = 4;
 
 /// The probes' integration (module docs).
 pub struct GiIntegratePass {
@@ -49,7 +45,7 @@ pub struct GiIntegratePass {
 }
 
 impl GiIntegratePass {
-    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
         [
             uniform(0, FRAME_BYTES),
             storage(1, false),
@@ -57,7 +53,6 @@ impl GiIntegratePass {
             storage(3, true),
             storage(4, true),
             storage(5, true),
-            storage(6, false),
         ]
     }
 
@@ -91,7 +86,6 @@ impl GiIntegratePass {
                 GI_LISTS,
                 GI_PENDING,
                 GI_ANSWERED,
-                GI_HELD,
                 shadows.hits,
             ]),
         }
@@ -108,7 +102,7 @@ impl RenderPass for GiIntegratePass {
     }
 
     fn writes(&self) -> &'static [&'static str] {
-        &[GI_PROBES, GI_HELD]
+        &[GI_PROBES]
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
@@ -116,24 +110,14 @@ impl RenderPass for GiIntegratePass {
             return Ok(());
         }
         let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let (
-            Some(frame),
-            Some(probes),
-            Some(lists),
-            Some(pending),
-            Some(shadows),
-            Some(answered),
-            Some(held),
-        ) = (
+        let (Some(frame), Some(probes), Some(lists), Some(pending), Some(shadows), Some(answered)) = (
             binding(GI_FRAME),
             binding(GI_PROBES),
             binding(GI_LISTS),
             binding(GI_PENDING),
             binding(self.shadow_hits),
             binding(GI_ANSWERED),
-            binding(GI_HELD),
-        )
-        else {
+        ) else {
             return Ok(());
         };
         self.cache.end_frame();
@@ -149,7 +133,6 @@ impl RenderPass for GiIntegratePass {
                     entry(3, pending),
                     entry(4, shadows),
                     entry(5, answered),
-                    entry(6, held),
                 ],
             },
         );
