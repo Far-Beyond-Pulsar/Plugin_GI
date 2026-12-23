@@ -17,3 +17,5 @@ requires = []
 # registers everything it contributes. A game links it without its `editor`
 # feature; the editor links it with.
 root = "gi_plugin"
+# It only draws: a game's dedicated server is built without it.
+client_only = true
