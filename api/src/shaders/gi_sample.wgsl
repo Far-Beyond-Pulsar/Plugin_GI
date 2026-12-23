@@ -4,8 +4,9 @@
 // into the next level near its grid's edge. Needs `gi_common`, and
 // `frame_gi` and `gi_probes` bound.
 
-// Probe `index`'s irradiance / pi in direction `n` (its L1 harmonics).
-fn gi_probe_irradiance(index: u32, n: vec3<f32>) -> vec3<f32> {
+// Probe `index`'s light: a column of L1 harmonics of irradiance / pi for red,
+// green and blue (`gi_light_irradiance`).
+fn gi_probe_light(index: u32) -> mat3x4<f32> {
     let at = index * GI_PROBE_WORDS;
     let a = gi_half2(gi_probes[at]);
     let b = gi_half2(gi_probes[at + 1u]);
@@ -13,11 +14,21 @@ fn gi_probe_irradiance(index: u32, n: vec3<f32>) -> vec3<f32> {
     let d = gi_half2(gi_probes[at + 3u]);
     let e = gi_half2(gi_probes[at + 4u]);
     let f = gi_half2(gi_probes[at + 5u]);
-    let basis = gi_sh_basis(n);
-    let r = vec4<f32>(a.x, b.y, d.x, e.y);
-    let g = vec4<f32>(a.y, c.x, d.y, f.x);
-    let bl = vec4<f32>(b.x, c.y, e.x, f.y);
-    return max(vec3<f32>(dot(r, basis), dot(g, basis), dot(bl, basis)), vec3<f32>(0.0));
+    return mat3x4<f32>(
+        vec4<f32>(a.x, b.y, d.x, e.y),
+        vec4<f32>(a.y, c.x, d.y, f.x),
+        vec4<f32>(b.x, c.y, e.x, f.y),
+    );
+}
+
+// The irradiance / pi of `light` in direction `n`.
+fn gi_light_irradiance(light: mat3x4<f32>, n: vec3<f32>) -> vec3<f32> {
+    return max(gi_sh_basis(n) * light, vec3<f32>(0.0));
+}
+
+// Probe `index`'s irradiance / pi in direction `n`.
+fn gi_probe_irradiance(index: u32, n: vec3<f32>) -> vec3<f32> {
+    return gi_light_irradiance(gi_probe_light(index), n);
 }
 
 // Probe `index`'s distance moments toward unit direction `d` (bilinear over
@@ -164,4 +175,73 @@ fn gi_irradiance_filled(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     let open = gi_irradiance_with(p, n, false);
     if open.w <= seen.w { return seen; }
     return vec4<f32>(mix(open.rgb, seen.rgb, seen.w / open.w), open.w);
+}
+
+// The probes' light at a point of no surface, for every direction at once.
+struct GiPointLight {
+    // `gi_light_irradiance`'s, already multiplied by `held`.
+    light: mat3x4<f32>,
+    // `gi_irradiance_filled`'s `a`.
+    held: f32,
+}
+
+// `gi_irradiance_filled` for a point in a volume: the same levels, visibility
+// and stand-in, but no surface, so no probe counts less for being behind one
+// and the point is not moved off it. One read of each probe answers both the
+// light that is seen and what stands in for the hidden part.
+fn gi_point_light_filled(p: vec3<f32>) -> GiPointLight {
+    var seen = mat3x4<f32>();
+    var open = mat3x4<f32>();
+    var seen_held = 0.0;
+    var open_held = 0.0;
+    for (var level = 0u; level < GI_LEVELS && open_held < 0.999; level++) {
+        let grid = frame_gi.levels[level];
+        let spacing = grid.origin.w;
+        let local = (p - grid.origin.xyz) / spacing;
+        let last = f32(GI_SIDE) - 2.0;
+        let edge = min(min(local.x, local.y), min(local.z, min(min(last - local.x, last - local.y), last - local.z))) - 1.0;
+        if edge < 0.0 { continue; }
+        let first = vec3<u32>(floor(local));
+        let f = local - vec3<f32>(first);
+        var level_seen = mat3x4<f32>();
+        var level_open = mat3x4<f32>();
+        var visible = 0.0;
+        var placed = 0.0;
+        for (var c = 0u; c < 8u; c++) {
+            let o = vec3<u32>(c & 1u, (c >> 1u) & 1u, c >> 2u);
+            let index = gi_probe_index(level, first + o);
+            let state = gi_probes[index * GI_PROBE_WORDS + GI_STATE_WORD];
+            if (state & GI_ACTIVE) == 0u || (state >> 8u) == 0u { continue; }
+            let tri = mix(1.0 - f, f, vec3<f32>(o));
+            let w = tri.x * tri.y * tri.z;
+            let to_point = (f - vec3<f32>(o)) * spacing;
+            let distance = max(length(to_point), 1e-4);
+            var sees = 1.0;
+            let m = gi_probe_moments(index, to_point / distance);
+            if distance > m.x {
+                let variance = abs(m.y - m.x * m.x);
+                let delta = distance - m.x;
+                let chebyshev = variance / (variance + delta * delta);
+                sees = max(chebyshev * chebyshev * chebyshev, 0.0);
+            }
+            let light = gi_probe_light(index);
+            level_open += light * w;
+            level_seen += light * (w * sees);
+            placed += w;
+            visible += w * sees;
+        }
+        if placed <= 1e-5 { continue; }
+        let share = (1.0 - open_held) * clamp(edge / 2.0, 0.0, 1.0);
+        open += level_open * (share / placed);
+        open_held += share;
+        if visible > 1e-5 {
+            let least = select(GI_LEVEL_MIN_VISIBLE, GI_COARSE_MIN_VISIBLE, level > 0u);
+            let take = share * saturate(visible / (least * placed));
+            seen += level_seen * (take / visible);
+            seen_held += take;
+        }
+    }
+    if open_held <= 1e-3 { return GiPointLight(mat3x4<f32>(), 0.0); }
+    let hidden = max(open_held - seen_held, 0.0) / open_held;
+    return GiPointLight(seen + open * hidden, open_held);
 }
