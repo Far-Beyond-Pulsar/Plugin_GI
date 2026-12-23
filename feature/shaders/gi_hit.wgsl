@@ -59,13 +59,14 @@ struct GiHitCell {
 // in space `space`, for a ray `footprint` wide there: read and marked with
 // one find a level (`radiance_cache_read_mark`) when `mark`, read alone
 // otherwise. `filtered`: the found light blended across the surface's cells
-// (`radiance_cache_filtered`), for a reader that shows single hits.
-fn gi_hit_cell(at: vec3<f32>, side: vec3<f32>, n: vec3<f32>, space: u32, footprint: f32, mark: bool, filtered: bool) -> GiHitCell {
+// (`radiance_cache_filtered`), for a reader that shows single hits. `leaf`:
+// light passes through the hit's surface, whose cell is the leaves'.
+fn gi_hit_cell(at: vec3<f32>, side: vec3<f32>, n: vec3<f32>, space: u32, footprint: f32, mark: bool, leaf: bool, filtered: bool) -> GiHitCell {
     let p = at + gi_trace.eye.xyz;
     var c: RadianceCacheIrradiance;
-    if mark { c = radiance_cache_read_mark(p, side, space, footprint); } else { c = radiance_cache_read(p, side, space, footprint); }
-    if filtered { c = radiance_cache_filtered(p, side, space, c); }
-    let finer = radiance_cache_present() && c.level < radiance_cache_level_at(p, footprint);
+    if mark { c = radiance_cache_read_mark(p, side, space, footprint, leaf); } else { c = radiance_cache_read(p, side, space, footprint, leaf); }
+    if filtered { c = radiance_cache_filtered(p, side, space, leaf, c); }
+    let finer = radiance_cache_present() && c.level < radiance_cache_read_level(p, footprint, leaf);
     let fine = c.found && radiance_cache_footprint_level(footprint) < i32(c.level);
     if c.found { return GiHitCell(c.direct / PI, c.indirect / PI, true, false, RADIANCE_CACHE_MISS_NONE, finer, fine, false); }
     if c.miss == RADIANCE_CACHE_MISS_UNEXPLORED { return GiHitCell(vec3<f32>(0.0), c.indirect / PI, false, false, c.miss, finer, false, false); }
@@ -139,7 +140,8 @@ fn gi_hit_light(at: vec3<f32>, dir: vec3<f32>, footprint: f32, surface: SceneSur
     let dark = all(refl == vec3<f32>(0.0));
     // A side that reflects nothing diffusely claims no cell for it (a metal
     // in a reflection).
-    let front = gi_hit_cell(at, side, s.normal, space, footprint, mark && !(specular_apart && dark), filtered && !dark);
+    let leaf = any(through > vec3<f32>(0.0));
+    let front = gi_hit_cell(at, side, s.normal, space, footprint, mark && !(specular_apart && dark), leaf, filtered && !dark);
     let direct_irrad = select(vec3<f32>(0.0), front.direct, !indirect_only && front.found && !front.fine);
     let direct_own = !indirect_only && (!front.found || front.fine);
     var lit = GiHitLight(vec3<f32>(0.0), s.emissive, front.found || dark, front.waiting && !dark, 0u, front.miss, front.finer, front.claimed, direct_irrad, direct_own);
@@ -148,8 +150,8 @@ fn gi_hit_light(at: vec3<f32>, dir: vec3<f32>, footprint: f32, surface: SceneSur
         lit.reflected = refl * (front.indirect + direct);
         if own_light && (!front.found || (!indirect_only && front.fine)) { lit.own |= GI_SIDE_NEAR; }
     }
-    if any(through > vec3<f32>(0.0)) {
-        let back = gi_hit_cell(at, -side, -s.normal, space, footprint, false, filtered);
+    if leaf {
+        let back = gi_hit_cell(at, -side, -s.normal, space, footprint, false, leaf, filtered);
         if back.found {
             let direct = select(vec3<f32>(0.0), back.direct, !indirect_only && !back.fine);
             lit.reflected += through * (back.indirect + direct);

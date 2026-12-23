@@ -74,6 +74,7 @@ override CACHE_REFRESH: u32 = 21u;
 // The frame's statistics.
 override CACHE_STAT_CELLS: u32 = 0u;
 override CACHE_STAT_NEW: u32 = 0u;
+override CACHE_STAT_WANTED: u32 = 0u;
 override CACHE_STAT_EVICTED: u32 = 0u;
 override CACHE_STAT_LIT: u32 = 0u;
 override CACHE_STAT_SETTLED: u32 = 0u;
@@ -94,6 +95,10 @@ const CACHE_BOUNCED: u32 = 16u;
 // the last, whose readers' reads this frame are on their way.
 const CACHE_EVICT_BIN: u32 = 8u;
 const CACHE_RECENT_BIN: u32 = 2u;
+// Cells unused this long give way to new ones (`cache::STALE_AGE`), as a
+// histogram bin: ages 32 up. They count as room for claims, so the cells of a
+// view the camera left do not keep the next one's out.
+const CACHE_STALE_BIN: u32 = 6u;
 // The fold's change test (`cache.rs`): a fast (CACHE_FAST updates) and a
 // slow (the history's) mean of each update's luminance, clamped from above at
 // the fast mean plus CACHE_CLAMP mean absolute deviations, apart by more than
@@ -130,6 +135,8 @@ const PLAN_REFRESH: u32 = 76u;
 const PLAN_EVICT_PART: u32 = 77u;
 const PLAN_EVICT_SHARE: u32 = 78u;
 const PLAN_EVICT_TAKEN: u32 = 79u;
+// The new cells this frame's marks asked for (`claims_plan`).
+const PLAN_WANTED: u32 = 80u;
 
 // The need bins (`need_bin`).
 const NEED_NEW: u32 = 31u;
@@ -197,6 +204,15 @@ fn life_settled(life: CacheLife) -> bool {
     return life.lit != 0u && (life.counts >> 24u) == 0u && life_held(life) >= CACHE_SETTLED;
 }
 
+// The bin of how long cell `s` went unused. One never lit counts as used
+// now until it goes by age: evicted before its first light, all it cost would
+// be for nothing.
+fn used_bin(s: u32, life: CacheLife) -> u32 {
+    let bin = age_bin(radiance_cache_frame.origin_z.w - atomicLoad(&radiance_cache_slots[s].used));
+    let waits = life.lit == 0u && bin < CACHE_EVICT_BIN && radiance_cache_entries[s].point != RADIANCE_CACHE_UNSEATED;
+    return select(bin, 0u, waits);
+}
+
 // How much cell `s` (its life `life`) needs light this frame, a bin (high
 // first): never lit; a part restarts (its light changed); its refresh
 // (every PLAN_REFRESH frames, spread over the frames by its slot, settled
@@ -254,7 +270,7 @@ fn cache_scan(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invoc
     var s = RADIANCE_CACHE_NONE;
     if id.x < atomicLoad(&cache_plan[PLAN_ITEMS]) { s = cache_cell(id.x); }
     if s != RADIANCE_CACHE_NONE {
-        let used = age_bin(radiance_cache_frame.origin_z.w - atomicLoad(&radiance_cache_slots[s].used));
+        let used = used_bin(s, cache_life[s]);
         atomicAdd(&w_bins[32u + used], 1u);
         // A cell that goes by age is not lit.
         if used < CACHE_EVICT_BIN {
@@ -270,6 +286,28 @@ fn cache_scan(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invoc
         let settled = atomicLoad(&w_count[0]);
         if settled > 0u { atomicAdd(&cache_plan[PLAN_SETTLED], settled); }
     }
+}
+
+// The share of claims the next marks have turned away (the queue's `used`),
+// so that about `room` cells are new next frame: this frame's claims over the
+// share let in is what the marks ask for. `kept`: the cells left; `stale`:
+// those of them unused for CACHE_STALE_BIN.
+//
+// Room is what the load leaves, and never more than is lit in a frame. With
+// none left it is what keeps cells long enough to settle: `cells` of them
+// share CACHE_CELLS updates a frame, so letting in a
+// CACHE_HISTORY_MIN-th of the smaller gives each its least history. Over the
+// load every cell is in use (`cache_plan_main`): none is let in.
+fn claims_plan(kept: u32, stale: u32) {
+    let slots = radiance_cache_frame.origin_z.z;
+    let load = slots / 2u;
+    let settling = select(0u, max(min(load, CACHE_CELLS) / CACHE_HISTORY_MIN, 1u), kept <= load);
+    let room = f32(min(max(load - min(kept, load) + stale, settling), CACHE_CELLS));
+    let away = f32(atomicLoad(&radiance_cache_slots[slots].used)) / 4294967296.0;
+    let wanted = f32(atomicLoad(&cache_plan[PLAN_NEW])) / max(1.0 - away, 1e-4);
+    let next = clamp(1.0 - room / max(wanted, 1.0), 0.0, 0.9999);
+    atomicStore(&radiance_cache_slots[slots].used, u32(next * 4294967040.0));
+    atomicStore(&cache_plan[PLAN_WANTED], u32(wanted));
 }
 
 @compute @workgroup_size(1)
@@ -317,6 +355,10 @@ fn cache_plan_main() {
     atomicStore(&cache_plan[PLAN_LEFT], left);
     atomicStore(&cache_plan[PLAN_OCCUPIED], kept);
     atomicStore(&cache_plan[PLAN_EVICTED], evicted);
+    var stale = 0u;
+    for (var b = CACHE_STALE_BIN; b < evict; b++) { stale += atomicLoad(&cache_plan[32u + b]); }
+    if part < evict && part >= CACHE_STALE_BIN { stale -= share; }
+    claims_plan(kept, stale);
 }
 
 @compute @workgroup_size(64)
@@ -331,7 +373,7 @@ fn cache_select(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
     var kind = 0u;
     var keep = false;
     if s != RADIANCE_CACHE_NONE {
-        let used = age_bin(radiance_cache_frame.origin_z.w - atomicLoad(&radiance_cache_slots[s].used));
+        let used = used_bin(s, cache_life[s]);
         var goes = used >= atomicLoad(&cache_plan[PLAN_EVICT]);
         if !goes && used == atomicLoad(&cache_plan[PLAN_EVICT_PART]) {
             goes = atomicAdd(&cache_plan[PLAN_EVICT_TAKEN], 1u) < atomicLoad(&cache_plan[PLAN_EVICT_SHARE]);
@@ -396,6 +438,7 @@ fn cache_end() {
     gi_header[3] = count;
     atomicAdd(&stats[CACHE_STAT_CELLS], atomicLoad(&cache_plan[PLAN_KEPT]));
     atomicAdd(&stats[CACHE_STAT_NEW], atomicLoad(&cache_plan[PLAN_NEW]));
+    atomicAdd(&stats[CACHE_STAT_WANTED], atomicLoad(&cache_plan[PLAN_WANTED]));
     atomicAdd(&stats[CACHE_STAT_EVICTED], atomicLoad(&cache_plan[PLAN_EVICTED]));
     atomicAdd(&stats[CACHE_STAT_SETTLED], atomicLoad(&cache_plan[PLAN_SETTLED]));
     atomicAdd(&stats[CACHE_STAT_RAYS], rays);
@@ -436,7 +479,7 @@ fn cache_rays(@builtin(global_invocation_id) id: vec3<u32>) {
     if r >= cells * CACHE_RAYS { return; }
     let slot = cache_list[r / CACHE_RAYS];
     let e = radiance_cache_entries[slot];
-    let n = scene_unpack_unit(e.normal);
+    let n = radiance_cache_entry_normal(e);
     let p = radiance_cache_entry_point(e);
     let dir = cell_dir(slot, r % CACHE_RAYS, n);
     let space = (e.key.tag >> 8u) & 0x1ffu;
@@ -451,7 +494,7 @@ fn cache_rays(@builtin(global_invocation_id) id: vec3<u32>) {
     // precision (a 32768th of the cell an axis: up to sqrt(3) / 65536 of the
     // cell from where the hit was), so no ray starts behind it.
     let off = scene_surface_offset(p, 0.0) + radiance_cache_size(e.key.tag & 31u) * 2.65e-5;
-    gi_rays[row] = SceneRay(p + n * off, GI_RAY_REACH, dir, cone);
+    gi_rays[row] = SceneRay(p + radiance_cache_entry_off(e, dir) * off, GI_RAY_REACH, dir, cone);
     gi_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
 }
 
@@ -515,7 +558,8 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
     var bounced = vec3<f32>(0.0);
     // How far along the cell's surface its rays found nothing in the way,
     // this update, along each way (`radiance_cache_holds`).
-    let normal = scene_unpack_unit(e.normal);
+    let normal = radiance_cache_entry_normal(e);
+    let leaves = radiance_cache_leaves(e);
     // (0: no ray went low that way this update.)
     var clear = array<f32, RADIANCE_CACHE_WAYS>();
     // A low ray met a surface that lets light through that way (below).
@@ -533,7 +577,10 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var k = 0u; k < CACHE_RAYS; k++) {
         let r = i * CACHE_RAYS + k;
         let pending = gi_pending[frame_gi.updated * GI_RAYS + r];
-        if pending.t < 0.0 && -pending.t < behind { continue; }
+        // A leaves' cell's rays go to both sides of the leaf its point is on:
+        // one that met an inside went into what lets the light through (a
+        // voxel of leaves).
+        if pending.t < 0.0 && (leaves || -pending.t < behind) { continue; }
         rays += 1u;
         // A ray that goes low (below 45 degrees over the cell's surface)
         // explores its way: a hit bounds it (a wall standing there), a miss

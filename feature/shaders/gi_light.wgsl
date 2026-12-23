@@ -290,7 +290,7 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
             let e = radiance_cache_entries[cache_list[r / CACHE_RAYS]];
             let cs = frame_hash(seed ^ 0x1b873593u);
             let u = vec2<f32>(f32(frame_hash(cs ^ 0x68e31da4u) >> 8u), f32(frame_hash(cs ^ 0xb5297a4du) >> 8u)) / 16777216.0;
-            cell_query = light_query_point(origin + eye, radiance_cache_size(e.key.tag & 31u), scene_unpack_unit(e.normal), false, u, frame_hash(cs), space);
+            cell_query = light_query_point(origin + eye, radiance_cache_size(e.key.tag & 31u), radiance_cache_entry_normal(e), false, u, frame_hash(cs), space);
             // What the ray met, asked as the cell's light technique sees it.
             pdf_queries[r] = light_pdf_query_of(cell_query, row);
         }
@@ -395,7 +395,7 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
             }
         }
         if !probe {
-            cell_normal = scene_unpack_unit(radiance_cache_entries[cache_list[r / CACHE_RAYS]].normal);
+            cell_normal = radiance_cache_entry_normal(radiance_cache_entries[cache_list[r / CACHE_RAYS]]);
             // Its hit on a light the cell's sample may draw: the hit's
             // emission is the cell's direct light, by its share (taking the
             // sampler's linear `f32` radiance directly when owned).
@@ -431,7 +431,7 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
             cell.row = GI_NO_ROW;
             if light_sample_found(sample) {
                 let entry = radiance_cache_entries[cache_list[r / CACHE_RAYS]];
-                let n = scene_unpack_unit(entry.normal);
+                let n = radiance_cache_entry_normal(entry);
                 let cos_l = max(dot(n, light_sample_dir(sample)), 0.0);
                 // Its share against the cell's rays, where they can meet it.
                 var w = 1.0;
@@ -444,7 +444,7 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
                     // cell point rather than double-offsetting `ray.origin`.
                     let p0 = radiance_cache_entry_point(entry);
                     let cell_width = radiance_cache_size(entry.key.tag & 31u);
-                    let shadow = gi_shadow_ray(p0 + n * scene_surface_offset(p0, cell_width), sample, cell_width, space);
+                    let shadow = gi_shadow_ray(p0 + radiance_cache_entry_off(entry, light_sample_dir(sample)) * scene_surface_offset(p0, cell_width), sample, cell_width, space);
                     let ask = scene_occlusion_ask(sample.light, 0u);
                     if count == 0u { first_ray = shadow; first_ask = ask; } else { second_ray = shadow; second_ask = ask; }
                     cell.light = scene_pack_radiance(e);

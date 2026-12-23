@@ -48,12 +48,21 @@ const RADIANCE_CACHE_VIEW: u32 = 39u;
 const GI_NEAR_FIELD_VIEW: u32 = 37u;
 const PI: f32 = 3.14159265;
 
+// The cache at frame point `p` with normal `n`: its surface's cell, or the
+// leaves' where there is none (the G-buffer's channels bound here do not say
+// which the pixel is).
+fn cache_at(p: vec3<f32>, n: vec3<f32>) -> RadianceCacheIrradiance {
+    let c = radiance_cache_read(p, n, cameras[0].view_info.w, 0.0, false);
+    if c.found { return c; }
+    return radiance_cache_read(p, n, cameras[0].view_info.w, 0.0, true);
+}
+
 // The cache's cell a ray meeting frame point `p` with normal `n` reads (in
 // the camera's space, any reach), as `gi_irradiance` holds light: its
 // irradiance / pi, weight 0 where no cell holds a value; darker toward its
 // cell's edges (along the two axes across its side).
 fn cache_view(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
-    let c = radiance_cache_read(p, n, cameras[0].view_info.w, 0.0);
+    let c = cache_at(p, n);
     if !c.found { return vec4<f32>(0.0); }
     let q = radiance_cache_cells(p, c.level);
     let f = abs(q - floor(q) - 0.5);
@@ -130,7 +139,7 @@ fn probes_at(px: Pixel) -> vec4<f32> {
     // them. Where the cache has none either the probes' hold stays, and the
     // lighting takes the sky's ambient for the rest.
     if e.w < 1.0 {
-        let c = radiance_cache_read(px.position, px.normal, cameras[0].view_info.w, 0.0);
+        let c = cache_at(px.position, px.normal);
         if c.found {
             e = vec4<f32>(mix(c.indirect / PI, e.rgb, e.w), 1.0);
         }
