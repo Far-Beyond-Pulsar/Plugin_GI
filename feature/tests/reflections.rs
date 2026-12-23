@@ -109,6 +109,7 @@ fn furnace_reflects_its_radiance(
             format: config.surface_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default());
     let camera = Camera::perspective_look_at(
@@ -413,6 +414,7 @@ fn mirror_reflects_a_shadowed_small_lamp_matching_reference() {
             format: config.surface_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default());
     let camera = Camera::perspective_look_at(
