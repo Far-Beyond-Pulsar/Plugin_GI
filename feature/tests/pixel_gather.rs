@@ -618,9 +618,12 @@ fn occluded_reuse(motion: Option<fn(u64) -> Camera>) {
 
 /// A light switched off: the re-traced samples find their light gone and
 /// the confidence the denoiser is given drops, so the indirect diffuse
-/// follows the cache rather than the denoiser's history.
+/// follows the cache rather than the denoiser's history, and the cache
+/// notices in cells whose light is noisy too: the room is dark within
+/// `DARK` frames (121 measured; 631 while a noisy cell could only forget).
 #[test]
 fn a_light_switched_off_lowers_the_confidence() {
+    const DARK: u64 = 240;
     let mut light = None;
     let Some(mut run) = Run::new(
         GiQuality::Pixels(TraceBlock::Four),
@@ -661,6 +664,12 @@ fn a_light_switched_off_lowers_the_confidence() {
             .map(|p| p[0] + p[1] + p[2])
             .sum::<f32>()
             / image.iter().filter(|p| p[3] > 0.0).count().max(1) as f32;
+        let frames = run.frames - switched;
+        assert!(
+            frames <= DARK || mean < 0.1 * lit,
+            "{:.3} of the light left after {frames} frames",
+            mean / lit
+        );
         if let Some(dropped) = dropped.filter(|_| mean < 0.1 * lit) {
             eprintln!(
                 "confidence below 1/2 {dropped} frames after the switch; the indirect diffuse under 10% of its light after {}",

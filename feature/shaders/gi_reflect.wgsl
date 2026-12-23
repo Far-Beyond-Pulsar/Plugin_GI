@@ -195,10 +195,18 @@ fn reflect_traced_share(roughness: f32) -> f32 {
 // The probes' light along the dominant direction of the specular lobe of a
 // surface of normal `n` seen from `v`, at eye-relative `at`. The direction
 // leans toward the normal as the lobe widens (Lagarde and de Rousiers,
-// "Moving Frostbite to PBR").
+// "Moving Frostbite to PBR"). Where the point is hidden from the probes around
+// it, their light without the visibility test stands in for the hidden part, as
+// for the diffuse light (`probes_at` in gi_resolve.wgsl), and not the open sky.
+// `a` then falls below 1 only toward the outer edge of the probes' grids, where
+// the sky does take over.
 fn reflect_probes(at: vec3<f32>, v: vec3<f32>, n: vec3<f32>, roughness: f32) -> vec4<f32> {
     let dominant = normalize(mix(reflect(-v, n), n, roughness * roughness));
-    return gi_irradiance(at, dominant);
+    let seen = gi_irradiance(at, dominant);
+    if seen.w >= 1.0 { return seen; }
+    let open = gi_irradiance_with(at, dominant, false);
+    if open.w <= seen.w { return seen; }
+    return vec4<f32>(mix(open.rgb, seen.rgb, seen.w / open.w), open.w);
 }
 
 // A reflection ray off surface `s` at frame point `x` seen from `v`, started
@@ -276,9 +284,10 @@ fn reflect_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_i
     if i < count {
         oh = hit_light[i];
         let sample = light_samples[i];
-        let sides = oh.links.y & 3u;
+        let sides = oh.links.y & 0xffffu;
         let space = oh.links.y >> 16u;
-        let direct = gi_hit_direct_with(oh.surface, oh.dir_origin.xyz, sample, sides, oh.direct.w);
+        let direct = gi_hit_direct_with(oh.surface, oh.dir_origin.xyz, sample, sides, oh.direct.w,
+            reflect_frame.tuning.x * REFLECT_BLEND_FROM);
         if direct.lit {
             let p = oh.point_footprint.xyz;
             let footprint = oh.point_footprint.w;
@@ -413,12 +422,19 @@ fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegm
     let has_lobe = any(lobe > vec3<f32>(0.0));
     var share = 0.0;
     if more && has_lobe { share = reflect_traced_share(s.roughness); }
-    if share < 1.0 && has_lobe {
-        out.light += lobe * (1.0 - share) * (reflect_probes(at, v, s.normal, s.roughness).rgb + lit.direct);
-    }
     var own_sides = lit.own;
-    if share < 1.0 && has_lobe && lit.direct_own {
-        own_sides |= GI_SIDE_NEAR;
+    if share < 1.0 && has_lobe {
+        // The direct light no ray traces along the lobe. A surface that
+        // reflects mostly by it (a metal) shows the light as a highlight,
+        // from a light sample of its own; one that reflects mostly
+        // diffusely takes the cell's irradiance for both.
+        let highlight = light_luminance(lobe) > light_luminance(bsdf_diffuse_reflectance(s, max(dot(s.normal, v), 0.0)));
+        out.light += lobe * (1.0 - share) * (reflect_probes(at, v, s.normal, s.roughness).rgb + select(lit.direct, vec3<f32>(0.0), highlight));
+        if highlight {
+            own_sides |= GI_SIDE_LOBE;
+        } else if lit.direct_own {
+            own_sides |= GI_SIDE_NEAR;
+        }
     }
     if own_sides != 0u {
         let both = (own_sides & GI_SIDE_FAR) != 0u && any(surface_transmission(s) > vec3<f32>(0.0));

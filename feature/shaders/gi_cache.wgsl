@@ -103,10 +103,17 @@ const CACHE_STALE_BIN: u32 = 6u;
 // slow (the history's) mean of each update's luminance, clamped from above at
 // the fast mean plus CACHE_CLAMP mean absolute deviations, apart by more than
 // CACHE_LAG deviations (and CACHE_FLOOR of the slow mean) once CACHE_DETECT
-// updates measured them, restart the part at the next update.
+// updates measured them, restart the part at the next update. A middle mean
+// (CACHE_MIDDLE updates) CACHE_LAG_MIDDLE deviations from the slow one does
+// too: it is what sees a change in a part noisier than the fast one can judge.
+// Means CACHE_DOUBT of either distance apart ask for the cell's next update
+// now (`need_bin`), not at its refresh.
 const CACHE_FAST: u32 = 4u;
 const CACHE_CLAMP: f32 = 3.0;
 const CACHE_LAG: f32 = 1.74;
+const CACHE_MIDDLE: u32 = 16u;
+const CACHE_LAG_MIDDLE: f32 = 0.61;
+const CACHE_DOUBT: f32 = 0.625;
 const CACHE_FLOOR: f32 = 0.01;
 const CACHE_DETECT: u32 = 8u;
 // The spread of a cell's ray (`cache::SPREAD`).
@@ -149,7 +156,9 @@ const NEED_CONVERGING: u32 = 28u;
 // direct (0..8), indirect (8..16) and bounced (16..24) parts, and the parts
 // that restart at their next update (24: direct, 25: indirect and bounced,
 // 26: bounced); each part's change test (the fast and slow mean of its
-// clamped luminance, their mean absolute deviation). The walks read
+// clamped luminance, their mean absolute deviation); `middle`: the direct and
+// the indirect part's middle means, a share of their slow ones (two half
+// floats: a share fits where a luminance may not). The walks read
 // lives and slots alone, never an entry's line. Evicting a cell clears its
 // life.
 struct CacheLife {
@@ -158,14 +167,33 @@ struct CacheLife {
     direct: array<f32, 3>,
     indirect: array<f32, 3>,
     bounced: array<f32, 3>,
-    pad: u32,
+    middle: u32,
 }
 
-fn life_test(t: array<f32, 3>) -> vec3<f32> {
-    return vec3<f32>(t[0], t[1], t[2]);
+const LIFE_NONE: CacheLife = CacheLife(0u, 0u, array<f32, 3>(0.0, 0.0, 0.0), array<f32, 3>(0.0, 0.0, 0.0), array<f32, 3>(0.0, 0.0, 0.0), 0u);
+
+// A part's change test: its fast and slow means, their deviation, its middle
+// mean (from the share `middle` of the slow one).
+fn life_test(t: array<f32, 3>, middle: f32) -> vec4<f32> {
+    return vec4<f32>(t[0], t[1], t[2], middle * t[1]);
 }
 
-fn life_row(t: vec3<f32>) -> array<f32, 3> {
+// The direct and the indirect part's middle means as shares.
+fn life_middle(direct: vec4<f32>, indirect: vec4<f32>) -> u32 {
+    return pack2x16float(vec2<f32>(
+        select(1.0, direct.w / direct.y, direct.y > 0.0),
+        select(1.0, indirect.w / indirect.y, indirect.y > 0.0),
+    ));
+}
+
+// Whether a part's means are `share` of the change test's distances apart.
+fn life_apart(t: vec4<f32>, share: f32) -> bool {
+    let floor = CACHE_FLOOR * t.y + 1e-6;
+    return abs(t.x - t.y) > share * CACHE_LAG * t.z + floor
+        || abs(t.w - t.y) > share * CACHE_LAG_MIDDLE * t.z + floor;
+}
+
+fn life_row(t: vec4<f32>) -> array<f32, 3> {
     return array<f32, 3>(t.x, t.y, t.z);
 }
 
@@ -173,7 +201,7 @@ fn life_row(t: vec3<f32>) -> array<f32, 3> {
 // updates as bring its value's relative standard error to CACHE_ERROR (the
 // standard deviation of an update 1.2533 mean absolute deviations), within
 // CACHE_HISTORY_MIN..CACHE_HISTORY_MAX. A part without light: the least.
-fn part_history(t: vec3<f32>) -> u32 {
+fn part_history(t: vec4<f32>) -> u32 {
     if !(t.y > 0.0) { return CACHE_HISTORY_MIN; }
     let relative = 1.2533 * t.z / t.y / CACHE_ERROR;
     return u32(clamp(ceil(relative * relative), f32(CACHE_HISTORY_MIN), f32(CACHE_HISTORY_MAX)));
@@ -188,8 +216,8 @@ fn age_bin(age: u32) -> u32 {
 // hold the histories their noise asks for).
 fn life_held(life: CacheLife) -> f32 {
     return min(
-        min(f32(life.counts & 0xffu) / f32(part_history(life_test(life.direct))),
-            f32((life.counts >> 8u) & 0xffu) / f32(part_history(life_test(life.indirect)))),
+        min(f32(life.counts & 0xffu) / f32(part_history(life_test(life.direct, 1.0))),
+            f32((life.counts >> 8u) & 0xffu) / f32(part_history(life_test(life.indirect, 1.0)))),
         f32((life.counts >> 16u) & 0xffu) / f32(CACHE_BOUNCED));
 }
 
@@ -213,8 +241,17 @@ fn used_bin(s: u32, life: CacheLife) -> u32 {
     return select(bin, 0u, waits);
 }
 
+// Whether a part long enough to judge looks changed.
+fn life_doubted(life: CacheLife) -> bool {
+    let middle = unpack2x16float(life.middle);
+    return ((life.counts & 0xffu) > CACHE_DETECT && life_apart(life_test(life.direct, middle.x), CACHE_DOUBT))
+        || (((life.counts >> 8u) & 0xffu) > CACHE_DETECT && life_apart(life_test(life.indirect, middle.y), CACHE_DOUBT));
+}
+
 // How much cell `s` (its life `life`) needs light this frame, a bin (high
-// first): never lit; a part restarts (its light changed); its refresh
+// first): never lit; a part restarts (its light changed); its means look
+// apart (a few more updates say whether it did, and a noisy cell needs a
+// dozen: at its refreshes they took hundreds of frames); its refresh
 // (every PLAN_REFRESH frames, spread over the frames by its slot, settled
 // or not: a change no reader's frame shows is found, and a cell the
 // converging ones crowd out still takes an update); a cell still
@@ -226,6 +263,7 @@ fn need_bin(s: u32, life: CacheLife) -> u32 {
     if (life.counts >> 24u) != 0u { return NEED_RESTART; }
     let turn = (radiance_cache_frame.origin_z.w + radiance_cache_mix(s)) % atomicLoad(&cache_plan[PLAN_REFRESH]);
     if turn == 0u { return NEED_REFRESH; }
+    if life_doubted(life) { return NEED_CONVERGING; }
     let held = life_held(life);
     if held >= CACHE_SETTLED { return 0u; }
     return NEED_CONVERGING - u32(clamp(held / CACHE_SETTLED * 8.0, 0.0, 7.0));
@@ -380,7 +418,7 @@ fn cache_select(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
         }
         if goes {
             atomicStore(&radiance_cache_slots[s].state, 0u);
-            cache_life[s] = CacheLife(0u, 0u, array<f32, 3>(0.0, 0.0, 0.0), array<f32, 3>(0.0, 0.0, 0.0), array<f32, 3>(0.0, 0.0, 0.0), 0u);
+            cache_life[s] = LIFE_NONE;
         } else {
             keep = true;
             let bin = need_bin(s, cache_life[s]);
@@ -499,7 +537,7 @@ fn cache_rays(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // One part's fold: its value over a history `n` updates long (0: no value
-// yet), its change test (fast, slow, deviation: `CacheLife`), whether it
+// yet), its change test (fast, slow, deviation, middle: `life_test`), whether it
 // restarts at this update; this frame's update `s`.
 //
 // The value is the plain mean of the updates since its last restart (at
@@ -512,7 +550,7 @@ fn cache_rays(@builtin(global_invocation_id) id: vec3<u32>) {
 struct Part {
     v: vec3<f32>,
     n: u32,
-    test: vec3<f32>,
+    test: vec4<f32>,
     restart: bool,
 }
 
@@ -521,7 +559,7 @@ struct Part {
 fn fold(p: Part, s: vec3<f32>, history: u32) -> Part {
     let l = bsdf_luminance(s);
     if p.n == 0u {
-        return Part(s, 1u, vec3<f32>(l, l, 0.0), false);
+        return Part(s, 1u, vec4<f32>(l, l, 0.0, l), false);
     }
     if p.restart {
         return Part(s, 1u, p.test, false);
@@ -535,9 +573,11 @@ fn fold(p: Part, s: vec3<f32>, history: u32) -> Part {
     dev += (abs(w - fast) - dev) / f32(m);
     let f = fast + (w - fast) / f32(min(m, CACHE_FAST));
     let sl = slow + (w - slow) / f32(m);
-    let moved = m > CACHE_DETECT && abs(f - sl) > CACHE_LAG * dev + CACHE_FLOOR * sl + 1e-6;
+    let middle = p.test.w + (w - p.test.w) / f32(min(m, CACHE_MIDDLE));
+    let now = vec4<f32>(f, sl, dev, middle);
+    let moved = m > CACHE_DETECT && life_apart(now, 1.0);
     // The level moved: the slow mean starts again at the fast one.
-    let test = select(vec3<f32>(f, sl, dev), vec3<f32>(f, f, dev), moved);
+    let test = select(now, vec4<f32>(f, f, dev, f), moved);
     // The value's history is the one this test asks for, so the walk's need
     // (`need_bin`, from the same test) finds it full once it is.
     let n = min(p.n + 1u, select(history, part_history(test), history == 0u));
@@ -650,7 +690,7 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
     if rays == 0u {
         radiance_cache_entries[slot].history = 0u;
         radiance_cache_entries[slot].point = RADIANCE_CACHE_UNSEATED;
-        cache_life[slot] = CacheLife(0u, 0u, array<f32, 3>(0.0, 0.0, 0.0), array<f32, 3>(0.0, 0.0, 0.0), array<f32, 3>(0.0, 0.0, 0.0), 0u);
+        cache_life[slot] = LIFE_NONE;
         return;
     }
     // Cosine-distributed rays: irradiance is pi times their mean radiance;
@@ -660,15 +700,16 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
     direct /= f32(rays);
     let fresh = life.lit == 0u;
     let counts = select(life.counts, 0u, fresh);
-    let d = fold(Part(vec3<f32>(e.direct[0], e.direct[1], e.direct[2]), counts & 0xffu, life_test(life.direct), ((counts >> 24u) & 1u) != 0u), direct, 0u);
+    let middles = unpack2x16float(life.middle);
+    let d = fold(Part(vec3<f32>(e.direct[0], e.direct[1], e.direct[2]), counts & 0xffu, life_test(life.direct, middles.x), ((counts >> 24u) & 1u) != 0u), direct, 0u);
     let restart = ((counts >> 25u) & 1u) != 0u;
-    let n = fold(Part(vec3<f32>(e.indirect[0], e.indirect[1], e.indirect[2]), (counts >> 8u) & 0xffu, life_test(life.indirect), restart), indirect, 0u);
+    let n = fold(Part(vec3<f32>(e.indirect[0], e.indirect[1], e.indirect[2]), (counts >> 8u) & 0xffu, life_test(life.indirect, middles.y), restart), indirect, 0u);
     // The bounced part: the light the hits reflect of the cache's own, which
     // follows the cells it reads: the plain mean of its last CACHE_BOUNCED updates,
     // restarting with the indirect part (what lights the cells it reads
     // changed) or with its own change test (those cells still converging:
     // a part whose level moves is not settled).
-    var bp = Part(vec3<f32>(e.bounced[0], e.bounced[1], e.bounced[2]), select((counts >> 16u) & 0xffu, 0u, restart), life_test(life.bounced), ((counts >> 26u) & 1u) != 0u);
+    var bp = Part(vec3<f32>(e.bounced[0], e.bounced[1], e.bounced[2]), select((counts >> 16u) & 0xffu, 0u, restart), life_test(life.bounced, 1.0), ((counts >> 26u) & 1u) != 0u);
     if bounced_rays > 0u { bp = fold(bp, bounced, CACHE_BOUNCED); }
     let nb = bp.n;
     let b = bp.v;
@@ -697,7 +738,7 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
     radiance_cache_entries[slot].direct = array<f32, 3>(d.v.x, d.v.y, d.v.z);
     radiance_cache_entries[slot].indirect = array<f32, 3>(n.v.x, n.v.y, n.v.z);
     radiance_cache_entries[slot].bounced = array<f32, 3>(b.x, b.y, b.z);
-    radiance_cache_entries[slot].bounced_history = nb;
+    radiance_cache_entries[slot].bounced_history = (radiance_cache_entries[slot].bounced_history & 0xffff0000u) | nb;
     radiance_cache_entries[slot].clear = array<u32, 4>(
         pack2x16float(vec2<f32>(kept[0], kept[1])),
         pack2x16float(vec2<f32>(kept[2], kept[3])),
@@ -705,6 +746,6 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
         pack2x16float(vec2<f32>(kept[6], kept[7])),
     );
     let flags = (u32(d.restart) << 24u) | (u32(n.restart) << 25u) | (u32(bp.restart) << 26u);
-    cache_life[slot] = CacheLife(radiance_cache_frame.origin_z.w + 1u, d.n | (n.n << 8u) | (nb << 16u) | flags, life_row(d.test), life_row(n.test), life_row(bp.test), 0u);
+    cache_life[slot] = CacheLife(radiance_cache_frame.origin_z.w + 1u, d.n | (n.n << 8u) | (nb << 16u) | flags, life_row(d.test), life_row(n.test), life_row(bp.test), life_middle(d.test, n.test));
     atomicAdd(&stats[CACHE_STAT_LIT], 1u);
 }

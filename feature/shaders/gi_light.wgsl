@@ -285,14 +285,27 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
             rest = gi_sky_radiance(origin * 0.001, dir);
         }
         if !probe {
-            // The cell's own direct light: one light sample at its point (the
-            // ray's origin), as wide as the cell, on its side.
+            // The cell's own direct light: one light sample at the hit that
+            // read it last (`radiance_cache_entry_sample`), as wide as the
+            // cell, on its side; a leaves' cell's at its own point.
             let e = radiance_cache_entries[cache_list[r / CACHE_RAYS]];
             let cs = frame_hash(seed ^ 0x1b873593u);
             let u = vec2<f32>(f32(frame_hash(cs ^ 0x68e31da4u) >> 8u), f32(frame_hash(cs ^ 0xb5297a4du) >> 8u)) / 16777216.0;
-            cell_query = light_query_point(origin + eye, radiance_cache_size(e.key.tag & 31u), radiance_cache_entry_normal(e), false, u, frame_hash(cs), space);
-            // What the ray met, asked as the cell's light technique sees it.
-            pdf_queries[r] = light_pdf_query_of(cell_query, row);
+            let wide = radiance_cache_size(e.key.tag & 31u);
+            let n = radiance_cache_entry_normal(e);
+            // A leaves' cell gathers about its axis at its own point: the
+            // shadow ray has to leave that leaf on the light's side
+            // (`gi_shadow`), and the query holds no leaf's normal.
+            var sample_at = radiance_cache_entry_point(e);
+            var sample_n = n;
+            if !radiance_cache_leaves(e) {
+                sample_at = radiance_cache_entry_sample(e);
+                sample_n = scene_unpack_unit(e.sample_normal);
+            }
+            cell_query = light_query_point(sample_at, wide, sample_n, false, u, frame_hash(cs), space);
+            // What the ray met, asked as the cell's light technique sees it
+            // from where the ray starts, the cell's own point.
+            pdf_queries[r] = light_pdf_query_of(light_query_point(origin + eye, wide, n, false, u, frame_hash(cs), space), row);
         }
     }
     pending.rest = scene_pack_radiance(rest);
@@ -428,10 +441,12 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
         }
         if cell.row != GI_NO_ROW {
             let sample = light_samples[cell.row];
+            // Where and as wide as it was asked for: the cell's entry may
+            // hold a later reader's point by now.
+            let asked = light_queries[cell.row];
             cell.row = GI_NO_ROW;
             if light_sample_found(sample) {
-                let entry = radiance_cache_entries[cache_list[r / CACHE_RAYS]];
-                let n = radiance_cache_entry_normal(entry);
+                let n = scene_unpack_unit(asked.normal);
                 let cos_l = max(dot(n, light_sample_dir(sample)), 0.0);
                 // Its share against the cell's rays, where they can meet it.
                 var w = 1.0;
@@ -440,11 +455,13 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
                 }
                 let e = light_sample_radiance(sample) * cos_l * w;
                 if any(e > vec3<f32>(0.0)) {
-                    // As wide as the cell it stands for, offset once from the
-                    // cell point rather than double-offsetting `ray.origin`.
-                    let p0 = radiance_cache_entry_point(entry);
-                    let cell_width = radiance_cache_size(entry.key.tag & 31u);
-                    let shadow = gi_shadow_ray(p0 + radiance_cache_entry_off(entry, light_sample_dir(sample)) * scene_surface_offset(p0, cell_width), sample, cell_width, space);
+                    // Offset once, from the point itself, along the side it
+                    // is asked on; from a leaf, to the side the light is on.
+                    let entry = radiance_cache_entries[cache_list[r / CACHE_RAYS]];
+                    var off = n;
+                    if radiance_cache_leaves(entry) { off = radiance_cache_entry_off(entry, light_sample_dir(sample)); }
+                    let start = asked.position + off * scene_surface_offset(asked.position, asked.width);
+                    let shadow = gi_shadow_ray(start, sample, asked.width, space);
                     let ask = scene_occlusion_ask(sample.light, 0u);
                     if count == 0u { first_ray = shadow; first_ask = ask; } else { second_ray = shadow; second_ask = ask; }
                     cell.light = scene_pack_radiance(e);
