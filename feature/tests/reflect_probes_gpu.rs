@@ -1,9 +1,9 @@
-//! The probes' light a reflection falls back on (`reflect_probes`) on a device (skipped without one):
-//! a point hidden from the probes takes their light without the visibility test, and only the outer
-//! edge of the grids is left to the sky. Runs on a software adapter only: it never takes the machine's
-//! GPU.
+//! What the probes stand in for on a device (skipped without one). A reflection (`reflect_probes`): a
+//! point hidden from the probes takes their light without the visibility test, and only the outer edge
+//! of the grids is left to the sky. A ray's hit the cache has no light for yet (`gi_hit_probes`): their
+//! light as far as they hold it. Runs on a software adapter only: it never takes the machine's GPU.
 
-const COUNT: u64 = 7;
+const COUNT: u64 = 10;
 
 const KERNEL: &str = r#"
 @group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
@@ -27,6 +27,9 @@ fn main() {
     out[4] = reflect_layer(probes, vec3<f32>(9.0), 0.0);
     out[5] = reflect_layer(probes, vec3<f32>(1.0, 4.0, 5.0), 0.5);
     out[6] = reflect_layer(vec4<f32>(0.0), vec3<f32>(1.0, 4.0, 5.0), 1.0);
+    out[7] = vec4<f32>(gi_hit_probes(vec3<f32>(1.0, 1.0, 0.0), z), 0.0);
+    out[8] = vec4<f32>(gi_hit_probes(vec3<f32>(0.01, 1.0, 0.0), z), 0.0);
+    out[9] = vec4<f32>(gi_hit_probes(vec3<f32>(0.0, 1.0, 0.0), z), 0.0);
 }
 "#;
 
@@ -57,16 +60,20 @@ fn function(source: &str, name: &str) -> String {
 }
 
 #[test]
-fn a_point_hidden_from_the_probes_does_not_reflect_the_open_sky() {
+fn a_point_hidden_from_the_probes_takes_neither_the_open_sky_nor_the_survivors_light_in_full() {
     let Some((device, queue)) = device() else {
         eprintln!("no software adapter: skipped");
         return;
     };
     let source = format!(
-        "{KERNEL}\n{}\n{}\n{}",
+        "{KERNEL}\n{}\n{}\n{}\n{}",
         function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_probes"),
         function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_layer"),
-        function(helio_gi_api::GI_SAMPLE_SNIPPET.source, "gi_irradiance_filled"),
+        function(
+            helio_gi_api::GI_SAMPLE_SNIPPET.source,
+            "gi_irradiance_filled"
+        ),
+        function(include_str!("../shaders/gi_hit.wgsl"), "gi_hit_probes"),
     );
     #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -135,4 +142,11 @@ fn a_point_hidden_from_the_probes_does_not_reflect_the_open_sky() {
         [1.0, 4.0, 5.0, 1.0],
         "traced light alone: the probes, not read, leave no trace"
     );
+    assert_eq!(v[7], [1.0, 1.0, 1.0, 0.0], "a held hit: the probes' light");
+    assert_eq!(
+        v[8],
+        [0.01, 0.01, 0.01, 0.0],
+        "a hit nearly hidden: little of the few survivors' light"
+    );
+    assert_eq!(v[9], [0.0; 4], "a hidden hit: none");
 }
