@@ -220,7 +220,7 @@ impl Room {
     /// multiple of four); NaN where a block has no reflection.
     fn traced(&mut self, frames: usize) -> Vec<f64> {
         assert_eq!(frames % 4, 0);
-        let mut sum = vec![0.0; ((SIZE / 2) * (SIZE / 2)) as usize];
+        let mut sum = Vec::new();
         for _ in 0..frames {
             self.hold(0.0, 1);
             let pass = self.renderer.find_pass::<GiReflectResolvePass>().unwrap();
@@ -229,6 +229,7 @@ impl Room {
                 &self.queue,
                 &pass.signal_textures().unwrap()[0],
             );
+            sum.resize(light.len() / 4, 0.0);
             for (sum, t) in sum.iter_mut().zip(light.chunks(4)) {
                 *sum += if t[3] < 0.0 {
                     f64::NAN
@@ -258,7 +259,10 @@ impl Room {
 /// mean: noise and blur both. The product of the distances to the two has
 /// neither's own noise in its mean.
 fn error(frames: &[Vec<f32>], truth: &[Vec<f64>; 2]) -> f32 {
-    let (size, half) = (SIZE as usize, SIZE as usize / 2);
+    // Square images, of the internal resolution.
+    let size = frames[0].len().isqrt();
+    let half = truth[0].len().isqrt();
+    assert_eq!(size, 2 * half);
     let (mut square, mut total, mut count) = (0.0, 0.0, 0usize);
     for b in 0..half * half {
         let (first, second) = (truth[0][b], truth[1][b]);
@@ -377,18 +381,19 @@ fn moving_reflections_of_a_small_bright_lamp_stay_close_to_still_ones() {
 }
 
 /// The blur is what the bounds trade: at roughness 0.3 a history blurred by
-/// its lobe again every frame moves by 0.054 of the mean and one blurred by it
-/// once by 0.083, and a simulation of this room (the same samples, reuse and
-/// filter against the exact lobe integral) puts them 0.81 and 0.24 of the
-/// mean from the right image, with nothing gained by a wider blur than the
-/// lobe's.
+/// its lobe again every frame moves by 0.052 of the mean and is 0.88 of it from
+/// the right image; blurred by its lobe once, 0.08 and 0.26. A simulation of
+/// this room (the same samples, reuse and filter against the exact lobe
+/// integral) gives the same, and nothing gained by any other width. At 0.1 the
+/// lobe is within a pixel and unblurred: the distance is the reuse's, whose
+/// samples come from up to three pixels away.
 #[test]
 fn still_reflections_of_a_small_bright_lamp_stay_still() {
-    for (roughness, furthest) in [(0.1, 1.0), (0.3, 0.4)] {
+    for (roughness, furthest) in [(0.1, 1.8), (0.3, 0.4)] {
         let Some(([reflections, _], error)) = burst(roughness) else {
             return;
         };
-        // 0.043 and 0.083 measured; 0.16 and more with the history clamped
+        // 0.05 and 0.08 measured; 0.16 and more with the history clamped
         // where it stands still.
         assert!(
             reflections.0 < 0.1,
