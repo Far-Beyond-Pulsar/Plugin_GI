@@ -11,10 +11,9 @@
 // blended into the probe; its distances into the probe's moments (a lane a
 // texel). The one hold is readiness: a probe never updated more than 1/32
 // of whose hits met cells still new (a scene loading, the eye somewhere
-// new) holds once and goes on the held list (`gi_held`), which brings it
-// back to the schedule's front once the cache has lit those cells
-// (`integrate.rs`), so its first update does not take the probes' own
-// empty state for the light there. Once: where its cells are new again by
+// new) holds once: the schedule updates it again once the cache has lit
+// those cells (`READY_FRAMES`), so its first update does not take the
+// probes' own empty state for the light there. Once: where its cells are new again by
 // then (a working set larger than the cache's slots, which churns), it
 // updates with its hits lit on the spot rather than wait for good. A probe whose rays mostly meet insides is inside the ground
 // (or a wall). On a frame where no probe ray met anything the probes hold.
@@ -27,10 +26,6 @@
 // what a probe's own light sample waits on.
 @group(0) @binding(4) var<storage, read> shadow_hits: array<SceneHit>;
 @group(0) @binding(5) var<storage, read> gi_answered: array<u32, 4>;
-// Fixed-delay GPU ring buffer of held probes (`4 * GI_MAX_UPDATES` entries,
-// each `index + 1u` or `0u` when not held). Every workgroup writes its own
-// deterministic slot so no atomic ordering or CPU readback can shift retries.
-@group(0) @binding(6) var<storage, read_write> gi_held: array<u32>;
 
 const PI: f32 = 3.14159265;
 const LUMINANCE: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
@@ -77,7 +72,6 @@ fn gi_integrate(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
         w_hold = u32(updates == 0u && (state & GI_HELD_ONCE) == 0u && atomicLoad(&w_waiting) * 32u > atomicLoad(&w_hits));
         if w_hold != 0u {
             gi_probes[at + GI_STATE_WORD] = state | GI_HELD_ONCE;
-            gi_held[frame_gi.held_slot * GI_MAX_UPDATES + wg.x] = index + 1u;
         }
     }
     if workgroupUniformLoad(&w_hold) != 0u { return; }

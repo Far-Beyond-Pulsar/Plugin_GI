@@ -37,10 +37,10 @@ tracer (ratio, mean relative error) and against its stored image. Catches light
 leaking through the nave's walls into the probes, the probes' estimator's bias
 (r3's 0.75 of the reference before frame 3000), the cache's light lost or
 doubled.
-Not in the gate (run it by name): the spread most likely comes from GI's probe schedule, which follows asynchronous
-read-backs (the held probes' list is used once its map completes), so the
-state at a frame depends on the machine's timing: on a quiet machine three
-runs read 0.831-0.877 of the reference, under load another read 1.046."""
+Not in the gate (run it by name): when it was stored GI's probe schedule followed
+read-backs, so the state at a frame depended on the machine's timing (on a
+quiet machine three runs read 0.831-0.877 of the reference, under load another
+read 1.046). Nothing is read back now; the spread is to be measured again."""
 exe = "indoor_cathedral_gi"
 package = "gi-examples"
 gate = false
@@ -52,6 +52,7 @@ type = "path_traced"
 id = "indirect_pt"
 frames = "f_*.png"
 reference = "gi_cathedral_path_traced"
+max = { mre = 0.2 }
 
 [[case.metric]]
 type = "image"
@@ -84,10 +85,10 @@ path tracer and its stored image. Catches the denoiser losing the mean, the
 gather's reservoir weighed at a receiver other than the one its sample was
 taken at (r3's 1.095 of the reference against 1.024), the cache's cells or its
 hits' share moving.
-Not in the gate (run it by name): the spread most likely comes from GI's probe schedule, which follows asynchronous
-read-backs (the held probes' list is used once its map completes), so the
-state at a frame depends on the machine's timing: on a quiet machine three
-runs read 1.018-1.030 of the reference, under load another read 1.086."""
+Not in the gate (run it by name): when it was stored GI's probe schedule followed
+read-backs, so the state at a frame depended on the machine's timing (on a
+quiet machine three runs read 1.018-1.030 of the reference, under load another
+read 1.086). Nothing is read back now; the spread is to be measured again."""
 exe = "indoor_cathedral_gi"
 package = "gi-examples"
 gate = false
@@ -99,6 +100,7 @@ type = "path_traced"
 id = "indirect_pt"
 frames = "f_*.png"
 reference = "gi_cathedral_path_traced"
+max = { mre = 0.15 }
 
 [[case.metric]]
 type = "image"
@@ -209,6 +211,7 @@ type = "path_traced"
 id = "direct_pt"
 frames = "f_*.png"
 reference = "gi_cathedral_reference_direct"
+max = { mre = 0.06 }
 
 [[case.metric]]
 type = "image"

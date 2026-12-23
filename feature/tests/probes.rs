@@ -130,9 +130,9 @@ fn a_glowing_room_lights_probes_evenly() {
 
 /// A scene's start: a grey room round the clipmap lit by a point light, so
 /// every probe hit reflects light the radiance cache has to gather first. A
-/// probe's first update holds (its hits made new cells), goes on the held
-/// list and comes back to the schedule's front once the list is read back,
-/// a few frames later, when the cache (new cells first) has lit those cells:
+/// probe's first update holds (its hits made new cells) and the schedule
+/// updates it again a few frames later, when the cache (new cells first) has
+/// lit those cells:
 /// the probes the first three frames' updates hold are updated before their
 /// turn would come round again, the finest probes' period.
 #[test]

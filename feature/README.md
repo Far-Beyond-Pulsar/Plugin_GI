@@ -88,7 +88,10 @@ phase, and holds the whole update:
    read only, the probes' claim and mark their hits' cells only where there
    is no pixels' gather ("Who claims a cell" below):
    - a probe's ray: `base * cache irradiance / pi + emission`, the cache's
-     direct and indirect parts both. A side the cache has no light for is
+     direct and indirect parts both. The emission of a light the pixels'
+     direct light samples is left out (it holds it: `pdf`'s density there and
+     the frame's `PixelsSampled`), as it is from the gather's hits; where
+     nothing samples lights at the pixels, it stays. A side the cache has no light for is
      lit on the spot: a light query of its own for its direct light, and for
      its indirect light, by why the read found nothing (the contract's
      `miss`): the cell's own where its rays have not explored the way to the
@@ -157,11 +160,13 @@ phase, and holds the whole update:
    its light sample's light through its shadow ray; an inside gives
    nothing. Every ray is projected over the whole sphere (no ray left out,
    no rescale). The one hold is readiness: a probe never updated more than
-   1/32 of whose hits met cells still new holds and goes on the held list:
-   read back without waiting, it puts those probes first in the schedule a
-   few frames later, once the cache (new cells first) has lit their cells,
-   so its first update is not taught a world lit by the probes' empty
-   state. Once a probe holds light, a
+   1/32 of whose hits met cells still new holds: the schedule updates every
+   probe that came in again four frames later (`READY_FRAMES`), once the
+   cache (new cells first) has lit their cells, so its first update is not
+   taught a world lit by the probes' empty state. Those second updates come
+   before the first ones of probes that came in later, and are at most one
+   frame's: while the camera brings in more probes than a level updates, the
+   level alternates between the two, and none loses its place to another's. Once a probe holds light, a
    ray's radiance is capped at 16 times the probe's mean irradiance / pi
    plus 2: a ray meeting a surface centimetres from a point light (its
    fitting) would otherwise dominate its probe for many updates
@@ -484,8 +489,7 @@ probes' own light queries with their hits the cache has no light for, the
 gather's one a hit; a read one level (one bucket of 16 slots, the next where that is full), more
 next to an occluder that splits a cell (at most 3). CPU work a
 frame: the probes that came in and the update list, four small uploads,
-the held probes' list read back without waiting; bind groups are kept while
-their inputs stay. Memory: 6 x 24^3 probes x 288 bytes (24 MB); the
+nothing read back; bind groups are kept while their inputs stay. Memory: 6 x 24^3 probes x 288 bytes (24 MB); the
 cache's slots and queue, entries, lives and lists (about 162 bytes a slot,
 40.5 MiB at 2^18); GI's stream's rows (80 bytes a ray, 16.5 MB), the light
 batch's (64 bytes a query, 4.2 MB), the shadow stream's (48 bytes a row,

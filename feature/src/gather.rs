@@ -37,7 +37,7 @@ use helio_frame_api::lighting::sky::{
     SKY_RADIANCE_SNIPPET, SKY_SNIPPET,
 };
 use helio_frame_api::rays::light_samples::{
-    self, LightBatch, LightBatchBuffers, LightPdfBatch, LightPdfBatchBuffers,
+    self, LightBatch, LightBatchBuffers, LightPdfBatch, LightPdfBatchBuffers, PixelsSampled,
 };
 use helio_frame_api::rays::radiance_cache::{self, RadianceCacheFrame};
 use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, SurfaceDetail};
@@ -157,6 +157,7 @@ const GATHER_FRAME_BYTES: u64 = std::mem::size_of::<GpuGatherFrame>() as u64;
 const HAS_PREVIOUS: u32 = 1;
 const REUSE: u32 = 2;
 const TAGS: u32 = 4;
+const PIXELS_SAMPLED: u32 = 8;
 
 /// The snippets `gi_gather.wgsl` is built with.
 pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 18] = [
@@ -322,6 +323,8 @@ pub struct GiGatherPass {
     rays_pipeline: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
     writes: &'static [&'static str],
+    /// Whether the view's pixels sample the lights their rays meet.
+    pixels_sampled: PixelsSampled,
 }
 
 impl GiGatherPass {
@@ -409,7 +412,14 @@ impl GiGatherPass {
                 stream.origins.expect("gi_pixels has origins"),
             ]),
             stream,
+            pixels_sampled: PixelsSampled::default(),
         }
+    }
+
+    /// Whether the graph samples the frame's lights at the view's pixels.
+    pub fn with_pixels_sampled(mut self, sampled: PixelsSampled) -> Self {
+        self.pixels_sampled = sampled;
+        self
     }
 
     fn view(&mut self, device: &wgpu::Device, id: u32, frame: u64, size: [u32; 2]) -> usize {
@@ -532,6 +542,7 @@ impl RenderPass for GiGatherPass {
         let p = ctx.camera_data.proj;
         let flags = (u32::from(has_previous) * HAS_PREVIOUS)
             | (u32::from(self.config.reuse) * REUSE)
+            | (u32::from(self.pixels_sampled.get()) * PIXELS_SAMPLED)
             | ((self.config.hit_samples.clamp(1, 16) & 0xff) << 8);
         let forward = ctx.camera_data.forward_far;
         self.gpu = GpuGatherFrame {
@@ -1765,7 +1776,8 @@ pub(crate) fn build(
         [stream, shadows, visibility].map(|s| stream::answers(build.env, &s));
     let device = build.env.device.clone();
     let stats = build.env.stats.clone();
-    let gather = GiGatherPass::new(&device, config, stream, answers.clone(), &stats);
+    let gather = GiGatherPass::new(&device, config, stream, answers.clone(), &stats)
+        .with_pixels_sampled(light_samples::pixels_sampled(build.env));
     let word = |word, answers| AnswerWord::new(&gather.answer, word, answers);
     let (pixels_word, shadow_word, visibility_word) = (
         word(0, answers),
@@ -1885,10 +1897,11 @@ mod tests {
             "const GATHER_HAS_PREVIOUS: u32 = 1u;",
             "const GATHER_REUSE: u32 = 2u;",
             "const GATHER_TAGS: u32 = 4u;",
+            "const GATHER_PIXELS_SAMPLED: u32 = 8u;",
         ] {
             assert!(source.contains(line), "{line}");
         }
-        assert_eq!((HAS_PREVIOUS, REUSE, TAGS), (1, 2, 4));
+        assert_eq!((HAS_PREVIOUS, REUSE, TAGS, PIXELS_SAMPLED), (1, 2, 4, 8));
     }
 
     /// The constants' derivations (module docs and rendering.md).

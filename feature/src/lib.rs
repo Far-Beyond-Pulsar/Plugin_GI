@@ -43,7 +43,7 @@ use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as
 use helio_frame_api::lighting::{
     VIEW_REMAPS, VIEW_REMAPS_BYTES, VIEW_REMAP_SPACES, VIEW_REMAP_SPACES_BYTES,
 };
-use helio_frame_api::rays::light_samples::{LightBatch, LightPdfBatch};
+use helio_frame_api::rays::light_samples::{LightBatch, LightPdfBatch, PixelsSampled};
 use helio_frame_api::rays::radiance_cache;
 use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, SurfaceDetail};
 use helio_frame_api::sampling::HASH_SNIPPET;
@@ -131,7 +131,6 @@ const GI_TRACE: &str = "gi_trace";
 const GI_PENDING: &str = "gi_pending";
 const GI_PROBE_EMISSION: &str = "gi_probe_emission";
 const GI_ANSWERED: &str = "gi_answered";
-const GI_HELD: &str = "gi_held";
 
 /// `GiTrace` (`gi_rays.wgsl`).
 #[repr(C)]
@@ -175,12 +174,36 @@ const GI_RAYS_SNIPPET: helio_core::shader::ShaderSnippet =
 pub(crate) const GI_HIT_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use gi_hit", "../shaders/gi_hit.wgsl");
 
-/// Which probes update each frame: per level, those that came in (oldest
-/// first), then the others in turn.
+/// Frames after its first scheduled update that a probe is updated again. A
+/// probe that came in is the first to look where it looks: its hits make the
+/// radiance cache's cells, so it holds that update (`gi_integrate`) and takes
+/// one when they are lit: a cell made in a frame is lit from the next one on
+/// (new cells first, within the cache's ray budget) and holds the light once
+/// that frame folds. Shorter finds cells still waiting for the budget and
+/// lights those hits on the spot; longer keeps the probe dark for no gain.
+pub(crate) const READY_FRAMES: usize = 4;
+
+/// Which probes update each frame. Per level, in this order:
+///
+/// 1. the probes that had their first update [`READY_FRAMES`] frames ago,
+///    whose hits' cells are lit by now;
+/// 2. the probes that came in, oldest first;
+/// 3. the others in turn.
+///
+/// The first never outnumber the level's updates (they were one frame's), so
+/// a probe that came in costs two updates and none is put off its first by
+/// another's second for more than [`READY_FRAMES`] frames: while more come in
+/// than a level updates, the level alternates between the two.
 struct Schedule {
     entered: [VecDeque<u32>; LEVELS],
     queued: Vec<bool>,
+    /// The frame of each probe's first update since it came in.
+    first: Vec<u64>,
+    /// The probes first updated in each of the last [`READY_FRAMES`] frames,
+    /// a level each.
+    firsts: [[Vec<u32>; LEVELS]; READY_FRAMES],
     cursor: [u32; LEVELS],
+    frame: u64,
 }
 
 impl Schedule {
@@ -188,7 +211,11 @@ impl Schedule {
         Self {
             entered: Default::default(),
             queued: vec![false; PROBES as usize],
+            first: vec![0; PROBES as usize],
+            firsts: Default::default(),
             cursor: [0; LEVELS],
+            // Past every probe's `first`.
+            frame: READY_FRAMES as u64 + 1,
         }
     }
 
@@ -198,20 +225,41 @@ impl Schedule {
         }
     }
 
+    /// The next frame's updates, each probe at most once.
     fn next(&mut self, out: &mut Vec<u32>) {
         out.clear();
+        self.frame += 1;
+        let frame = self.frame;
+        let ready = frame - READY_FRAMES as u64;
+        let slot = (frame % READY_FRAMES as u64) as usize;
         for (level, &updates) in LEVEL_UPDATES.iter().enumerate() {
-            let start = out.len();
-            while out.len() - start < updates {
+            let end = out.len() + updates;
+            let firsts = &mut self.firsts[slot][level];
+            // One that left and came in again since is a new probe: it waits
+            // for its own first update, or that one's return.
+            out.extend(firsts.drain(..).filter(|&index| {
+                !self.queued[index as usize] && self.first[index as usize] == ready
+            }));
+            while out.len() < end {
                 let Some(index) = self.entered[level].pop_front() else {
                     break;
                 };
                 self.queued[index as usize] = false;
+                self.first[index as usize] = frame;
+                firsts.push(index);
                 out.push(index);
             }
-            while out.len() - start < updates {
-                out.push(level as u32 * LEVEL_PROBES + self.cursor[level]);
+            // One waiting for its first update or its return has a place
+            // already.
+            for _ in 0..LEVEL_PROBES {
+                if out.len() == end {
+                    break;
+                }
+                let index = level as u32 * LEVEL_PROBES + self.cursor[level];
                 self.cursor[level] = (self.cursor[level] + 1) % LEVEL_PROBES;
+                if !self.queued[index as usize] && self.first[index as usize] < ready {
+                    out.push(index);
+                }
             }
         }
     }
@@ -403,8 +451,6 @@ struct Probes {
     lists: wgpu::Buffer,
     trace: wgpu::Buffer,
     answered: wgpu::Buffer,
-    /// Fixed-delay GPU ring buffer of held probes (`HELD_SLOTS * MAX_UPDATES` u32s).
-    held: wgpu::Buffer,
     rays: StreamBuffers,
     clipmap: Option<Clipmap>,
     schedule: Schedule,
@@ -432,12 +478,6 @@ impl Probes {
             ),
             trace: buffer(device, "GI trace", TRACE_BYTES, uniform),
             answered: buffer(device, "GI answered", 16, storage),
-            held: buffer(
-                device,
-                "GI held probes",
-                u64::from(integrate::HELD_SLOTS * MAX_UPDATES) * 4,
-                storage,
-            ),
             rays: StreamBuffers::new(device, stream),
             clipmap: None,
             schedule: Schedule::new(),
@@ -474,7 +514,6 @@ pub struct GiPass {
     answers: std::sync::Arc<stream::Answers>,
     state: Probes,
     layout: wgpu::BindGroupLayout,
-    merge_held: helio_core::shader::DeferredCompute,
     reset: helio_core::shader::DeferredCompute,
     rays: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
@@ -487,10 +526,12 @@ pub struct GiPass {
     counts: [u32; 2],
     list: Vec<u32>,
     entered: Vec<u32>,
+    /// Whether the view's pixels sample the lights the probes' rays meet.
+    pixels_sampled: PixelsSampled,
 }
 
 impl GiPass {
-    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
         [
             uniform(0, FRAME_BYTES),
             storage(1, false),
@@ -498,7 +539,6 @@ impl GiPass {
             storage(3, false),
             storage(4, false),
             uniform(5, TRACE_BYTES),
-            storage(6, false),
         ]
     }
 
@@ -527,7 +567,6 @@ impl GiPass {
             stream,
             answers,
             state: Probes::new(device, &stream),
-            merge_held: pipeline("gi_merge_held"),
             reset: pipeline("gi_reset"),
             rays: pipeline("gi_rays_main"),
             layout,
@@ -540,7 +579,6 @@ impl GiPass {
                 GI_LISTS,
                 GI_TRACE,
                 GI_ANSWERED,
-                GI_HELD,
                 stream.header,
                 stream.rays,
                 stream.hits,
@@ -548,7 +586,14 @@ impl GiPass {
             counts: [0; 2],
             list: Vec::with_capacity(MAX_UPDATES as usize),
             entered: Vec::new(),
+            pixels_sampled: PixelsSampled::default(),
         }
+    }
+
+    /// Whether the graph samples the frame's lights at the view's pixels.
+    pub fn with_pixels_sampled(mut self, sampled: PixelsSampled) -> Self {
+        self.pixels_sampled = sampled;
+        self
     }
 
     /// Starts frame `frame` with the eye at world point `eye`, at frame
@@ -581,7 +626,7 @@ impl GiPass {
             rotation: rotation(frame),
             updated,
             reset: self.entered.len() as u32,
-            held_slot: (frame % u64::from(integrate::HELD_SLOTS)) as u32,
+            pixels_sampled: u32::from(self.pixels_sampled.get()),
             _pad: 0,
         };
         let trace = GpuTrace {
@@ -623,26 +668,19 @@ impl GiPass {
                     entry(3, &s.rays.hits),
                     entry(4, &s.lists),
                     entry(5, &s.trace),
-                    entry(6, &s.held),
                 ],
             },
         );
         // Whether any ray of this frame meets anything (`gi_light`).
         cmds.clear_buffer(&s.answered, 0, None);
-        if self.counts[1] > 0 || self.counts[0] > 0 {
+        if self.counts[1] > 0 {
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("GI update prep"),
+                label: Some("GI update reset"),
                 timestamp_writes: None,
             });
             pass.set_bind_group(0, Some(&group), &[]);
-            if self.counts[1] > 0 {
-                pass.set_pipeline(&self.reset);
-                pass.dispatch_workgroups(self.counts[1].div_ceil(64), 1, 1);
-            }
-            if self.counts[0] > 0 {
-                pass.set_pipeline(&self.merge_held);
-                pass.dispatch_workgroups(1, 1, 1);
-            }
+            pass.set_pipeline(&self.reset);
+            pass.dispatch_workgroups(self.counts[1].div_ceil(64), 1, 1);
         }
         if self.counts[0] > 0 {
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -738,7 +776,6 @@ impl RenderPass for GiPass {
         frame.write_buffer_binding(GI_LISTS, &s.lists, "GI");
         frame.write_buffer_binding(GI_TRACE, &s.trace, "GI");
         frame.write_buffer_binding(GI_ANSWERED, &s.answered, "GI");
-        frame.write_buffer_binding(GI_HELD, &s.held, "GI");
         s.rays.publish(&self.stream, frame, "GI");
     }
 }
@@ -1318,6 +1355,66 @@ mod tests {
         assert!(seen.iter().all(|&s| s));
     }
 
+    /// A camera that brings in half as many probes again as a level updates,
+    /// every frame: each has its first update, its second exactly
+    /// `READY_FRAMES` frames later, oldest first, and no frame lists a probe
+    /// twice or more than its level's updates.
+    #[test]
+    fn a_probe_that_came_in_never_loses_its_place() {
+        let updates = LEVEL_UPDATES[0];
+        let mut s = Schedule::new();
+        let mut out = Vec::new();
+        let mut frames: Vec<Vec<u32>> = Vec::new();
+        let came_in = LEVEL_PROBES / (updates as u32 * 3 / 2);
+        for frame in 0..80 {
+            if frame < came_in {
+                for i in 0..updates as u32 * 3 / 2 {
+                    s.enter(frame * (updates as u32 * 3 / 2) + i);
+                }
+            }
+            s.next(&mut out);
+            assert_eq!(
+                out.iter().collect::<std::collections::HashSet<_>>().len(),
+                out.len(),
+                "a probe twice in frame {frame}"
+            );
+            frames.push(out.iter().copied().filter(|&i| i < LEVEL_PROBES).collect());
+            assert!(frames.last().unwrap().len() <= updates);
+        }
+        let mut last = 0;
+        for probe in 0..came_in * (updates as u32 * 3 / 2) {
+            let mut at = (0..frames.len()).filter(|&f| frames[f].contains(&probe));
+            let first = at.next().expect("a first update");
+            assert_eq!(at.next(), Some(first + READY_FRAMES), "probe {probe}");
+            assert!(
+                first >= last,
+                "probe {probe} before one that came in earlier"
+            );
+            last = first;
+        }
+        // Two updates each, none wasted while they last.
+        let all = (came_in * (updates as u32 * 3 / 2)) as usize;
+        assert!(last <= 2 * all.div_ceil(updates) + READY_FRAMES, "{last}");
+    }
+
+    /// A probe that leaves and comes in again before its second update is a
+    /// new one: a first update, then its second.
+    #[test]
+    fn a_probe_that_comes_in_again_starts_over() {
+        let mut s = Schedule::new();
+        let mut out = Vec::new();
+        s.enter(9);
+        s.next(&mut out);
+        assert_eq!(out[0], 9);
+        s.enter(9);
+        s.next(&mut out);
+        assert_eq!(out[0], 9);
+        for frame in 2..=READY_FRAMES + 1 {
+            s.next(&mut out);
+            assert_eq!(out.contains(&9), frame == READY_FRAMES + 1, "frame {frame}");
+        }
+    }
+
     #[test]
     fn rotations_are_unit() {
         for seed in 0..64 {
@@ -1411,7 +1508,7 @@ mod shader_tests {
             &UPDATE_SNIPPETS,
         );
         let update_entries = GiPass::layout_entries();
-        for entry in ["gi_reset", "gi_merge_held", "gi_rays_main"] {
+        for entry in ["gi_reset", "gi_rays_main"] {
             helio_core::shader::verify_entry_layout(&update_src, entry, &[(0, &update_entries)])
                 .unwrap_or_else(|e| panic!("gi_update::{entry}: {e}"));
         }
@@ -1480,7 +1577,12 @@ mod shader_tests {
             )
             .unwrap_or_else(|e| panic!("gi_cache::{entry}: {e}"));
         }
-        for entry in ["cache_scan", "cache_plan_main", "cache_select", "cache_rays"] {
+        for entry in [
+            "cache_scan",
+            "cache_plan_main",
+            "cache_select",
+            "cache_rays",
+        ] {
             helio_core::shader::verify_entry_layout(&cache_src, entry, &[(0, &cache_entries)])
                 .unwrap_or_else(|e| panic!("gi_cache::{entry}: {e}"));
         }

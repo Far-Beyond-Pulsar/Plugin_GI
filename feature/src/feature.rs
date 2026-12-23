@@ -32,9 +32,9 @@ use helio_feature_api::{
     BuildEnv, Feature, FeatureRegistrar, NodeBuild, NodeDescriptor, ParamDesc,
 };
 use helio_frame_api::lighting::indirect_occlusion::OfferIndirectOcclusion;
-use helio_frame_api::lighting::traced_specular::OfferTracedSpecular;
 use helio_frame_api::lighting::{
-    claim_specular_layer, inputs_order, specular_layers, InputsOrder, SpecularLayers,
+    claim_specular_layer, inputs_order, specular_layers, traced_specular, InputsOrder,
+    SpecularLayers,
 };
 use helio_frame_api::rays::{light_samples, stream};
 use helio_frame_api::view::view_of;
@@ -145,12 +145,11 @@ fn build_update(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         crate::shadow_stream(&config.cache),
     );
     let answers = [rays, shadows].map(|s| stream::answers(build.env, &s));
-    build.graph.add_pass(Box::new(GiPass::new(
-        &device,
-        config,
-        &stats,
-        answers[0].clone(),
-    )));
+    let pixels_sampled = light_samples::pixels_sampled(build.env);
+    build.graph.add_pass(Box::new(
+        GiPass::new(&device, config, &stats, answers[0].clone())
+            .with_pixels_sampled(pixels_sampled),
+    ));
     build.graph.add_pass(Box::new(RadianceCache::new(
         &device,
         config.cache,
@@ -210,17 +209,6 @@ impl Feature for GiFeature {
         registrar.swappable::<GiReflectResolvePass>();
         registrar.swappable::<GiReflectApplyPass>();
         registrar.indirect_occlusion(Arc::new(occlusion_distance));
-        registrar.traced_specular(Arc::new(|env| {
-            let config = settings(env).reflection_config()?;
-            if !resolves(env)
-                || !view_of(env).is_primary()
-                || specular_layers(env) != SpecularLayers::Read
-                || !env.plans(&helio_feature_api::pass_kind(REFLECTIONS))
-            {
-                return None;
-            }
-            Some(config.max_roughness)
-        }));
         registrar.node(
             node(
                 UPDATE,
@@ -279,7 +267,9 @@ impl Feature for GiFeature {
                         );
                         return Ok(());
                     };
-                    crate::reflections::build(build, config, layer)
+                    crate::reflections::build(build, config, layer)?;
+                    traced_specular::of(build.env).set(config.max_roughness);
+                    Ok(())
                 },
             )
             // After the screen-space publishers: a later layer composites

@@ -91,8 +91,9 @@
 @group(0) @binding(27) var<storage, read> densities: array<f32>;
 @group(0) @binding(28) var<storage, read> radiances: array<vec4<f32>>;
 // Each probe ray's packed material emission (`x`) and PDF query row (`y`, or
-// `GI_NO_ROW`), so `gi_shadow` drops sampled emission (`densities > 0.0`)
-// while keeping unsampled emission (`densities == 0.0`).
+// `GI_NO_ROW`), so `gi_shadow` drops the emission the pixels' direct light
+// already holds (`densities > 0.0`, where the pixels sample the lights) and
+// keeps the rest.
 @group(0) @binding(29) var<storage, read_write> probe_emission: array<vec2<u32>>;
 
 override GI_SHADOW_STAT: u32 = 0u;
@@ -389,7 +390,7 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
         var cell_normal = vec3<f32>(0.0, 1.0, 0.0);
         if probe {
             let pe = probe_emission[row];
-            if pe.y != GI_NO_ROW && densities[pe.y] == 0.0 {
+            if pe.y != GI_NO_ROW && (frame_gi.pixels_sampled == 0u || densities[pe.y] == 0.0) {
                 pending.rest = scene_pack_radiance(scene_unpack_radiance(pending.rest) + scene_unpack_radiance(pe.x));
             }
         }

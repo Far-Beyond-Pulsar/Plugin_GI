@@ -3,7 +3,9 @@
 //! and the scene still. Once warm, a still image should stay still. Measured
 //! as each pixel's standard deviation over consecutive frames, averaged and
 //! divided by the image's mean; printed for the reflections and for the
-//! indirect diffuse, and bounded for the reflections.
+//! indirect diffuse, and bounded for the reflections. Stillness alone rewards
+//! blur, so the same frames are also held to the image they should show: the
+//! mean of the rays' own light, which no filter touched.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +17,7 @@ use helio::{
 };
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_pass_denoise::RadianceDenoisePass;
-use helio_pass_gi::{GiResolvePass, GiSettings};
+use helio_pass_gi::{GiReflectResolvePass, GiResolvePass, GiSettings};
 
 mod mesh_scene;
 use mesh_scene::{adapter, indirect, read, read_texture, scene_db, spawn_surface_box};
@@ -24,6 +26,9 @@ const SIZE: u32 = 128;
 /// Frames before the burst: past the cache's and the histories' warm-up.
 const WARM: usize = 600;
 const BURST: usize = 96;
+/// Frames of rays each of the two estimates of the right image averages: 128
+/// a pixel.
+const TRUTH: usize = 512;
 
 /// A 10 x 5 x 10 m room of glossy walls, dark but for a small box glowing
 /// brightly under the ceiling.
@@ -211,6 +216,32 @@ impl Room {
             .collect()
     }
 
+    /// The mean light of `frames` frames' reflection rays, a value a 2x2
+    /// block of pixels (each traces its four pixels in turn, so `frames` is a
+    /// multiple of four); NaN where a block has no reflection.
+    fn traced(&mut self, frames: usize) -> Vec<f64> {
+        assert_eq!(frames % 4, 0);
+        let mut sum = Vec::new();
+        for _ in 0..frames {
+            self.hold(0.0, 1);
+            let pass = self.renderer.find_pass::<GiReflectResolvePass>().unwrap();
+            let light = read_texture(
+                &self.device,
+                &self.queue,
+                &pass.signal_textures().unwrap()[0],
+            );
+            sum.resize(light.len() / 4, 0.0);
+            for (sum, t) in sum.iter_mut().zip(light.chunks(4)) {
+                *sum += if t[3] < 0.0 {
+                    f64::NAN
+                } else {
+                    f64::from(t[0] + t[1] + t[2]) / (3 * frames) as f64
+                };
+            }
+        }
+        sum
+    }
+
     fn diffuse(&self) -> Vec<f32> {
         let resolve = self.renderer.find_pass::<GiResolvePass>().unwrap();
         indirect(&read(
@@ -224,9 +255,42 @@ impl Room {
     }
 }
 
-fn burst(roughness: f32) -> Option<[(f32, f32); 2]> {
+/// How far `frames` are from the image two independent estimates `truth`
+/// average to, the root mean square over the 2x2 blocks as a share of its
+/// mean: noise and blur both. The product of the distances to the two has
+/// neither's own noise in its mean.
+fn error(frames: &[Vec<f32>], truth: &[Vec<f64>; 2]) -> f32 {
+    // Square images, of the internal resolution.
+    let size = frames[0].len().isqrt();
+    let half = truth[0].len().isqrt();
+    assert_eq!(size, 2 * half);
+    let (mut square, mut total, mut count) = (0.0, 0.0, 0usize);
+    for b in 0..half * half {
+        let (first, second) = (truth[0][b], truth[1][b]);
+        if first.is_nan() || second.is_nan() {
+            continue;
+        }
+        let corner = (b / half * size + b % half) * 2;
+        for f in frames {
+            let shown = [0, 1, size, size + 1].map(|o| f64::from(f[corner + o]));
+            let shown = shown.iter().sum::<f64>() / 4.0;
+            square += (shown - first) * (shown - second);
+            total += 0.5 * (first + second);
+            count += 1;
+        }
+    }
+    let count = count as f64;
+    ((square / count).max(0.0).sqrt() / (total / count)) as f32
+}
+
+/// A still view's reflections and indirect diffuse (`flicker`), and the
+/// reflections' `error`.
+fn burst(roughness: f32) -> Option<([(f32, f32); 2], f32)> {
     let mut room = Room::new(roughness, true)?;
     room.hold(0.0, WARM);
+    let truth = [room.traced(TRUTH), room.traced(TRUTH)];
+    // The histories forget those rays.
+    room.hold(0.0, BURST);
     let (mut reflections, mut diffuse) = (Vec::new(), Vec::new());
     while reflections.len() < BURST {
         room.hold(0.0, 1);
@@ -243,7 +307,9 @@ fn burst(roughness: f32) -> Option<[(f32, f32); 2]> {
         "FLICKER roughness {roughness}: reflections {:.4} (mean {:.4}), indirect diffuse {:.4} (mean {:.4})",
         measured[0].0, measured[0].1, measured[1].0, measured[1].1
     );
-    Some(measured)
+    let error = error(&reflections, &truth);
+    eprintln!("ERROR roughness {roughness}: reflections {error:.4}");
+    Some((measured, error))
 }
 
 /// The frames of a camera move.
@@ -315,18 +381,29 @@ fn moving_reflections_of_a_small_bright_lamp_stay_close_to_still_ones() {
     }
 }
 
+/// The blur is what the bounds trade: at roughness 0.3 a history blurred by
+/// its lobe again every frame moves by 0.052 of the mean and is 0.88 of it from
+/// the right image; blurred by its lobe once, 0.08 and 0.26. A simulation of
+/// this room (the same samples, reuse and filter against the exact lobe
+/// integral) gives the same, and nothing gained by any other width. At 0.1 the
+/// lobe is within a pixel and unblurred: the distance is the reuse's, whose
+/// samples come from up to three pixels away.
 #[test]
 fn still_reflections_of_a_small_bright_lamp_stay_still() {
-    for roughness in [0.1, 0.3] {
-        // 0.041 and 0.052 measured; 0.16 and more with the history clamped
-        // where it stands still.
-        let Some([reflections, _]) = burst(roughness) else {
+    for (roughness, furthest) in [(0.1, 1.8), (0.3, 0.4)] {
+        let Some(([reflections, _], error)) = burst(roughness) else {
             return;
         };
+        // 0.05 and 0.08 measured; 0.16 and more with the history clamped
+        // where it stands still.
         assert!(
-            reflections.0 < 0.07,
+            reflections.0 < 0.1,
             "roughness {roughness}: reflections move {} of their mean a frame",
             reflections.0
+        );
+        assert!(
+            error < furthest,
+            "roughness {roughness}: reflections are {error} of their mean from the rays' own"
         );
     }
 }

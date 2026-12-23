@@ -82,6 +82,8 @@ struct GatherFrame {
 const GATHER_HAS_PREVIOUS: u32 = 1u;
 const GATHER_REUSE: u32 = 2u;
 const GATHER_TAGS: u32 = 4u;
+// The pixels' direct light samples the lights their rays meet.
+const GATHER_PIXELS_SAMPLED: u32 = 8u;
 
 // A traced texel's reservoir, 48 bytes (`RESERVOIR_BYTES`): the receiver
 // (the traced pixel's surface) from the eye at the frame's own precision
@@ -245,8 +247,9 @@ const NEAR_SLICES: u32 = 4u;
 @group(0) @binding(38) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(40) var<storage, read_write> ray_origins: array<u32>;
 // The density batch `gi_pixels_pdf`: hits with emission ask light samplers
-// whether a direct sampler already covers them (`gather_hits` -> `gather_shadow`),
-// matching `GiLightPass` probes so sampled emitters are not double-counted.
+// whether the pixels' direct light already covers them (`gather_hits` ->
+// `gather_shadow`), as the probes' do, so sampled emitters are not counted twice
+// and emitters nothing samples are not lost (`GATHER_PIXELS_SAMPLED`).
 @group(0) @binding(41) var<storage, read_write> pdf_header: array<atomic<u32>, 4>;
 @group(0) @binding(42) var<storage, read_write> pdf_queries: array<LightPdfQuery>;
 @group(0) @binding(43) var<storage, read> pdf_densities: array<f32>;
@@ -747,13 +750,17 @@ fn block_reach(footprint: f32) -> f32 {
 // The luminance of the cache's whole light at a hit (the front side's cell,
 // read without claiming it, as a reader in the air: a light that changed
 // shows wherever the cell holds), what a re-trace compares; 0 where none.
+// The hit's own glow counts where the gather's sample holds it: with the
+// lights sampled at the pixels it does not, and an emitter that brightened
+// would leave its rise in the sample on top of the direct light's.
 fn cache_luminance(point: vec3<f32>, side: vec3<f32>, footprint: f32, surface: SceneSurface, space: u32, dir: vec3<f32>) -> f32 {
     let c = radiance_cache_read(point, side, space, footprint);
     if !c.found { return 0.0; }
     let face = scene_surface_face(surface);
     let s = bsdf_facing(scene_surface_unpack(surface), face, -dir);
     let refl = bsdf_directional_albedo(s, max(dot(s.normal, -dir), 0.0));
-    return luminance(refl * (c.direct + c.indirect) / PI + s.emissive);
+    let glow = select(s.emissive, vec3<f32>(0.0), (gather.info.z & GATHER_PIXELS_SAMPLED) != 0u);
+    return luminance(refl * (c.direct + c.indirect) / PI + glow);
 }
 
 // What a ray of row `row` met: the hit's point, the normal of the side the
@@ -922,7 +929,8 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
     if i < traced.x * traced.y {
         light = hit_light[i];
         let em = gather_emission[i];
-        if em.y != GATHER_NONE && (GATHER_LIGHTS_MET == 0u || pdf_densities[em.y] == 0.0) {
+        let sampled = GATHER_LIGHTS_MET != 0u && (gather.info.z & GATHER_PIXELS_SAMPLED) != 0u;
+        if em.y != GATHER_NONE && (!sampled || pdf_densities[em.y] == 0.0) {
             light.rest = scene_pack_radiance(
                 scene_unpack_radiance(light.rest) + scene_unpack_radiance(em.x),
             );
@@ -1057,7 +1065,9 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>) {
         r.cache_y = now;
         r.m *= confidence;
     } else {
-        r = no_res();
+        // No sample's worth left; the receiver stays, by which the texels
+        // that follow this surface find the confidence (`gather_temporal`).
+        r.m = 0.0;
     }
     previous[i] = res_pack(r);
     texels[i].y = saturate(confidence);
@@ -1122,11 +1132,16 @@ fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 // (a block across an occluder's foot: the reprojection's
                 // rejection, which leaves a temporal sample traced from the
                 // same surface; its validity over time is the re-trace's).
-                if r.valid && r.m > 0.0 && same_surface(x, n, r.receiver, r.normal, footprint, block_reach(footprint))
+                if r.valid && same_surface(x, n, r.receiver, r.normal, footprint, block_reach(footprint))
                     && surface_stops_seen(vec2<i32>(p), screen_pixel(r.receiver), x, n, r.receiver, r.normal) {
-                    prev = r;
-                    prev.m = min(prev.m, gather.reuse.x);
+                    // The surface's confidence, also where it left the sample
+                    // nothing: a light gone out entirely is what the
+                    // denoiser's history must let go of soonest.
                     texels[i].z = texels[j].y;
+                    if r.m > 0.0 {
+                        prev = r;
+                        prev.m = min(prev.m, gather.reuse.x);
+                    }
                 }
             }
         }
