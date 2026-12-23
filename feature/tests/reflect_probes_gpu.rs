@@ -1,9 +1,9 @@
-//! The probes' light a reflection falls back on (`reflect_probes`) on a device (skipped without one):
-//! a point hidden from the probes takes their light without the visibility test, and only the outer
-//! edge of the grids is left to the sky. Runs on a software adapter only: it never takes the machine's
-//! GPU.
+//! What the probes stand in for on a device (skipped without one). A reflection (`reflect_probes`): a
+//! point hidden from the probes takes their light without the visibility test, and only the outer edge
+//! of the grids is left to the sky. A ray's hit the cache has no light for yet (`gi_hit_probes`): their
+//! light as far as they hold it. Runs on a software adapter only: it never takes the machine's GPU.
 
-const COUNT: u64 = 4;
+const COUNT: u64 = 7;
 
 const KERNEL: &str = r#"
 @group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
@@ -23,6 +23,9 @@ fn main() {
     out[1] = reflect_probes(vec3<f32>(0.0, 1.0, 0.0), z, z, 0.5);
     out[2] = reflect_probes(vec3<f32>(0.25, 0.5, 0.0), z, z, 0.5);
     out[3] = reflect_probes(vec3<f32>(0.0, 0.0, 0.0), z, z, 0.5);
+    out[4] = vec4<f32>(gi_hit_probes(vec3<f32>(1.0, 1.0, 0.0), z), 0.0);
+    out[5] = vec4<f32>(gi_hit_probes(vec3<f32>(0.01, 1.0, 0.0), z), 0.0);
+    out[6] = vec4<f32>(gi_hit_probes(vec3<f32>(0.0, 1.0, 0.0), z), 0.0);
 }
 "#;
 
@@ -53,14 +56,15 @@ fn function(source: &str, name: &str) -> String {
 }
 
 #[test]
-fn a_point_hidden_from_the_probes_does_not_reflect_the_open_sky() {
+fn a_point_hidden_from_the_probes_takes_neither_the_open_sky_nor_the_survivors_light_in_full() {
     let Some((device, queue)) = device() else {
         eprintln!("no software adapter: skipped");
         return;
     };
     let source = format!(
-        "{KERNEL}\n{}",
-        function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_probes")
+        "{KERNEL}\n{}\n{}",
+        function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_probes"),
+        function(include_str!("../shaders/gi_hit.wgsl"), "gi_hit_probes")
     );
     #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -122,4 +126,11 @@ fn a_point_hidden_from_the_probes_does_not_reflect_the_open_sky() {
         "half hidden at the grids' edge: a mix, and the sky for the rest"
     );
     assert_eq!(v[3], [0.0; 4], "outside the grids: the sky's");
+    assert_eq!(v[4], [1.0, 1.0, 1.0, 0.0], "a held hit: the probes' light");
+    assert_eq!(
+        v[5],
+        [0.01, 0.01, 0.01, 0.0],
+        "a hit nearly hidden: little of the few survivors' light"
+    );
+    assert_eq!(v[6], [0.0; 4], "a hidden hit: none");
 }

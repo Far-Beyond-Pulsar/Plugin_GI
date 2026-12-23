@@ -31,6 +31,9 @@ fn gi_sky_radiance(from_camera: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
 //   yet (the probes take in what their rays meet, never the lights' own
 //   light: DDGI's recursion), `waiting` where it is held without a value (a
 //   scene starting, the eye somewhere new);
+//   as far as they hold the hit: one hidden from all but a tenth of the probes
+//   about it (GI_LEVEL_MIN_VISIBLE) takes that much less, not the few
+//   survivors' light in full;
 // - none where every cell that could answer holds its light past an
 //   occluder (`radiance_cache_miss_stays`): the probes
 //   cannot tell an occluder's two sides apart (they see the point from both
@@ -55,6 +58,13 @@ struct GiHitCell {
     claimed: bool,
 }
 
+// The probes' irradiance / pi at eye-relative hit `at` with normal `n`, as far
+// as they hold it.
+fn gi_hit_probes(at: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let held = gi_irradiance(at, n);
+    return held.rgb * held.a;
+}
+
 // The cache at eye-relative hit `at` on the side of unit `side` (normal `n`)
 // in space `space`, for a ray `footprint` wide there: read and marked with
 // one find a level (`radiance_cache_read_mark`) when `mark`, read alone
@@ -76,7 +86,7 @@ fn gi_hit_cell(at: vec3<f32>, side: vec3<f32>, n: vec3<f32>, space: u32, footpri
     // (both buckets full, the new cells' queue full: ABSENT) waits on
     // nothing.
     let waiting = c.miss == RADIANCE_CACHE_MISS_NEW;
-    return GiHitCell(vec3<f32>(0.0), gi_irradiance(at, n).rgb, false, waiting, c.miss, finer, false, c.claimed);
+    return GiHitCell(vec3<f32>(0.0), gi_hit_probes(at, n), false, waiting, c.miss, finer, false, c.claimed);
 }
 
 // The sides of a hit (`GiHitLight::own`, `gi_hit_direct`): the one its ray
