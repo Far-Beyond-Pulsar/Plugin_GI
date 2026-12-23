@@ -63,9 +63,10 @@ fn a_point_hidden_from_the_probes_does_not_reflect_the_open_sky() {
         return;
     };
     let source = format!(
-        "{KERNEL}\n{}{}",
+        "{KERNEL}\n{}\n{}\n{}",
         function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_probes"),
-        function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_layer")
+        function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_layer"),
+        function(helio_gi_api::GI_SAMPLE_SNIPPET.source, "gi_irradiance_filled"),
     );
     #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {

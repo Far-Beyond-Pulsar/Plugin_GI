@@ -195,18 +195,11 @@ fn reflect_traced_share(roughness: f32) -> f32 {
 // The probes' light along the dominant direction of the specular lobe of a
 // surface of normal `n` seen from `v`, at eye-relative `at`. The direction
 // leans toward the normal as the lobe widens (Lagarde and de Rousiers,
-// "Moving Frostbite to PBR"). Where the point is hidden from the probes around
-// it, their light without the visibility test stands in for the hidden part, as
-// for the diffuse light (`probes_at` in gi_resolve.wgsl), and not the open sky.
-// `a` then falls below 1 only toward the outer edge of the probes' grids, where
-// the sky does take over.
+// "Moving Frostbite to PBR"). A point hidden from the probes does not take the
+// open sky (`gi_irradiance_filled`).
 fn reflect_probes(at: vec3<f32>, v: vec3<f32>, n: vec3<f32>, roughness: f32) -> vec4<f32> {
     let dominant = normalize(mix(reflect(-v, n), n, roughness * roughness));
-    let seen = gi_irradiance(at, dominant);
-    if seen.w >= 1.0 { return seen; }
-    let open = gi_irradiance_with(at, dominant, false);
-    if open.w <= seen.w { return seen; }
-    return vec4<f32>(mix(open.rgb, seen.rgb, seen.w / open.w), open.w);
+    return gi_irradiance_filled(at, dominant);
 }
 
 // A reflection ray off surface `s` at frame point `x` seen from `v`, started
