@@ -650,7 +650,7 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
     radiance_cache_entries[slot].direct = array<f32, 3>(d.v.x, d.v.y, d.v.z);
     radiance_cache_entries[slot].indirect = array<f32, 3>(n.v.x, n.v.y, n.v.z);
     radiance_cache_entries[slot].bounced = array<f32, 3>(b.x, b.y, b.z);
-    radiance_cache_entries[slot].bounced_history = nb;
+    radiance_cache_entries[slot].bounced_history = (radiance_cache_entries[slot].bounced_history & 0xffff0000u) | nb;
     radiance_cache_entries[slot].clear = array<u32, 4>(
         pack2x16float(vec2<f32>(kept[0], kept[1])),
         pack2x16float(vec2<f32>(kept[2], kept[3])),
