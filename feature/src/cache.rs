@@ -61,10 +61,23 @@
 //!     false alarm once in 16,000 updates (a part fills its longest history
 //!     unrestarted 996 times in 1000); and by [`FLOOR`] (1%) of the slow mean,
 //!     for parts with no noise at all;
-//!   - after [`DETECT`] updates (twice the fast mean's length).
+//!   - after [`DETECT`] updates (twice the fast mean's length);
+//!   - or a middle mean ([`MIDDLE`] updates, the least history) and the slow
+//!     one apart by [`LAG_MIDDLE`], the same 4 standard deviations. A part
+//!     whose update deviates by more than half its mean (half its samples
+//!     shadowed) cannot get 1.74 deviations from its slow mean even in the
+//!     dark: it forgot a light at `1 - 1/64` an update of 21 frames, and a
+//!     room kept an eighth of a lamp's bounced light ten seconds after it
+//!     went out. The middle mean judges parts to 1.2 of their mean.
 //!
 //!   A light switched off restarts the parts it lit within a few updates
 //!   (their luminance falls and is not clamped from below).
+//! - Doubt ([`DOUBT`]): a part whose means are 2.5 of those 4 standard
+//!   deviations apart takes its next update now, not at its refresh, until
+//!   it restarts or its means meet again: the dozen updates a noisy part
+//!   needs to be sure take a dozen frames, not 250. It decides when a cell
+//!   is sampled, never what a sample weighs, so the means keep. In a scene
+//!   that does not change either mean raises it one update in 80.
 //! - Clear distances ([`CLEAR_GROWTH`]): each cell keeps, along 8 ways over
 //!   its surface, how far its low rays (below 45 degrees) found nothing in
 //!   the way; a way whose ray an update meets nothing nearer grows by
@@ -148,6 +161,14 @@ pub const CLAMP: f32 = 3.0;
 pub const LAG: f32 = 1.74;
 /// ... and at least this share of the slow mean apart.
 pub const FLOOR: f32 = 0.01;
+/// Updates the change test's middle mean holds (module docs).
+pub const MIDDLE: u32 = HISTORY_MIN;
+/// The change test's middle and slow means this many deviations apart restart
+/// the part too (module docs).
+pub const LAG_MIDDLE: f32 = 0.61;
+/// The share of either distance at which a part's next update comes now
+/// (module docs): 2.5 standard deviations of the 4.
+pub const DOUBT: f32 = 0.625;
 /// Updates of history before the change test runs.
 pub const DETECT: u32 = 8;
 /// Frames unused before a cell goes.
@@ -757,6 +778,9 @@ mod tests {
             ),
             ("CACHE_CLAMP", format!("{CLAMP:.1}")),
             ("CACHE_LAG", format!("{LAG:.2}")),
+            ("CACHE_MIDDLE", format!("{MIDDLE}u")),
+            ("CACHE_LAG_MIDDLE", format!("{LAG_MIDDLE:.2}")),
+            ("CACHE_DOUBT", format!("{DOUBT}")),
             ("CACHE_FLOOR", format!("{FLOOR:.2}")),
             ("CACHE_FAST", format!("{FAST}u")),
             ("CACHE_DETECT", format!("{DETECT}u")),
@@ -781,16 +805,19 @@ mod tests {
     #[test]
     fn the_constants_follow_from_their_derivations() {
         // The change test: 4 standard deviations of the difference of the
-        // fast and the slow mean (the slow one over the longest history), in
+        // fast (the middle) and the slow mean (the slow one over the longest history), in
         // mean absolute deviations (0.798 of a standard deviation): a false
         // alarm one update in 16,000, so a part fills its longest history
         // (64 updates) unrestarted 996 times in 1000.
-        let (a, b) = (1.0 / FAST as f32, 1.0 / HISTORY_MAX as f32);
-        let variance = a / (2.0 - a) + b / (2.0 - b) - 2.0 * a * b / (a + b - a * b);
-        assert!(
-            (4.0 * variance.sqrt() / 0.798 - LAG).abs() < 0.03,
-            "{variance}"
-        );
+        for (updates, lag) in [(FAST, LAG), (MIDDLE, LAG_MIDDLE)] {
+            let (a, b) = (1.0 / updates as f32, 1.0 / HISTORY_MAX as f32);
+            let variance = a / (2.0 - a) + b / (2.0 - b) - 2.0 * a * b / (a + b - a * b);
+            assert!(
+                (4.0 * variance.sqrt() / 0.798 - lag).abs() < 0.03,
+                "{updates}: {variance}"
+            );
+        }
+        assert_eq!(DOUBT, 2.5 / 4.0);
         assert_eq!(DETECT, 2 * FAST);
         // A ray's share of the hemisphere over twice the least history.
         let spread = (2.0 * std::f32::consts::PI / (RAYS_PER_CELL * 2 * HISTORY_MIN) as f32).sqrt();
@@ -817,11 +844,11 @@ mod tests {
         // each, within a finest probe's period.
         let at_load = (1u32 << DEFAULT_SLOTS_LOG2) / 2 * RAYS_PER_CELL / probe_period();
         assert_eq!(DEFAULT_RAYS, at_load.next_power_of_two(), "{at_load}");
-        // Default memory: about 162 bytes a slot, 40.5 MiB.
+        // Default memory: about 170 bytes a slot, 42.5 MiB.
         let slots = 1u64 << 18;
         assert_eq!(
             CacheConfig::default().bytes(),
-            (slots + 1 + slots / 4) * 8 + slots * 152 + 8 + 8192 * 4
+            (slots + 1 + slots / 4) * 8 + slots * 160 + 8 + 8192 * 4
         );
         assert_eq!(CacheConfig::default().slots % BUCKET, 0);
     }
