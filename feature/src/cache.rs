@@ -275,12 +275,20 @@ impl CacheConfig {
         self.cell_angle as f32 * 1e-3
     }
 
+    /// The most cells a frame's walk goes over: the cells kept and the new
+    /// ones queued.
+    fn walk_cells(&self) -> u64 {
+        u64::from(self.slots) + u64::from(self.slots / radiance_cache::QUEUE_SHARE)
+    }
+
     /// Bytes the cache holds: its slots and the new cells' queue, entries
-    /// and lives, the cells in use (two halves), the cells lit.
+    /// and lives, the cells in use (two halves), the walk's bins, the cells
+    /// lit.
     pub fn bytes(&self) -> u64 {
         radiance_cache::slot_rows(self.slots) * RadianceCacheSlot::BYTES
             + u64::from(self.slots) * (RadianceCacheEntry::BYTES + LIFE_BYTES + 8)
             + 8
+            + self.walk_cells() * 4
             + u64::from(self.cells()) * 4
     }
 }
@@ -342,6 +350,8 @@ struct State {
     cells: wgpu::Buffer,
     /// The walks' and the rays' indirect dispatches.
     args: wgpu::Buffer,
+    /// What the scan found of each cell of the walk, for the selection.
+    bins: wgpu::Buffer,
 }
 
 impl State {
@@ -386,6 +396,12 @@ impl State {
                 8 * 4,
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
             ),
+            bins: buffer(
+                device,
+                "radiance cache walk bins",
+                config.walk_cells() * 4,
+                wgpu::BufferUsages::STORAGE,
+            ),
         }
     }
 }
@@ -411,7 +427,7 @@ pub struct RadianceCache {
 }
 
 impl RadianceCache {
-    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 12] {
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 13] {
         [
             uniform(0, RadianceCacheFrame::BYTES),
             storage(1, false),
@@ -425,6 +441,7 @@ impl RadianceCache {
             storage(9, false),
             storage(10, false),
             storage(11, false),
+            storage(17, false),
         ]
     }
 
@@ -562,6 +579,7 @@ impl RenderPass for RadianceCache {
                     entry(9, header),
                     entry(10, &self.stats),
                     entry(11, &s.cells),
+                    entry(17, &s.bins),
                 ],
             },
         );
@@ -856,11 +874,11 @@ mod tests {
         // each, within a finest probe's period.
         let at_load = (1u32 << DEFAULT_SLOTS_LOG2) / 2 * RAYS_PER_CELL / probe_period();
         assert_eq!(DEFAULT_RAYS, at_load.next_power_of_two(), "{at_load}");
-        // Default memory: about 170 bytes a slot, 42.5 MiB.
+        // Default memory: about 175 bytes a slot, 43.8 MiB.
         let slots = 1u64 << 18;
         assert_eq!(
             CacheConfig::default().bytes(),
-            (slots + 1 + slots / 4) * 8 + slots * 160 + 8 + 8192 * 4
+            (slots + 1 + slots / 4) * 8 + slots * 160 + 8 + (slots + slots / 4) * 4 + 8192 * 4
         );
         assert_eq!(CacheConfig::default().slots % BUCKET, 0);
     }

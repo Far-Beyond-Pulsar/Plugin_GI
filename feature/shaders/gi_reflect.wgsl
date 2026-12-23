@@ -157,6 +157,9 @@ struct ReflectPath {
 @group(0) @binding(40) var<storage, read_write> shadow_header: array<atomic<u32>, 4>;
 @group(0) @binding(41) var<storage, read> shadow_answers: array<SceneHit>;
 @group(0) @binding(42) var<storage, read_write> hit_head: array<atomic<u32>>;
+// `light_header` as `reflect_shadow` reads it: the buffer is that dispatch's
+// arguments too, which no shader may hold for writing.
+@group(0) @binding(43) var<storage, read> lights_asked: array<u32, 4>;
 
 // The share of the screen, from its border, over which a hit goes from its
 // own lighting to the screen's colour, so nothing switches at the edge.
@@ -282,11 +285,12 @@ fn reflect_light_header() {
     atomicStore(&light_header[2], groups.z);
 }
 
+// A thread a light query, dispatched by the batch's own header.
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn reflect_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     if li == 0u { atomicStore(&w_rows, 0u); }
     workgroupBarrier();
-    let count = min(atomicLoad(&light_header[3]), arrayLength(&hit_light));
+    let count = min(lights_asked[3], arrayLength(&hit_light));
     let i = ray_stream_row(id);
     var empty_surface: SceneSurface;
     var oh = ReflectOwnHit(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<u32>(0u), empty_surface);

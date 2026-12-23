@@ -753,14 +753,23 @@ fn block_reach(footprint: f32) -> f32 {
 // The hit's own glow counts where the gather's sample holds it: with the
 // lights sampled at the pixels it does not, and an emitter that brightened
 // would leave its rise in the sample on top of the direct light's.
+// `gather_hits` has the same light from the read it lights its hit with
+// (`GiHitLight::whole`), so both take a leaf for one by the same test.
 fn cache_luminance(point: vec3<f32>, side: vec3<f32>, footprint: f32, surface: SceneSurface, space: u32, dir: vec3<f32>) -> f32 {
     let face = scene_surface_face(surface);
     let s = bsdf_facing(scene_surface_unpack(surface), face, -dir);
-    let c = radiance_cache_read(point, side, space, footprint, any(surface_transmission(s) > vec3<f32>(0.0)));
+    let cos_o = max(dot(s.normal, -dir), 0.0);
+    let c = radiance_cache_read(point, side, space, footprint, any(bsdf_through_reflectance(s, cos_o) > vec3<f32>(0.0)));
     if !c.found { return 0.0; }
-    let refl = bsdf_directional_albedo(s, max(dot(s.normal, -dir), 0.0));
-    let glow = select(s.emissive, vec3<f32>(0.0), (gather.info.z & GATHER_PIXELS_SAMPLED) != 0u);
-    return luminance(refl * (c.direct + c.indirect) / PI + glow);
+    let refl = bsdf_directional_albedo(s, cos_o);
+    return compared_luminance(refl * (c.direct + c.indirect) / PI, s.emissive);
+}
+
+// What a re-trace compares of a hit that reflects `reflected` of the cache's
+// light and emits `emitted`.
+fn compared_luminance(reflected: vec3<f32>, emitted: vec3<f32>) -> f32 {
+    let glow = select(emitted, vec3<f32>(0.0), (gather.info.z & GATHER_PIXELS_SAMPLED) != 0u);
+    return luminance(reflected + glow);
 }
 
 // What a ray of row `row` met: the hit's point, the normal of the side the
@@ -847,7 +856,13 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
                 );
                 want_pdf = true;
             }
-            light.cache_y = cache_luminance(m.point, m.normal, footprint, surface, space, ray.dir);
+            if lit.miss == RADIANCE_CACHE_MISS_NONE {
+                light.cache_y = compared_luminance(lit.whole, lit.emitted);
+            } else if lit.miss == RADIANCE_CACHE_MISS_ABSENT {
+                // Its claim was turned away: a read alone may still find a
+                // finer cell, as the re-trace's will.
+                light.cache_y = cache_luminance(m.point, m.normal, footprint, surface, space, ray.dir);
+            }
             // Its direct light: `k` light-tree candidates evaluated by weighted
             // RIS (1 shadow ray), two-sided where light passes through it.
             let s = bsdf_facing(scene_surface_unpack(surface), scene_surface_face(surface), -ray.dir);

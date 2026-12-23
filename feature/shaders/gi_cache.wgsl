@@ -65,6 +65,9 @@
 // cell's clear distances).
 @group(0) @binding(16) var<storage, read> ray_surfaces: array<SceneSurface>;
 
+// A word a cell of the walk, `cache_scan` to `cache_select` (`walk_word`).
+@group(0) @binding(17) var<storage, read_write> cache_bins: array<u32>;
+
 // Cells lit a frame at most (the ray budget over CACHE_RAYS).
 override CACHE_CELLS: u32 = 8192u;
 // Frames between two updates of a settled cell at least
@@ -269,6 +272,13 @@ fn need_bin(s: u32, life: CacheLife) -> u32 {
     return NEED_CONVERGING - u32(clamp(held / CACHE_SETTLED * 8.0, 0.0, 7.0));
 }
 
+// What `cache_scan` found of a cell, for `cache_select`: nothing between the
+// two changes a cell's life or its use, so the bins are worked out once. The
+// bin of its used age, its need above it (0 for a cell that goes by age).
+fn walk_word(used: u32, need: u32) -> u32 {
+    return used | (need << 8u);
+}
+
 // The walk's cells: the current half's, then the queue's.
 fn cache_cell(i: u32) -> u32 {
     let kept = atomicLoad(&cache_plan[PLAN_KEPT_BEFORE]);
@@ -308,14 +318,17 @@ fn cache_scan(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invoc
     var s = RADIANCE_CACHE_NONE;
     if id.x < atomicLoad(&cache_plan[PLAN_ITEMS]) { s = cache_cell(id.x); }
     if s != RADIANCE_CACHE_NONE {
-        let used = used_bin(s, cache_life[s]);
+        let life = cache_life[s];
+        let used = used_bin(s, life);
+        var need = 0u;
         atomicAdd(&w_bins[32u + used], 1u);
         // A cell that goes by age is not lit.
         if used < CACHE_EVICT_BIN {
-            let need = need_bin(s, cache_life[s]);
+            need = need_bin(s, life);
             atomicAdd(&w_bins[need], 1u);
-            if need == 0u || (need == NEED_REFRESH && life_settled(cache_life[s])) { atomicAdd(&w_count[0], 1u); }
+            if need == 0u || (need == NEED_REFRESH && life_settled(life)) { atomicAdd(&w_count[0], 1u); }
         }
+        cache_bins[id.x] = walk_word(used, need);
     }
     workgroupBarrier();
     let here = atomicLoad(&w_bins[li]);
@@ -411,7 +424,8 @@ fn cache_select(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
     var kind = 0u;
     var keep = false;
     if s != RADIANCE_CACHE_NONE {
-        let used = used_bin(s, cache_life[s]);
+        let word = cache_bins[id.x];
+        let used = word & 0xffu;
         var goes = used >= atomicLoad(&cache_plan[PLAN_EVICT]);
         if !goes && used == atomicLoad(&cache_plan[PLAN_EVICT_PART]) {
             goes = atomicAdd(&cache_plan[PLAN_EVICT_TAKEN], 1u) < atomicLoad(&cache_plan[PLAN_EVICT_SHARE]);
@@ -421,7 +435,7 @@ fn cache_select(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
             cache_life[s] = LIFE_NONE;
         } else {
             keep = true;
-            let bin = need_bin(s, cache_life[s]);
+            let bin = word >> 8u;
             if bin > 0u { kind = select(select(0u, 2u, bin == take), 1u, bin > take); }
         }
     }

@@ -43,7 +43,7 @@ use helio_frame_api::rays::radiance_cache;
 use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, SurfaceDetail};
 
 use crate::gather::{
-    depth_texture, dispatch, gbuffer, layout, storage_texture, stream_rows, view_entry, AnswerWord,
+    depth_texture, dispatch, gbuffer, layout, storage_texture, view_entry, AnswerWord,
     GBuffer, HitLighting, SNIPPETS,
 };
 use crate::{buffer, compute, entry, storage, texture, uniform};
@@ -1065,13 +1065,13 @@ impl GiReflectShadowPass {
     ) -> Self {
         let entries = [
             uniform(0, FRAME_BYTES),
-            storage(33, false),
             storage(35, true),
             storage(36, false),
             storage(37, false),
             storage(38, false),
             storage(40, false),
             storage(42, false),
+            storage(43, true),
         ];
         let layout = layout(device, "GI reflect shadow", &entries);
         let mod_wgsl = module(device);
@@ -1160,25 +1160,35 @@ impl RenderPass for GiReflectShadowPass {
                 layout: &self.layout,
                 entries: &[
                     entry(0, frame),
-                    entry(33, light_header),
                     entry(35, samples),
                     entry(36, hit_light),
                     entry(37, &buffers.rays),
                     entry(38, &buffers.hits),
                     entry(40, &buffers.header),
                     entry(42, hit_head),
+                    entry(43, light_header),
                 ],
             },
         );
+        let light_header = light_header.clone();
         let mut cmds = ctx.graphics_cmds();
         cmds.clear_buffer(&buffers.header, 0, None);
-        dispatch(
-            ctx,
-            &mut cmds,
-            "GI reflections: shadow",
-            &group,
-            &[(&self.shadow, stream_rows(n)), (&self.header, [1, 1])],
-        );
+        // Over the lights the hits asked for (`reflect_light_header`), which
+        // are far fewer than the rows there could be.
+        const SCOPE: &str = "GI reflections: shadow";
+        ctx.begin_gpu_scope(&mut cmds, SCOPE);
+        {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(SCOPE),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, Some(&group), &[]);
+            pass.set_pipeline(&self.shadow);
+            pass.dispatch_workgroups_indirect(&light_header, 0);
+            pass.set_pipeline(&self.header);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        ctx.end_gpu_scope(&mut cmds, SCOPE);
         Ok(())
     }
 
