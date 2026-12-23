@@ -139,7 +139,7 @@ fn gi_hit_light(at: vec3<f32>, dir: vec3<f32>, footprint: f32, surface: SceneSur
     let side = select(face, -face, dot(face, dir) > 0.0);
     let cos_o = max(dot(s.normal, -dir), 0.0);
     let refl = select(bsdf_directional_albedo(s, cos_o), bsdf_diffuse_reflectance(s, cos_o), specular_apart);
-    let through = surface_transmission(s);
+    let through = bsdf_through_reflectance(s, cos_o);
     let dark = all(refl == vec3<f32>(0.0));
     // A side that reflects nothing diffusely claims no cell for it (a metal
     // in a reflection).
@@ -211,10 +211,19 @@ fn gi_hit_direct_with(surface: SceneSurface, dir: vec3<f32>, sample: LightSample
             refl += (1.0 - traced_spec_share) * max(bsdf_specular_reflectance(cos_o, s.roughness * s.roughness, s.specular_f0), vec3<f32>(0.0));
         }
         d.light += refl * radiance * cosine / PI;
+        // A directional share wraps past the leaf's edge: the part of it that
+        // light in front gives, where the far side is the reader's to light
+        // (the cache's far side has it in `bsdf_through_reflectance`).
+        if (sides & GI_SIDE_FAR) != 0u && surface_transmission_directional(s) > 0.0 {
+            let lobe = bsdf_through_light(s, -dir, towards, cosine);
+            d.light += bsdf_prepare(s, -dir).through * lobe / PI * radiance;
+        }
         d.side = near_face;
     } else if any(through > vec3<f32>(0.0)) && cosine < 0.0 && (sides & GI_SIDE_FAR) != 0u {
-        // The frame BSDF's lobe through a thin two-sided surface.
-        d.light = bsdf_eval(s, s.normal, towards) * radiance;
+        // The frame BSDF's lobe through a thin two-sided surface: an even
+        // glow is the same from everywhere, a directional share is not.
+        let wo = select(s.normal, -dir, surface_transmission_directional(s) > 0.0);
+        d.light = bsdf_eval(s, wo, towards) * radiance;
         d.side = -near_face;
     }
     d.lit = any(d.light > vec3<f32>(0.0));
