@@ -817,11 +817,11 @@ mod tests {
         // each, within a finest probe's period.
         let at_load = (1u32 << DEFAULT_SLOTS_LOG2) / 2 * RAYS_PER_CELL / probe_period();
         assert_eq!(DEFAULT_RAYS, at_load.next_power_of_two(), "{at_load}");
-        // Default memory: about 162 bytes a slot, 40.5 MiB.
+        // Default memory: about 170 bytes a slot, 42.5 MiB.
         let slots = 1u64 << 18;
         assert_eq!(
             CacheConfig::default().bytes(),
-            (slots + 1 + slots / 4) * 8 + slots * 152 + 8 + 8192 * 4
+            (slots + 1 + slots / 4) * 8 + slots * 160 + 8 + 8192 * 4
         );
         assert_eq!(CacheConfig::default().slots % BUCKET, 0);
     }
