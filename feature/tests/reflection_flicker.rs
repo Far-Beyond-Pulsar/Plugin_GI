@@ -365,22 +365,32 @@ fn moving(roughness: f32, screen_hits: bool, turn: f32) -> Option<(f32, f32)> {
     Some((error, shimmer))
 }
 
-#[test]
-fn moving_reflections_of_a_small_bright_lamp_stay_close_to_still_ones() {
+/// The reflections of a small bright lamp while the view turns stay close to
+/// the still ones, at `roughness`.
+fn turning(roughness: f32) {
     // No turn: the measure's floor. 0.3 degrees a frame moves the image by
     // under a pixel.
-    for roughness in [0.1, 0.3] {
-        for turn in [0.0, 0.3] {
-            let Some((error, _)) = moving(roughness, true, turn) else {
-                return;
-            };
-            // 0.25 measured at roughness 0.1 turning, 0.11 at 0.3.
-            assert!(
-                error < 0.35,
-                "roughness {roughness}, {turn} degrees a frame: moving reflections are {error} of their mean from still ones"
-            );
-        }
+    for turn in [0.0, 0.3] {
+        let Some((error, _)) = moving(roughness, true, turn) else {
+            return;
+        };
+        // 0.22 measured at roughness 0.1 turning, 0.19 at 0.3 (0.06 and 0.09
+        // in a still view).
+        assert!(
+            error < 0.35,
+            "roughness {roughness}, {turn} degrees a frame: moving reflections are {error} of their mean from still ones"
+        );
     }
+}
+
+#[test]
+fn moving_smooth_reflections_of_a_small_bright_lamp_stay_close_to_still_ones() {
+    turning(0.1);
+}
+
+#[test]
+fn moving_glossy_reflections_of_a_small_bright_lamp_stay_close_to_still_ones() {
+    turning(0.3);
 }
 
 /// The blur is what the bounds trade: at roughness 0.3 a history blurred by
