@@ -892,7 +892,8 @@ fn the_resolve_reads_the_probes_at_pixels() {
     drop(cmds);
     gpu.queue.submit([encoder.finish()]);
     let words = common::read(&gpu.device, &gpu.queue, resolve.irradiance().unwrap());
-    for (p, w) in words.chunks(2).enumerate() {
+    // The first half: the fronts (no surface flags here, so no backs).
+    for (p, w) in words[..words.len() / 2].chunks(2).enumerate() {
         let (rg, ba) = (common::half2(w[0]), common::half2(w[1]));
         let e = Vec3::new(rg[0], rg[1], ba[0]);
         assert!(
