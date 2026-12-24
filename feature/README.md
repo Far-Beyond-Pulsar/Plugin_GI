@@ -431,8 +431,11 @@ resolve the probes). Frame contracts only (`gather.rs`, `gi_gather.wgsl`):
    (`denoise_irradiance_with_prior`: the two weighted by the samples each
    is worth, the probes the deficit below `denoise::SETTLED_SAMPLES` times
    how much they hold the pixel; a settled pixel is the denoiser's alone),
-   times its near-field factor, into `INDIRECT_DIFFUSE` in its encoding;
-   the probes' where the gather has no light yet or a remap put the pixel
+   times its near-field factor, into `INDIRECT_DIFFUSE` in its encoding.
+   The gather's rays have met the near occluders and the probes have not,
+   so the probes' share takes the near field's whole visibility and the
+   gather's only the part its block's mean leaves. It is
+   the probes' alone where the gather has no light yet or a remap put the pixel
    in another space. View 37 (`GI Near Field`) shows the factor. The prior
    is applied here, after the denoiser, never in its history. Without it a
    pixel whose history a turn, a disocclusion or sub-pixel leaves under the
