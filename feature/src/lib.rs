@@ -798,7 +798,7 @@ pub struct GiResolvePass {
     view: wgpu::Buffer,
     no_remaps: wgpu::Buffer,
     debug_mode: u32,
-    view_written: Option<(u32, bool)>,
+    view_written: Option<(u32, bool, bool)>,
     /// What it binds for the radiance cache where none is published.
     no_cache: radiance_cache::StandIn,
     /// Its bind group, kept while it binds the same targets.
