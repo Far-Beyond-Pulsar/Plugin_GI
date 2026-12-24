@@ -125,7 +125,8 @@ fn load_model(
                     .to_scale_rotation_translation()
                     .0
                     .max_element(),
-        );
+        )
+        .expect("the model's object");
     }
     Arc::new(RwLock::new(store))
 }
