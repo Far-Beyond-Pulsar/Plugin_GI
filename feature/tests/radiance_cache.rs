@@ -377,18 +377,27 @@ fn a_lit_box_converges_to_its_radiosity_solution() {
     let Some(mut h) = harness(setup, vec![room]) else {
         return;
     };
-    // The four reads seat their cells first (a cell's point, and its direct
-    // light, are its first mark's), then the camera's marks join them.
+    // The four reads seat their cells first, then the camera's marks join them.
+    // A cell's direct light is taken where the frame's first mark of it stands:
+    // the camera's leave the four reads' cells to them, or it would be the
+    // light at either's point, as the GPU orders them.
     h.read_cache(b.queries.clone(), true);
-    h.frames(2);
-    h.read_cache(
-        [
-            b.queries.clone(),
-            walls(b.lo, b.hi, 0.125, space_of_slot(0)),
-        ]
-        .concat(),
-        true,
-    );
+    let (_, seated) = until(&mut h, "the four cells are seated", |r| {
+        r.iter().all(|r| r.level.is_some())
+    });
+    let sizes: Vec<f64> = seated
+        .iter()
+        .map(|r| f64::from(cell_size(r.level.unwrap())))
+        .collect();
+    let mut marks = walls(b.lo, b.hi, 0.125, space_of_slot(0));
+    marks.retain(|m| {
+        !b.queries.iter().zip(&sizes).any(|(q, size)| {
+            let across = DVec3::ONE - q.normal.as_dvec3().abs();
+            let cell = |p: DVec3| (p / *size).floor() * across;
+            m.normal == q.normal && cell(m.world) == cell(q.world)
+        })
+    });
+    h.read_cache([b.queries.clone(), marks].concat(), true);
     let (frames, _) = settle_first(&mut h, "the box's cells settle", b.queries.len());
     let reads = mean_reads(&mut h, 128);
     let truth = box_indirect(
