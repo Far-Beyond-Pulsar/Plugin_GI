@@ -91,7 +91,12 @@ fn load_model(
         .materials
         .iter()
         .map(|material| {
-            let (row, data) = material.rows(|texture| Some(slots[texture]));
+            let (mut row, data) = material.rows(|texture| Some(slots[texture]));
+            // A blended material (Sponza's dirt over its walls) is the
+            // transparent drawer's; without this bit it is drawn solid.
+            if row.flags & helio_mats::FLAG_ALPHA_BLEND != 0 {
+                row.flags |= helio_mats::FLAG_TRANSPARENT_ONLY;
+            }
             let (row, data) = helio_mats::host_rows::material_rows(row, &data);
             let entity = world.spawn();
             world.insert(entity, row);
