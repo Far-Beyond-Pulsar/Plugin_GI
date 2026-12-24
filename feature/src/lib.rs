@@ -49,6 +49,7 @@ use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, Surfa
 use helio_frame_api::sampling::HASH_SNIPPET;
 use std::collections::VecDeque;
 
+mod air;
 pub mod cache;
 mod feature;
 pub mod gather;
@@ -56,6 +57,7 @@ mod integrate;
 mod light;
 pub mod reflections;
 pub mod settings;
+pub use air::{GiAirPass, GI_AIR};
 pub use cache::{CacheConfig, RadianceCache, RadianceCacheFold};
 pub use feature::GiFeature;
 pub use gather::{
@@ -1566,6 +1568,14 @@ mod shader_tests {
             helio_core::shader::verify_entry_layout(&light_src, entry, &[(0, &shadow_entries)])
                 .unwrap_or_else(|e| panic!("gi_shadow::{entry}: {e}"));
         }
+
+        let air_src = helio_core::shader::resolve_with(
+            include_str!("../shaders/gi_air.wgsl"),
+            &air::SNIPPETS,
+        );
+        let air_entries = GiAirPass::layout_entries();
+        helio_core::shader::verify_entry_layout(&air_src, "gi_air", &[(0, &air_entries)])
+            .unwrap_or_else(|e| panic!("gi_air: {e}"));
 
         let resolve_src = helio_core::shader::resolve_with(
             include_str!("../shaders/gi_resolve.wgsl"),
