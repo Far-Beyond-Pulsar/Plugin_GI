@@ -20,8 +20,8 @@ const EVERY_WAY: vec3<f32> = vec3<f32>(0.0);
 // The light of the probes nearest to `p`, whether they see it or not (a: 1, or
 // less toward the clipmap's outer edge; 0 where no probe is near). A level
 // whose probes around `p` are all dropped (they lie in the ground, or on a
-// floor at their own height) is asked again a spacing to each side, before the
-// next one: a coarser level's probes may lie past the roof.
+// floor at their own height) answers by the next probe out to each side of
+// them, before the next level does: a coarser level's may lie past the roof.
 fn nearest_light(p: vec3<f32>) -> vec4<f32> {
     var sum = vec4<f32>(0.0);
     var left = 1.0;
@@ -30,12 +30,18 @@ fn nearest_light(p: vec3<f32>) -> vec4<f32> {
         if share <= 0.0 { continue; }
         var here = gi_level_irradiance_with(level, p, EVERY_WAY, false);
         if !here.covered {
+            let grid = frame_gi.levels[level].origin;
+            let local = (p - grid.xyz) / grid.w;
             var around = vec4<f32>(0.0);
             for (var k = 0u; k < 6u; k++) {
-                var aside = vec3<f32>(0.0);
-                aside[k >> 1u] = select(1.0, -1.0, (k & 1u) == 1u) * frame_gi.levels[level].origin.w;
-                let there = gi_level_irradiance_with(level, p + aside, EVERY_WAY, false);
-                if there.covered { around += vec4<f32>(there.irradiance.rgb, 1.0); }
+                // In the grid: a level's share ends a probe inside its edge.
+                var at = vec3<u32>(round(local));
+                let first = u32(local[k >> 1u]);
+                at[k >> 1u] = select(first + 2u, first - 1u, (k & 1u) == 1u);
+                let index = gi_probe_index(level, at);
+                let state = gi_probes[index * GI_PROBE_WORDS + GI_STATE_WORD];
+                if (state & GI_ACTIVE) == 0u || (state >> 8u) == 0u { continue; }
+                around += vec4<f32>(gi_probe_irradiance(index, EVERY_WAY), 1.0);
             }
             if around.a == 0.0 { continue; }
             here.irradiance = around / around.a;
