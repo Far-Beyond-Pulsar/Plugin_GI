@@ -28,9 +28,9 @@ const GI_ROW_WAITING: u32 = 0x40000000u;
 // words) holds in CACHE_PLAN_CELLS the cells listed this frame
 // (`cache_list`), of which the pipelines' CACHE_CELLS are lit.
 const CACHE_RAYS: u32 = 4u;
-const CACHE_PLAN_WORDS: u32 = 81u;
+const CACHE_PLAN_WORDS: u32 = 82u;
 const CACHE_PLAN_CELLS: u32 = 68u;
-const CACHE_PLAN_ROW: u32 = 80u;
+const CACHE_PLAN_ROW: u32 = 81u;
 
 // `gi_lists`: the probes that update this frame (GI_MAX_UPDATES at most,
 // `gi_select`), the probes to reset, the probes whose turn it is, and how

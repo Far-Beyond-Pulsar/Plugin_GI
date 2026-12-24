@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use glam::Vec3;
 use helio::{
-    Camera, RendererBuilder, RendererConfig, required_experimental_features,
-    required_wgpu_features, required_wgpu_limits,
+    required_experimental_features, required_wgpu_features, required_wgpu_limits, Camera,
+    RendererBuilder, RendererConfig,
 };
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_pass_denoise::RadianceDenoisePass;

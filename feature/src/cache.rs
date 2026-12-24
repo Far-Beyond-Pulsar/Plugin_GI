@@ -220,7 +220,7 @@ pub(crate) const CACHE_LIST: &str = "gi_cache_list";
 /// What GI's light pass leaves a cache ray for its cell's own direct light.
 pub(crate) const CELL_PENDING: &str = "gi_cell_pending";
 /// Words of `cache_plan`.
-const PLAN_WORDS: u64 = 81;
+const PLAN_WORDS: u64 = 82;
 /// Bytes of a `CacheLife`.
 const LIFE_BYTES: u64 = 48;
 
@@ -804,6 +804,24 @@ mod tests {
         let rays = GI_RAYS_SNIPPET.source;
         assert!(rays.contains(&format!("const CACHE_RAYS: u32 = {RAYS_PER_CELL}u;")));
         assert!(rays.contains(&format!("const CACHE_PLAN_WORDS: u32 = {PLAN_WORDS}u;")));
+    }
+
+    /// The plan's words after its histograms are named in two files.
+    #[test]
+    fn no_two_values_share_a_word_of_the_plan() {
+        let words = |source: &str, prefix: &str| -> Vec<u64> {
+            source
+                .lines()
+                .filter_map(|line| line.strip_prefix(&format!("const {prefix}")))
+                .filter_map(|line| line.split_once(": u32 = "))
+                .filter(|(name, _)| *name != "WORDS")
+                .map(|(_, value)| value.split_once('u').unwrap().0.parse().unwrap())
+                .collect()
+        };
+        let mut named = words(include_str!("../shaders/gi_cache.wgsl"), "PLAN_");
+        named.extend(words(GI_RAYS_SNIPPET.source, "CACHE_PLAN_"));
+        named.sort_unstable();
+        assert_eq!(named, (64..PLAN_WORDS).collect::<Vec<_>>());
     }
 
     #[test]
