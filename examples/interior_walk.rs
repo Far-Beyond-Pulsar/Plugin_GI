@@ -140,7 +140,7 @@ fn upload_texture(
     texture: &helio_mats::TextureUpload,
     normal: bool,
 ) -> u32 {
-    let srgb = texture.format.is_srgb();
+    let srgb = texture.format.has_srgb_suffix();
     let texels = match (normal, srgb) {
         (true, _) => TexelKind::Normal,
         (_, true) => TexelKind::Colour,
@@ -160,6 +160,7 @@ fn upload_texture(
         dimension: wgpu::TextureDimension::D2,
         format: texture.format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     };
     store
