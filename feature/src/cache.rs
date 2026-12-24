@@ -94,10 +94,19 @@
 //!   still uses goes; past half the slots the least recently used go too, keeping
 //!   buckets' room (a bucket of 16 at half load is full for 0.4% of keys),
 //!   down to those read in the last two frames if the cells in use need it:
-//!   a working set larger than the slots degrades by evicting the least
-//!   recently read, never by turning new keys away for good (a floor at 64
-//!   frames, past the probes' longest period, kept a full table full: on
+//!   a working set larger than the slots keeps its most read cells (claims,
+//!   below), and no new key is turned away for good (a floor at 64 frames, past the probes' longest period, kept a full table full: on
 //!   voxel_craft 45% of every reader's hits found no cell).
+//! - Claims (`claims_plan`): a frame's marks claim at most the cells lit in a
+//!   frame, and with the table at its load `min(load, budget) /`
+//!   [`HISTORY_MIN`] of them (512 by default), which keeps a cell for the
+//!   updates it needs to settle. Marks draw for it, so the cells hit most
+//!   come first; no hit list is kept. Without the bound, 44,000 new cells a
+//!   frame in a gorge full of leaves evicted as many, most before their first
+//!   light, and 3 of 131,072 were settled. Cells no reader marked for
+//!   [`STALE_AGE`] (32) frames, twice the longest a traced block waits for its
+//!   next ray, count as room: a camera that turns finds some. A cell never lit
+//!   is not evicted for the load.
 //! - The eye angle ([`CacheConfig::eye_angle`], a setting in
 //!   milliradians): a surface point's cell is about `a * d` wide at its
 //!   distance `d` from the eye. A cell is a prefilter of the light a diffuse
@@ -176,6 +185,8 @@ pub const EVICT_AGE: u32 = 128;
 /// Past half the slots, the least recently read cells go down to this age
 /// (frames since their last mark): never one marked this frame or the last.
 pub const RECENT_AGE: u32 = 2;
+/// Cells unused for this many frames are room for new ones (module docs).
+pub const STALE_AGE: u32 = 32;
 /// The default slots (log2) and ray budget (rays a frame).
 pub const DEFAULT_SLOTS_LOG2: u32 = 18;
 /// The eye angle that means the slots' own (module docs).
@@ -306,6 +317,7 @@ fn constants(
     let mut constants = stats.slot_constants(&[
         ("CACHE_STAT_CELLS", "radiance_cache.cells"),
         ("CACHE_STAT_NEW", "radiance_cache.new"),
+        ("CACHE_STAT_WANTED", "radiance_cache.wanted"),
         ("CACHE_STAT_EVICTED", "radiance_cache.evicted"),
         ("CACHE_STAT_LIT", "radiance_cache.lit"),
         ("CACHE_STAT_SETTLED", "radiance_cache.settled"),

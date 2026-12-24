@@ -1,0 +1,152 @@
+//! What the probes stand in for on a device (skipped without one). A reflection (`reflect_probes`): a
+//! point hidden from the probes takes their light without the visibility test, and only the outer edge
+//! of the grids is left to the sky. A ray's hit the cache has no light for yet (`gi_hit_probes`): their
+//! light as far as they hold it. Runs on a software adapter only: it never takes the machine's GPU.
+
+const COUNT: u64 = 10;
+
+const KERNEL: &str = r#"
+@group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
+
+// Stand-ins for the probes: `at.x` is how far they hold the point, `at.y` how
+// far they would without their visibility.
+fn gi_irradiance_with(at: vec3<f32>, n: vec3<f32>, visibility: bool) -> vec4<f32> {
+    if visibility { return vec4<f32>(select(vec3<f32>(0.0), vec3<f32>(1.0), at.x > 0.0), at.x); }
+    return vec4<f32>(select(vec3<f32>(0.0), vec3<f32>(3.0), at.y > 0.0), at.y);
+}
+fn gi_irradiance(at: vec3<f32>, n: vec3<f32>) -> vec4<f32> { return gi_irradiance_with(at, n, true); }
+
+@compute @workgroup_size(1)
+fn main() {
+    let z = vec3<f32>(0.0, 0.0, 1.0);
+    out[0] = reflect_probes(vec3<f32>(1.0, 1.0, 0.0), z, z, 0.5);
+    out[1] = reflect_probes(vec3<f32>(0.0, 1.0, 0.0), z, z, 0.5);
+    out[2] = reflect_probes(vec3<f32>(0.25, 0.5, 0.0), z, z, 0.5);
+    out[3] = reflect_probes(vec3<f32>(0.0, 0.0, 0.0), z, z, 0.5);
+    let probes = vec4<f32>(3.0, 2.0, 1.0, 0.5);
+    out[4] = reflect_layer(probes, vec3<f32>(9.0), 0.0);
+    out[5] = reflect_layer(probes, vec3<f32>(1.0, 4.0, 5.0), 0.5);
+    out[6] = reflect_layer(vec4<f32>(0.0), vec3<f32>(1.0, 4.0, 5.0), 1.0);
+    out[7] = vec4<f32>(gi_hit_probes(vec3<f32>(1.0, 1.0, 0.0), z), 0.0);
+    out[8] = vec4<f32>(gi_hit_probes(vec3<f32>(0.01, 1.0, 0.0), z), 0.0);
+    out[9] = vec4<f32>(gi_hit_probes(vec3<f32>(0.0, 1.0, 0.0), z), 0.0);
+}
+"#;
+
+fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    pollster::block_on(async {
+        let instance = wgpu::Instance::default();
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: true,
+                compatible_surface: None,
+                ..Default::default()
+            })
+            .await
+            .ok()?;
+        adapter.request_device(&Default::default()).await.ok()
+    })
+}
+
+/// The WGSL function `name` as the pass has it.
+fn function(source: &str, name: &str) -> String {
+    let source = source.replace("\r\n", "\n");
+    let from = source
+        .find(&format!("fn {name}("))
+        .expect("the pass has the function");
+    let to = source[from..].find("\n}\n").expect("it ends") + from + 3;
+    source[from..to].to_string()
+}
+
+#[test]
+fn a_point_hidden_from_the_probes_takes_neither_the_open_sky_nor_the_survivors_light_in_full() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no software adapter: skipped");
+        return;
+    };
+    let source = format!(
+        "{KERNEL}\n{}\n{}\n{}\n{}",
+        function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_probes"),
+        function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_layer"),
+        function(
+            helio_gi_api::GI_SAMPLE_SNIPPET.source,
+            "gi_irradiance_filled"
+        ),
+        function(include_str!("../shaders/gi_hit.wgsl"), "gi_hit_probes"),
+    );
+    #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let size = COUNT * 16;
+    let out = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let read = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: out.as_entire_binding(),
+        }],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
+    queue.submit([encoder.finish()]);
+    read.slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let mapped = read.slice(..).get_mapped_range().expect("mapped");
+    let v: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+    assert_eq!(v[0], [1.0, 1.0, 1.0, 1.0], "held: the probes' light");
+    assert_eq!(
+        v[1],
+        [3.0, 3.0, 3.0, 1.0],
+        "hidden: their light without the visibility test"
+    );
+    assert_eq!(
+        v[2],
+        [2.0, 2.0, 2.0, 0.5],
+        "half hidden at the grids' edge: a mix, and the sky for the rest"
+    );
+    assert_eq!(v[3], [0.0; 4], "outside the grids: the sky's");
+    assert_eq!(v[4], [3.0, 2.0, 1.0, 0.5], "no traced light: the probes'");
+    assert_eq!(v[5], [2.0, 3.0, 3.0, 0.75], "between the two: their mix");
+    assert_eq!(
+        v[6],
+        [1.0, 4.0, 5.0, 1.0],
+        "traced light alone: the probes, not read, leave no trace"
+    );
+    assert_eq!(v[7], [1.0, 1.0, 1.0, 0.0], "a held hit: the probes' light");
+    assert_eq!(
+        v[8],
+        [0.01, 0.01, 0.01, 0.0],
+        "a hit nearly hidden: little of the few survivors' light"
+    );
+    assert_eq!(v[9], [0.0; 4], "a hidden hit: none");
+}

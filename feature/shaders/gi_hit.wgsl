@@ -31,6 +31,9 @@ fn gi_sky_radiance(from_camera: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
 //   yet (the probes take in what their rays meet, never the lights' own
 //   light: DDGI's recursion), `waiting` where it is held without a value (a
 //   scene starting, the eye somewhere new);
+//   as far as they hold the hit: one hidden from all but a tenth of the probes
+//   about it (GI_LEVEL_MIN_VISIBLE) takes that much less, not the few
+//   survivors' light in full;
 // - none where every cell that could answer holds its light past an
 //   occluder (`radiance_cache_miss_stays`): the probes
 //   cannot tell an occluder's two sides apart (they see the point from both
@@ -55,17 +58,25 @@ struct GiHitCell {
     claimed: bool,
 }
 
+// The probes' irradiance / pi at eye-relative hit `at` with normal `n`, as far
+// as they hold it.
+fn gi_hit_probes(at: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let held = gi_irradiance(at, n);
+    return held.rgb * held.a;
+}
+
 // The cache at eye-relative hit `at` on the side of unit `side` (normal `n`)
 // in space `space`, for a ray `footprint` wide there: read and marked with
 // one find a level (`radiance_cache_read_mark`) when `mark`, read alone
 // otherwise. `filtered`: the found light blended across the surface's cells
-// (`radiance_cache_filtered`), for a reader that shows single hits.
-fn gi_hit_cell(at: vec3<f32>, side: vec3<f32>, n: vec3<f32>, space: u32, footprint: f32, mark: bool, filtered: bool) -> GiHitCell {
+// (`radiance_cache_filtered`), for a reader that shows single hits. `leaf`:
+// light passes through the hit's surface, whose cell is the leaves'.
+fn gi_hit_cell(at: vec3<f32>, side: vec3<f32>, n: vec3<f32>, space: u32, footprint: f32, mark: bool, leaf: bool, filtered: bool) -> GiHitCell {
     let p = at + gi_trace.eye.xyz;
     var c: RadianceCacheIrradiance;
-    if mark { c = radiance_cache_read_mark(p, side, space, footprint); } else { c = radiance_cache_read(p, side, space, footprint); }
-    if filtered { c = radiance_cache_filtered(p, side, space, c); }
-    let finer = radiance_cache_present() && c.level < radiance_cache_level_at(p, footprint);
+    if mark { c = radiance_cache_read_mark(p, side, space, footprint, leaf); } else { c = radiance_cache_read(p, side, space, footprint, leaf); }
+    if filtered { c = radiance_cache_filtered(p, side, space, leaf, c); }
+    let finer = radiance_cache_present() && c.level < radiance_cache_read_level(p, footprint, leaf);
     let fine = c.found && radiance_cache_footprint_level(footprint) < i32(c.level);
     if c.found { return GiHitCell(c.direct / PI, c.indirect / PI, true, false, RADIANCE_CACHE_MISS_NONE, finer, fine, false); }
     if c.miss == RADIANCE_CACHE_MISS_UNEXPLORED { return GiHitCell(vec3<f32>(0.0), c.indirect / PI, false, false, c.miss, finer, false, false); }
@@ -75,7 +86,7 @@ fn gi_hit_cell(at: vec3<f32>, side: vec3<f32>, n: vec3<f32>, space: u32, footpri
     // (both buckets full, the new cells' queue full: ABSENT) waits on
     // nothing.
     let waiting = c.miss == RADIANCE_CACHE_MISS_NEW;
-    return GiHitCell(vec3<f32>(0.0), gi_irradiance(at, n).rgb, false, waiting, c.miss, finer, false, c.claimed);
+    return GiHitCell(vec3<f32>(0.0), gi_hit_probes(at, n), false, waiting, c.miss, finer, false, c.claimed);
 }
 
 // The sides of a hit (`GiHitLight::own`, `gi_hit_direct`): the one its ray
@@ -138,11 +149,12 @@ fn gi_hit_light(at: vec3<f32>, dir: vec3<f32>, footprint: f32, surface: SceneSur
     let side = select(face, -face, dot(face, dir) > 0.0);
     let cos_o = max(dot(s.normal, -dir), 0.0);
     let refl = select(bsdf_directional_albedo(s, cos_o), bsdf_diffuse_reflectance(s, cos_o), specular_apart);
-    let through = surface_transmission(s);
+    let through = bsdf_through_reflectance(s, cos_o);
     let dark = all(refl == vec3<f32>(0.0));
     // A side that reflects nothing diffusely claims no cell for it (a metal
     // in a reflection).
-    let front = gi_hit_cell(at, side, s.normal, space, footprint, mark && !(specular_apart && dark), filtered && !dark);
+    let leaf = any(through > vec3<f32>(0.0));
+    let front = gi_hit_cell(at, side, s.normal, space, footprint, mark && !(specular_apart && dark), leaf, filtered && !dark);
     let direct_irrad = select(vec3<f32>(0.0), front.direct, !indirect_only && front.found && !front.fine);
     let direct_own = !indirect_only && (!front.found || front.fine);
     var lit = GiHitLight(vec3<f32>(0.0), s.emissive, front.found || dark, front.waiting && !dark, 0u, front.miss, front.finer, front.claimed, direct_irrad, direct_own);
@@ -151,8 +163,8 @@ fn gi_hit_light(at: vec3<f32>, dir: vec3<f32>, footprint: f32, surface: SceneSur
         lit.reflected = refl * (front.indirect + direct);
         if own_light && (!front.found || (!indirect_only && front.fine)) { lit.own |= GI_SIDE_NEAR; }
     }
-    if any(through > vec3<f32>(0.0)) {
-        let back = gi_hit_cell(at, -side, -s.normal, space, footprint, false, filtered);
+    if leaf {
+        let back = gi_hit_cell(at, -side, -s.normal, space, footprint, false, leaf, filtered);
         if back.found {
             let direct = select(vec3<f32>(0.0), back.direct, !indirect_only && !back.fine);
             lit.reflected += through * (back.indirect + direct);
@@ -209,10 +221,19 @@ fn gi_hit_direct_with(surface: SceneSurface, dir: vec3<f32>, sample: LightSample
             refl += (1.0 - traced_spec_share) * max(bsdf_specular_reflectance(cos_o, s.roughness * s.roughness, s.specular_f0), vec3<f32>(0.0));
         }
         d.light += refl * radiance * cosine / PI;
+        // A directional share wraps past the leaf's edge: the part of it that
+        // light in front gives, where the far side is the reader's to light
+        // (the cache's far side has it in `bsdf_through_reflectance`).
+        if (sides & GI_SIDE_FAR) != 0u && surface_transmission_directional(s) > 0.0 {
+            let lobe = bsdf_through_light(s, -dir, towards, cosine);
+            d.light += bsdf_prepare(s, -dir).through * lobe / PI * radiance;
+        }
         d.side = near_face;
     } else if any(through > vec3<f32>(0.0)) && cosine < 0.0 && (sides & GI_SIDE_FAR) != 0u {
-        // The frame BSDF's lobe through a thin two-sided surface.
-        d.light = bsdf_eval(s, s.normal, towards) * radiance;
+        // The frame BSDF's lobe through a thin two-sided surface: an even
+        // glow is the same from everywhere, a directional share is not.
+        let wo = select(s.normal, -dir, surface_transmission_directional(s) > 0.0);
+        d.light = bsdf_eval(s, wo, towards) * radiance;
         d.side = -near_face;
     }
     d.lit = any(d.light > vec3<f32>(0.0));
