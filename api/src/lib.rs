@@ -27,9 +27,10 @@ pub const PROBES: u32 = LEVEL_PROBES * LEVELS as u32;
 pub const DEFAULT_FINEST_SPACING: f64 = 0.5;
 /// Rays a probe update traces.
 pub const RAYS: u32 = 64;
-/// Probes updated a frame, by level: the two finest every 20 frames or so,
-/// the coarser (the far surroundings, slow to change, their rays the
-/// longest walks) half as often.
+/// Probes whose turn to update comes in a frame, by level: the two finest
+/// every 20 frames or so, the coarser (the far surroundings, slow to change,
+/// their rays the longest walks) half as often. Of those, the probes no
+/// surface is near sleep through most of their turns (`gi_select`).
 pub const LEVEL_UPDATES: [usize; LEVELS] = [680, 680, 340, 340, 340, 340];
 pub const MAX_UPDATES: u32 = {
     let mut sum = 0;
@@ -197,8 +198,9 @@ pub struct GpuFrame {
     pub ground: [f32; 4],
     /// This frame's ray rotation (a unit quaternion).
     pub rotation: [f32; 4],
-    /// Probes updated this frame, probes reset this frame.
-    pub updated: u32,
+    /// Probes whose turn it is this frame (those awake update), probes
+    /// reset this frame.
+    pub turns: u32,
     pub reset: u32,
     /// 1 where the view's pixels sample the lights the probes' rays meet
     /// (`light_samples::PixelsSampled`): their direct light holds those.

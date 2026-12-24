@@ -24,12 +24,20 @@ const GI_ROW_WAITING: u32 = 0x40000000u;
 
 // The radiance cache's rays in GI's stream (`gi_cache.wgsl`, `cache.rs`):
 // CACHE_RAYS a lit cell, its cells' rays together, after the probes' rays
-// (row `frame_gi.updated * GI_RAYS` on). `cache_plan` (CACHE_PLAN_WORDS
+// (row `cache_plan[CACHE_PLAN_ROW]` on). `cache_plan` (CACHE_PLAN_WORDS
 // words) holds in CACHE_PLAN_CELLS the cells listed this frame
 // (`cache_list`), of which the pipelines' CACHE_CELLS are lit.
 const CACHE_RAYS: u32 = 4u;
-const CACHE_PLAN_WORDS: u32 = 80u;
+const CACHE_PLAN_WORDS: u32 = 81u;
 const CACHE_PLAN_CELLS: u32 = 68u;
+const CACHE_PLAN_ROW: u32 = 80u;
+
+// `gi_lists`: the probes that update this frame (GI_MAX_UPDATES at most,
+// `gi_select`), the probes to reset, the probes whose turn it is, and how
+// many update.
+const GI_LIST_RESET: u32 = 2720u; // GI_MAX_UPDATES
+const GI_LIST_TURNS: u32 = 85664u; // GI_LIST_RESET + GI_PROBES
+const GI_LIST_COUNT: u32 = 88384u; // GI_LIST_TURNS + GI_MAX_UPDATES
 
 // The frame's rays (`GiTrace`, `helio-pass-gi`): the eye in the frame's space
 // (rays are in frame space, the probes eye-relative); x the frame's seed, y

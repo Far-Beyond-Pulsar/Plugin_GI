@@ -128,8 +128,8 @@ use helio_frame_api::rays::stream::{self, Stream};
 use helio_frame_api::sampling::HASH_SNIPPET;
 
 use crate::{
-    buffer, compute, entry, pipeline_layout, storage, uniform, FRAME_BYTES, GI_ANSWERED,
-    GI_COMMON_SNIPPET, GI_FRAME, GI_PENDING, GI_RAYS_SNIPPET,
+    buffer, compute, entry, pipeline_layout, storage, uniform, GI_ANSWERED,
+    GI_COMMON_SNIPPET, GI_PENDING, GI_RAYS_SNIPPET,
 };
 
 /// Rays a lit cell traces a frame (module docs).
@@ -209,7 +209,7 @@ pub(crate) const CACHE_LIST: &str = "gi_cache_list";
 /// What GI's light pass leaves a cache ray for its cell's own direct light.
 pub(crate) const CELL_PENDING: &str = "gi_cell_pending";
 /// Words of `cache_plan`.
-const PLAN_WORDS: u64 = 80;
+const PLAN_WORDS: u64 = 81;
 /// Bytes of a `CacheLife`.
 const LIFE_BYTES: u64 = 48;
 
@@ -399,7 +399,7 @@ pub struct RadianceCache {
 }
 
 impl RadianceCache {
-    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 12] {
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 11] {
         [
             uniform(0, RadianceCacheFrame::BYTES),
             storage(1, false),
@@ -407,7 +407,6 @@ impl RadianceCache {
             storage(3, false),
             storage(4, false),
             storage(5, false),
-            uniform(6, FRAME_BYTES),
             storage(7, false),
             storage(8, false),
             storage(9, false),
@@ -458,7 +457,7 @@ impl RadianceCache {
             state: State::new(device, config),
             stats: stats.buffer().clone(),
             cache: helio_core::gpu_cache::GpuCache::new(),
-            reads: helio_frame_api::static_names(&[GI_FRAME, rays.header, rays.rays, rays.hits]),
+            reads: helio_frame_api::static_names(&[rays.header, rays.rays, rays.hits]),
             writes: helio_frame_api::static_names(&[
                 FRAME,
                 SLOTS,
@@ -522,8 +521,7 @@ impl RenderPass for RadianceCache {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let (Some(gi), Some(header), Some(rays), Some(hits)) = (
-            binding(GI_FRAME),
+        let (Some(header), Some(rays), Some(hits)) = (
             binding(self.rays.header),
             binding(self.rays.rays),
             binding(self.rays.hits),
@@ -544,7 +542,6 @@ impl RenderPass for RadianceCache {
                     entry(3, &s.life),
                     entry(4, &s.plan),
                     entry(5, &s.list),
-                    entry(6, gi),
                     entry(7, rays),
                     entry(8, hits),
                     entry(9, header),
@@ -616,14 +613,13 @@ pub struct RadianceCacheFold {
 }
 
 impl RadianceCacheFold {
-    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 12] {
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 11] {
         [
             uniform(0, RadianceCacheFrame::BYTES),
             storage(2, false),
             storage(3, false),
             storage(4, false),
             storage(5, false),
-            uniform(6, FRAME_BYTES),
             storage(10, false),
             storage(12, true),
             storage(13, true),
@@ -664,7 +660,6 @@ impl RadianceCacheFold {
                     CACHE_LIFE,
                     CACHE_PLAN,
                     CACHE_LIST,
-                    GI_FRAME,
                     GI_PENDING,
                     CELL_PENDING,
                     GI_ANSWERED,
@@ -702,7 +697,6 @@ impl RenderPass for RadianceCacheFold {
             Some(life),
             Some(plan),
             Some(list),
-            Some(gi),
             Some(pending),
             Some(cells),
             Some(shadows),
@@ -714,7 +708,6 @@ impl RenderPass for RadianceCacheFold {
             binding(CACHE_LIFE),
             binding(CACHE_PLAN),
             binding(CACHE_LIST),
-            binding(GI_FRAME),
             binding(GI_PENDING),
             binding(CELL_PENDING),
             binding(self.shadow_hits),
@@ -736,7 +729,6 @@ impl RenderPass for RadianceCacheFold {
                     entry(3, life),
                     entry(4, plan),
                     entry(5, list),
-                    entry(6, gi),
                     entry(10, &self.stats),
                     entry(12, pending),
                     entry(13, cells),

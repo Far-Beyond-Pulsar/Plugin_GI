@@ -154,6 +154,13 @@ const RESOLVE_SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
     helio_frame_api::denoise::IRRADIANCE_SNIPPET,
 ];
 
+/// The first words of `gi_lists`' parts after the probes that update
+/// (`GI_LIST_*`, `gi_rays.wgsl`): the probes to reset, those whose turn it is
+/// and how many update.
+const LIST_RESET: u32 = MAX_UPDATES;
+const LIST_TURNS: u32 = LIST_RESET + PROBES;
+const LIST_COUNT: u32 = LIST_TURNS + MAX_UPDATES;
+
 /// The snippets `gi_update.wgsl` is built with.
 const UPDATE_SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
     stream::SNIPPET,
@@ -183,7 +190,8 @@ pub(crate) const GI_HIT_SNIPPET: helio_core::shader::ShaderSnippet =
 /// lights those hits on the spot; longer keeps the probe dark for no gain.
 pub(crate) const READY_FRAMES: usize = 4;
 
-/// Which probes update each frame. Per level, in this order:
+/// Whose turn to update it is each frame (`gi_select` leaves those asleep
+/// out). Per level, in this order:
 ///
 /// 1. the probes that had their first update [`READY_FRAMES`] frames ago,
 ///    whose hits' cells are lit by now;
@@ -447,7 +455,8 @@ fn pipeline_layout(
 struct Probes {
     frame: wgpu::Buffer,
     probes: wgpu::Buffer,
-    /// This frame's update list (`MAX_UPDATES`), then its reset list.
+    /// This frame's lists: the probes that update, those that reset, those
+    /// whose turn it is, how many update (`LIST_RESET` on).
     lists: wgpu::Buffer,
     trace: wgpu::Buffer,
     answered: wgpu::Buffer,
@@ -473,7 +482,7 @@ impl Probes {
             lists: buffer(
                 device,
                 "GI lists",
-                u64::from(MAX_UPDATES + PROBES) * 4,
+                u64::from(LIST_COUNT + 1) * 4,
                 storage,
             ),
             trace: buffer(device, "GI trace", TRACE_BYTES, uniform),
@@ -515,14 +524,14 @@ pub struct GiPass {
     state: Probes,
     layout: wgpu::BindGroupLayout,
     reset: helio_core::shader::DeferredCompute,
+    select: helio_core::shader::DeferredCompute,
     rays: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
-    /// The frame's statistics and the probe stream's count in them.
-    stats: helio_core::FrameStats,
-    stat: helio_core::StatSlot,
+    /// The frame's statistics.
+    stats: wgpu::Buffer,
     writes: &'static [&'static str],
-    /// This frame's probe counts: updated, reset; its probes to update and
-    /// those that came in.
+    /// This frame's probe counts: whose turn it is, reset; the probes whose
+    /// turn it is and those that came in.
     counts: [u32; 2],
     list: Vec<u32>,
     entered: Vec<u32>,
@@ -531,7 +540,7 @@ pub struct GiPass {
 }
 
 impl GiPass {
-    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 8] {
         [
             uniform(0, FRAME_BYTES),
             storage(1, false),
@@ -539,6 +548,8 @@ impl GiPass {
             storage(3, false),
             storage(4, false),
             uniform(5, TRACE_BYTES),
+            storage(6, false),
+            storage(7, false),
         ]
     }
 
@@ -560,19 +571,23 @@ impl GiPass {
             &UPDATE_SNIPPETS,
         );
         let pipeline_layout = pipeline_layout(device, "GI update", &layout);
-        let pipeline = |entry: &str| compute(device, &module, &pipeline_layout, entry, &[]);
         let stream = gi_stream(&config);
+        let constants = stats.slot_constants(&[
+            ("GI_RAYS_STAT", &format!("rays.{}", stream.name)),
+            ("GI_ASLEEP_STAT", "gi.probes.asleep"),
+        ]);
+        let pipeline = |entry: &str| compute(device, &module, &pipeline_layout, entry, &constants);
         Self {
             config,
             stream,
             answers,
             state: Probes::new(device, &stream),
             reset: pipeline("gi_reset"),
+            select: pipeline("gi_select"),
             rays: pipeline("gi_rays_main"),
             layout,
             cache: helio_core::gpu_cache::GpuCache::new(),
-            stats: stats.clone(),
-            stat: stream.stat(stats),
+            stats: stats.buffer().clone(),
             writes: helio_frame_api::static_names(&[
                 GI_FRAME,
                 GI_PROBES,
@@ -618,13 +633,13 @@ impl GiPass {
         }
         state.clipmap = Some(clipmap);
         state.schedule.next(&mut self.list);
-        let updated = self.list.len() as u32;
+        let turns = self.list.len() as u32;
         let gpu = GpuFrame {
             levels: clipmap.levels(eye),
             sky: sky.extend(0.0).to_array(),
             ground: ground.extend(0.0).to_array(),
             rotation: rotation(frame),
-            updated,
+            turns,
             reset: self.entered.len() as u32,
             pixels_sampled: u32::from(self.pixels_sampled.get()),
             _pad: 0,
@@ -638,21 +653,23 @@ impl GiPass {
         };
         write(&state.frame, 0, bytemuck::bytes_of(&gpu));
         write(&state.trace, 0, bytemuck::bytes_of(&trace));
-        write(&state.lists, 0, bytemuck::cast_slice(&self.list));
+        write(
+            &state.lists,
+            u64::from(LIST_TURNS) * 4,
+            bytemuck::cast_slice(&self.list),
+        );
         if !self.entered.is_empty() {
             write(
                 &state.lists,
-                u64::from(MAX_UPDATES) * 4,
+                u64::from(LIST_RESET) * 4,
                 bytemuck::cast_slice(&self.entered),
             );
         }
-        state.rays.set_count(queue, updated * RAYS);
-        self.stats.add(self.stat, u64::from(updated * RAYS));
-        self.counts = [updated, self.entered.len() as u32];
+        self.counts = [turns, self.entered.len() as u32];
     }
 
-    /// Records the frame `begin` started: the probes that came in reset,
-    /// this frame's rays (their hits cleared).
+    /// Records the frame `begin` started: the probes that came in reset, the
+    /// probes that update chosen, their rays (their hits cleared).
     fn record(&mut self, device: &wgpu::Device, cmds: &mut helio_core::CommandRecorder<'_>) {
         let s = &self.state;
         self.cache.end_frame();
@@ -668,6 +685,8 @@ impl GiPass {
                     entry(3, &s.rays.hits),
                     entry(4, &s.lists),
                     entry(5, &s.trace),
+                    entry(6, &s.rays.header),
+                    entry(7, &self.stats),
                 ],
             },
         );
@@ -682,6 +701,15 @@ impl GiPass {
             pass.set_pipeline(&self.reset);
             pass.dispatch_workgroups(self.counts[1].div_ceil(64), 1, 1);
         }
+        {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("GI update select"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, Some(&group), &[]);
+            pass.set_pipeline(&self.select);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
         if self.counts[0] > 0 {
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("GI update rays"),
@@ -689,6 +717,7 @@ impl GiPass {
             });
             pass.set_bind_group(0, Some(&group), &[]);
             pass.set_pipeline(&self.rays);
+            // The rays of those asleep return at once.
             pass.dispatch_workgroups((self.counts[0] * RAYS).div_ceil(64), 1, 1);
         }
     }
@@ -1328,6 +1357,22 @@ mod tests {
                 .count(),
             1
         );
+        for (name, value) in [
+            ("GI_LIST_RESET", LIST_RESET),
+            ("GI_LIST_TURNS", LIST_TURNS),
+            ("GI_LIST_COUNT", LIST_COUNT),
+        ] {
+            assert!(
+                rays.contains(&format!("const {name}: u32 = {value}u;")),
+                "{name} is not {value} in gi_rays.wgsl"
+            );
+        }
+        // A lane of `gi_select`'s workgroup of 64 decides this many turns.
+        let update = include_str!("../shaders/gi_update.wgsl");
+        assert!(update.contains(&format!(
+            "const SELECT_TURNS: u32 = {}u;",
+            MAX_UPDATES.div_ceil(64)
+        )));
         assert_eq!(PENDING_BYTES, 4 * 4);
         assert_eq!(TRACE_BYTES, 32);
     }
@@ -1508,7 +1553,7 @@ mod shader_tests {
             &UPDATE_SNIPPETS,
         );
         let update_entries = GiPass::layout_entries();
-        for entry in ["gi_reset", "gi_rays_main"] {
+        for entry in ["gi_reset", "gi_select", "gi_rays_main"] {
             helio_core::shader::verify_entry_layout(&update_src, entry, &[(0, &update_entries)])
                 .unwrap_or_else(|e| panic!("gi_update::{entry}: {e}"));
         }

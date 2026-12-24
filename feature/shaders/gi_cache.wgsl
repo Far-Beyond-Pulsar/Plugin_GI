@@ -42,9 +42,11 @@
 @group(0) @binding(3) var<storage, read_write> cache_life: array<CacheLife>;
 @group(0) @binding(4) var<storage, read_write> cache_plan: array<atomic<u32>, CACHE_PLAN_WORDS>;
 @group(0) @binding(5) var<storage, read_write> cache_list: array<u32>;
+// `gi_common`'s frame (no pass here reads or binds it).
 @group(0) @binding(6) var<uniform> frame_gi: GiFrame;
-// GI's stream (`gi`): the probes' rays from row 0 (frame_gi.updated *
-// GI_RAYS, the count the CPU wrote into the header), the cache's after.
+// GI's stream (`gi`): the probes' rays from row 0 (the count `gi_select`
+// wrote into the header, kept as `cache_plan[CACHE_PLAN_ROW]`), the cache's
+// after.
 @group(0) @binding(7) var<storage, read_write> gi_rays: array<SceneRay>;
 @group(0) @binding(8) var<storage, read_write> gi_hits: array<SceneHit>;
 @group(0) @binding(9) var<storage, read_write> gi_header: array<u32, 4>;
@@ -266,6 +268,7 @@ fn cache_begin() {
     let kept = cache_cells[1];
     let queued = min(atomicLoad(&radiance_cache_slots[slots].state), slots / RADIANCE_CACHE_QUEUE_SHARE);
     let items = kept + queued;
+    atomicStore(&cache_plan[CACHE_PLAN_ROW], gi_header[3]);
     atomicStore(&cache_plan[PLAN_ITEMS], items);
     atomicStore(&cache_plan[PLAN_KEPT_BEFORE], kept);
     atomicStore(&cache_plan[PLAN_NEW], queued);
@@ -426,7 +429,7 @@ fn cache_end() {
     cache_args[4] = (rays + 63u) / 64u;
     cache_args[5] = 1u;
     cache_args[6] = 1u;
-    let count = frame_gi.updated * GI_RAYS + rays;
+    let count = atomicLoad(&cache_plan[CACHE_PLAN_ROW]) + rays;
     let gi_header_groups = ray_stream_groups(count);
     gi_header[0] = gi_header_groups.x;
     gi_header[1] = gi_header_groups.y;
@@ -484,7 +487,7 @@ fn cache_rays(@builtin(global_invocation_id) id: vec3<u32>) {
     // which would key its hits' cells as coarse as itself and mix a
     // surface's parallel layers within them.
     let cone = scene_cone_in_space(scene_ray_cone(0.0, CACHE_SPREAD, RAY_MASK_ALL), space);
-    let row = frame_gi.updated * GI_RAYS + r;
+    let row = atomicLoad(&cache_plan[CACHE_PLAN_ROW]) + r;
     // Off its surface by f32's rounding at the point and by the point's own
     // precision (a 32768th of the cell an axis: up to sqrt(3) / 65536 of the
     // cell from where the hit was), so no ray starts behind it.
@@ -570,9 +573,10 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
     let behind = 4.0 * (scene_surface_offset(p0, 0.0) + radiance_cache_size(e.key.tag & 31u) * 2.65e-5);
     var rays = 0u;
     var bounced_rays = 0u;
+    let first_row = atomicLoad(&cache_plan[CACHE_PLAN_ROW]);
     for (var k = 0u; k < CACHE_RAYS; k++) {
         let r = i * CACHE_RAYS + k;
-        let pending = gi_pending[frame_gi.updated * GI_RAYS + r];
+        let pending = gi_pending[first_row + r];
         if pending.t < 0.0 && -pending.t < behind { continue; }
         rays += 1u;
         // A ray that goes low (below 45 degrees over the cell's surface)
@@ -603,7 +607,7 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
         if dot(dir, normal) <= flat.y {
             let w = u32(flat.x);
             var reach = RADIANCE_CACHE_FAR;
-            let hit_row = ray_surfaces[frame_gi.updated * GI_RAYS + r];
+            let hit_row = ray_surfaces[first_row + r];
             let layer = radiance_cache_size(e.key.tag & 31u) / f32(RADIANCE_CACHE_LAYERS);
             let leaf = pending.t > 0.0 && any(surface_transmission(scene_surface_unpack(hit_row)) > vec3<f32>(0.0));
             let relief = pending.t > 0.0 && dot(dir, normal) * pending.t <= layer && flat.y * pending.t > layer;

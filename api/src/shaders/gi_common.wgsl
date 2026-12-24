@@ -18,9 +18,25 @@ const GI_MOMENTS_WORD: u32 = 8u;
 const GI_MOMENTS_SIDE: u32 = 8u;
 // State: bit 0 active (not inside solid ground), bit 1 its first update
 // held once for its cells (GI's readiness), bits 8.. the updates it has
-// taken (saturating).
+// taken (saturating); between them (GI_AWAY_*) how long no surface has read
+// it.
 const GI_ACTIVE: u32 = 1u;
 const GI_HELD_ONCE: u32 = 2u;
+// The spacings within which a surface reads a probe: a point's 8 probes are
+// at most a cell's diagonal (sqrt(3)) from where it reads them, a fifth of a
+// spacing off the surface (`gi_level_irradiance`).
+const GI_NEAR_SPACINGS: f32 = 1.94;
+// The state's count of a probe no surface reads (4 bits from bit 2): 0 to
+// GI_AWAY_UPDATES - 1, its updates in a row that found it inside a solid (it
+// takes no weight) or whose rays met nothing within GI_NEAR_SPACINGS; from
+// there it is asleep, and the count is its place in the GI_ASLEEP_TURNS turns
+// of the schedule it takes one update in (`gi_select`). 8 updates are 512 directions: a surface that shows a
+// 512th of the sphere (a third of a spacing wide at the farthest a reader
+// is) is met once on average, and one missed still updates, later.
+const GI_AWAY_SHIFT: u32 = 2u;
+const GI_AWAY_MASK: u32 = 15u;
+const GI_AWAY_UPDATES: u32 = 8u;
+const GI_ASLEEP_TURNS: u32 = 4u;
 
 struct GiLevel {
     // The eye-relative position of the grid's first probe (logical index
@@ -38,8 +54,9 @@ struct GiFrame {
     ground: vec4<f32>,
     // This frame's ray rotation (a unit quaternion).
     rotation: vec4<f32>,
-    // Probes updated this frame, probes reset this frame.
-    updated: u32,
+    // Probes whose turn it is this frame (`gi_select` updates those of them
+    // that are awake), probes reset this frame.
+    turns: u32,
     reset: u32,
     // 1: the lights a ray meets are sampled at the view's pixels, whose direct
     // light holds them (the frame's `PixelsSampled`); 0: nothing else brings
