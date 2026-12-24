@@ -25,12 +25,17 @@
 //! distance its rays start off their surface
 //! ([`crate::gather::OCCLUSION_START`]: nearer than a block's footprint the
 //! near field resolves it at every pixel).
+//!
+//! The media (fog, smoke) take the probes' light through the frame's
+//! `air_light`: GI offers a source ([`GiAirPass`]) wherever the update
+//! builds, which joins the graph with the first medium that asks.
 
 use std::sync::Arc;
 
 use helio_feature_api::{
     BuildEnv, Feature, FeatureRegistrar, NodeBuild, NodeDescriptor, ParamDesc,
 };
+use helio_frame_api::air_light::RegisterAirLight;
 use helio_frame_api::lighting::indirect_occlusion::OfferIndirectOcclusion;
 use helio_frame_api::lighting::{
     claim_specular_layer, inputs_order, specular_layers, traced_specular, InputsOrder,
@@ -45,8 +50,8 @@ use crate::reflections::{
     GiReflectResolvePass, GiReflectShadowPass,
 };
 use crate::{
-    GiIntegratePass, GiLightPass, GiPass, GiResolvePass, GiSettings, GiShadowPass, RadianceCache,
-    RadianceCacheFold,
+    GiAirPass, GiIntegratePass, GiLightPass, GiPass, GiResolvePass, GiSettings, GiShadowPass,
+    RadianceCache, RadianceCacheFold, GI_AIR,
 };
 
 /// World-space diffuse GI ([`crate`]).
@@ -73,13 +78,15 @@ const OCCLUSION_SPACINGS: f32 = 2.0;
 /// `env`: something traces their rays, the lighting reads it after the
 /// resolve (not forward), and the graph builds both nodes.
 fn resolves(env: &mut BuildEnv<'_>) -> bool {
-    if !settings(env).enabled {
-        return false;
-    }
-    inputs_order(env) == InputsOrder::BeforeLighting
-        && [UPDATE, RESOLVE]
-            .iter()
-            .all(|name| env.plans(&helio_feature_api::pass_kind(name)))
+    updates(env)
+        && inputs_order(env) == InputsOrder::BeforeLighting
+        && env.plans(&helio_feature_api::pass_kind(RESOLVE))
+}
+
+/// Whether the probes are updated in a graph built in `env`.
+fn updates(env: &mut BuildEnv<'_>) -> bool {
+    settings(env).enabled
+        && env.plans(&helio_feature_api::pass_kind(UPDATE))
         && stream::traced(env) > 0
 }
 
@@ -208,7 +215,16 @@ impl Feature for GiFeature {
         registrar.swappable::<GiReflectShadowPass>();
         registrar.swappable::<GiReflectResolvePass>();
         registrar.swappable::<GiReflectApplyPass>();
+        registrar.swappable::<GiAirPass>();
         registrar.indirect_occlusion(Arc::new(occlusion_distance));
+        registrar.air_light_source(Arc::new(|build, readers| {
+            if !updates(build.env) {
+                return Ok(None);
+            }
+            let pass = GiAirPass::new(build.env.device, readers.clone());
+            build.graph.add_pass(Box::new(pass));
+            Ok(Some(GI_AIR))
+        }));
         registrar.node(
             node(
                 UPDATE,
