@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use common::{gpu, CacheQuery, CacheRead, Harness, Setup, Shape};
 use glam::{DVec3, Vec3};
+use helio_frame_api::rays::radiance_cache::cell_size;
 use helio_frame_api::rays::stream::space_of_slot;
 use helio_pass_gi::cache::{refresh_period, EVICT_AGE, HISTORY_MAX, HISTORY_MIN};
 use helio_pass_gi::{CacheConfig, GiSettings};
@@ -613,6 +614,99 @@ fn a_wall_thinner_than_its_cells_keeps_its_light_on_its_side() {
         assert!(
             dark_light.max_element() < 0.01 * lit_light.min_element(),
             "the dark side at {size} m: {dark_light} (lit {lit_light})"
+        );
+    }
+}
+
+/// A lamp nearer a wall than the wall's cell is wide lights a spot of it: the
+/// cell holds the mean of the light over the points that read it, not the
+/// light at the point it was seated at, so a cell seated in the spot and one
+/// seated in the shade hold the same light.
+///
+/// One reader a frame, each at the next of 64 places evenly over the cell (as
+/// a gather's rays, a new place a frame). An update's light samples are taken
+/// at the last of them, so the cell's value, the mean of its last
+/// `HISTORY_MAX` updates, is within four of its standard errors of the places'
+/// mean, the places' spread over the root of `HISTORY_MAX`. Both seats' light
+/// is farther from that mean than the bound.
+#[test]
+fn a_cell_beside_a_lamp_holds_the_mean_of_what_reads_it() {
+    const SIZE: f64 = 2.0;
+    let angle = f64::from(CacheConfig::default().eye_angle());
+    for in_spot in [true, false] {
+        let (mut setup, b) = lit_box_setup(DVec3::new(1000.0, 2.0, -500.0));
+        let c = setup.world_eye();
+        // The cell of the wall at `hi.x` that holds the eye's height and depth.
+        let (y, z) = ((c.y / SIZE).floor() * SIZE, (c.z / SIZE).floor() * SIZE);
+        let at = |u: f64, v: f64| DVec3::new(b.hi.x, y + SIZE * u, z + SIZE * v);
+        let lamp = at(0.25, 0.25) - DVec3::X * 0.6;
+        setup.lights = vec![common::point_light(
+            (lamp - setup.origin).as_vec3(),
+            INTENSITY,
+            RANGE,
+        )];
+        // As far as the cell is the wall's: under the level's own distance, so
+        // that every place of the cell is of one level.
+        let eye = at(0.5, 0.5) - DVec3::X * (0.8 * SIZE / angle);
+        setup.eye = (eye - setup.origin).as_vec3();
+        let light = |p: DVec3| {
+            let (i, r) = (f64::from(INTENSITY), f64::from(RANGE));
+            point_irradiance(lamp, i, r, p, DVec3::NEG_X)
+        };
+        let places: Vec<DVec3> = (0..64u32)
+            .map(|i| {
+                // A stride coprime with 64: consecutive places are apart.
+                let k = i * 27 % 64;
+                at(
+                    (f64::from(k % 8) + 0.5) / 8.0,
+                    (f64::from(k / 8) + 0.5) / 8.0,
+                )
+            })
+            .collect();
+        let n = places.len() as f64;
+        let mean = places.iter().map(|p| light(*p)).sum::<f64>() / n;
+        let spread = (places
+            .iter()
+            .map(|p| (light(*p) - mean).powi(2))
+            .sum::<f64>()
+            / n)
+            .sqrt();
+        let bound = 4.0 * spread / f64::from(HISTORY_MAX).sqrt();
+        let seat = if in_spot {
+            at(0.27, 0.27)
+        } else {
+            at(0.95, 0.95)
+        };
+        assert!((light(seat) - mean).abs() > bound, "the seat tells");
+        let Some(mut h) = harness(setup, vec![Shape::room(b.lo, b.hi, HALF)]) else {
+            return;
+        };
+        let read = |world: DVec3| CacheQuery {
+            world,
+            normal: Vec3::NEG_X,
+            space: space_of_slot(0),
+        };
+        // Seated, and lit from its seat until it holds a light to compare.
+        h.read_cache(vec![read(seat)], true);
+        until(&mut h, "the cell is seated", |r| r[0].level.is_some());
+        let level = h.cache_reads()[0].level;
+        assert_eq!(level.map(cell_size), Some(SIZE as f32));
+        // A cell still converging is lit every frame, so the seat's updates
+        // are out of its history before this ends.
+        for i in 0..4 * HISTORY_MAX as usize {
+            h.read_cache(vec![read(places[i % places.len()])], true);
+            h.frames(1);
+        }
+        let got = h.cache_reads()[0];
+        println!(
+            "seated at {:.3}: holds {:.3}, the places' mean {mean:.3} +- {bound:.3}",
+            light(seat),
+            got.direct.x
+        );
+        assert_eq!(got.level, level, "one cell");
+        assert!(
+            (f64::from(got.direct.x) - mean).abs() < bound,
+            "{got:?} against {mean} +- {bound}"
         );
     }
 }

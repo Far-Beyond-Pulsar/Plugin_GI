@@ -108,7 +108,8 @@ struct Room {
 
 impl Room {
     /// `None` without ray queries.
-    fn new(roughness: f32, screen_hits: bool) -> Option<Self> {
+    /// With `temporal`, anti-aliased over time: the camera jitters.
+    fn new(roughness: f32, screen_hits: bool, temporal: bool) -> Option<Self> {
         let adapter = adapter()?;
         let features = required_wgpu_features(helio::usable_adapter_features(&adapter));
         if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
@@ -125,12 +126,14 @@ impl Room {
         let (device, queue) = (Arc::new(device), Arc::new(queue));
         let mut scene = scene_db(&device, &queue);
         lamp_room(&mut scene.world, roughness);
-        let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(
-            GiSettings {
+        let mut config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
+            .with_feature(GiSettings {
                 reflection_screen_hits: screen_hits,
                 ..Default::default()
-            },
-        );
+            });
+        if temporal {
+            config = config.with_tsr_quality(helio::TsrQuality::Native);
+        }
         let renderer =
             RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
                 .with_graph(helio_mesh_host::presets::with(
@@ -285,8 +288,8 @@ fn error(frames: &[Vec<f32>], truth: &[Vec<f64>; 2]) -> f32 {
 
 /// A still view's reflections and indirect diffuse (`flicker`), and the
 /// reflections' `error`.
-fn burst(roughness: f32) -> Option<([(f32, f32); 2], f32)> {
-    let mut room = Room::new(roughness, true)?;
+fn burst(roughness: f32, temporal: bool) -> Option<([(f32, f32); 2], f32)> {
+    let mut room = Room::new(roughness, true, temporal)?;
     room.hold(0.0, WARM);
     let truth = [room.traced(TRUTH), room.traced(TRUTH)];
     // The histories forget those rays.
@@ -322,7 +325,7 @@ const MOVES: usize = 6;
 /// from the right one (`error`), and how much of it differs from move to move
 /// (`shimmer`: each pixel's deviation over the moves).
 fn moving(roughness: f32, screen_hits: bool, turn: f32) -> Option<(f32, f32)> {
-    let mut room = Room::new(roughness, screen_hits)?;
+    let mut room = Room::new(roughness, screen_hits, false)?;
     room.hold(0.0, WARM);
     let end = MOVE as f32 * turn;
     let moved: Vec<Vec<f32>> = (0..MOVES)
@@ -363,22 +366,32 @@ fn moving(roughness: f32, screen_hits: bool, turn: f32) -> Option<(f32, f32)> {
     Some((error, shimmer))
 }
 
-#[test]
-fn moving_reflections_of_a_small_bright_lamp_stay_close_to_still_ones() {
+/// The reflections of a small bright lamp while the view turns stay close to
+/// the still ones, at `roughness`.
+fn turning(roughness: f32) {
     // No turn: the measure's floor. 0.3 degrees a frame moves the image by
     // under a pixel.
-    for roughness in [0.1, 0.3] {
-        for turn in [0.0, 0.3] {
-            let Some((error, _)) = moving(roughness, true, turn) else {
-                return;
-            };
-            // 0.25 measured at roughness 0.1 turning, 0.11 at 0.3.
-            assert!(
-                error < 0.35,
-                "roughness {roughness}, {turn} degrees a frame: moving reflections are {error} of their mean from still ones"
-            );
-        }
+    for turn in [0.0, 0.3] {
+        let Some((error, _)) = moving(roughness, true, turn) else {
+            return;
+        };
+        // 0.22 measured at roughness 0.1 turning, 0.19 at 0.3 (0.06 and 0.09
+        // in a still view).
+        assert!(
+            error < 0.35,
+            "roughness {roughness}, {turn} degrees a frame: moving reflections are {error} of their mean from still ones"
+        );
     }
+}
+
+#[test]
+fn moving_smooth_reflections_of_a_small_bright_lamp_stay_close_to_still_ones() {
+    turning(0.1);
+}
+
+#[test]
+fn moving_glossy_reflections_of_a_small_bright_lamp_stay_close_to_still_ones() {
+    turning(0.3);
 }
 
 /// The blur is what the bounds trade: at roughness 0.3 a history blurred by
@@ -391,7 +404,7 @@ fn moving_reflections_of_a_small_bright_lamp_stay_close_to_still_ones() {
 #[test]
 fn still_reflections_of_a_small_bright_lamp_stay_still() {
     for (roughness, furthest) in [(0.1, 1.8), (0.3, 0.4)] {
-        let Some(([reflections, _], error)) = burst(roughness) else {
+        let Some(([reflections, _], error)) = burst(roughness, false) else {
             return;
         };
         // 0.05 and 0.08 measured; 0.16 and more with the history clamped
@@ -406,4 +419,25 @@ fn still_reflections_of_a_small_bright_lamp_stay_still() {
             "roughness {roughness}: reflections are {error} of their mean from the rays' own"
         );
     }
+}
+
+/// The same view under temporal anti-aliasing: the camera's jitter neither
+/// blurs what the histories hold nor stirs it. Measured 0.24 of the mean from
+/// the rays' own light, moving by 0.075 of it a frame (0.26 and 0.078 without
+/// jitter); read where the jitter had left the surface, each frame resampling
+/// it, the history was 0.38 from it and moved as much.
+#[test]
+fn still_reflections_stay_close_under_the_camera_s_jitter() {
+    let Some(([reflections, _], error)) = burst(0.3, true) else {
+        return;
+    };
+    assert!(
+        reflections.0 < 0.1,
+        "reflections move {} of their mean a frame",
+        reflections.0
+    );
+    assert!(
+        error < 0.3,
+        "reflections are {error} of their mean from the rays' own"
+    );
 }
