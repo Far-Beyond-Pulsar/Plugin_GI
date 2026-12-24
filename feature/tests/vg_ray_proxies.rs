@@ -456,6 +456,7 @@ impl Harness {
             format: config.surface_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&Default::default());
         let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
@@ -507,6 +508,7 @@ impl Harness {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         };
         let slot = textures
             .write()

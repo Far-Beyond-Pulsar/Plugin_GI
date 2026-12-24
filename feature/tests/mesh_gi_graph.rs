@@ -89,6 +89,7 @@ fn a_mesh_scene_s_probes_trace_its_meshes_on_frames_with_a_tlas() {
         format: config.surface_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = target.create_view(&Default::default());
     let camera = Camera::perspective_look_at(
@@ -182,6 +183,7 @@ fn without_ray_queries_a_mesh_scene_has_no_gi() {
         format: config.surface_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     scene.world.flush_gpu_mirror(&queue);
     let camera = Camera::perspective_look_at(

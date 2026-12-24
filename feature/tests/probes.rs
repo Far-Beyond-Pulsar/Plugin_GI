@@ -919,6 +919,7 @@ fn the_resolve_reads_the_probes_at_pixels() {
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let (normal, depth) = (
