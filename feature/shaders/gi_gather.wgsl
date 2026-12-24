@@ -214,6 +214,8 @@ const NEAR_SLICES: u32 = 4u;
 @group(0) @binding(12) var<storage, read> surfaces: array<SceneSurface>;
 @group(0) @binding(13) var near_field: texture_2d<f32>;
 @group(0) @binding(14) var history_pixels: texture_2d<f32>;
+// The drawn face at a pixel (`history::FACE`, `history_face`).
+@group(0) @binding(46) var guide_face: texture_2d<u32>;
 @group(0) @binding(15) var signal0: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(16) var signal1: texture_storage_2d<rgba16float, write>;
 // Whether every tracer answered in full this frame: x the stream
@@ -313,6 +315,11 @@ fn position_at(q: vec2<i32>) -> vec4<f32> {
     let uv = (vec2<f32>(q) + 0.5) / vec2<f32>(internal_size());
     let h = cameras[0].view_proj_inv * vec4<f32>(helio_uv_to_ndc(uv), depth, 1.0);
     return vec4<f32>(h.xyz / h.w, 1.0);
+}
+
+// The drawn face's normal at pixel `q`, which holds a surface.
+fn face_at(q: vec2<i32>) -> vec3<f32> {
+    return history_face(textureLoad(guide_face, q, 0).r);
 }
 
 // A pixel's width at frame point `x` (its view depth times the pixel's
@@ -480,29 +487,6 @@ fn tile_at(q: vec2<i32>) -> vec4<f32> {
     return near_tile[t.y * NEAR_TILE + t.x];
 }
 
-// The surface's geometric normal at pixel `q` (frame point `x`), from its
-// neighbours' points: on each axis the nearer of the two one-sided
-// differences (a depth edge's far side says nothing of this surface),
-// turned toward the eye. A shading normal (normal maps) would count the
-// surface's own plane as an occluder.
-fn geometric_normal(q: vec2<i32>, x: vec3<f32>) -> vec3<f32> {
-    var d: array<vec3<f32>, 2>;
-    for (var axis = 0u; axis < 2u; axis++) {
-        let step = select(vec2<i32>(0, 1), vec2<i32>(1, 0), axis == 0u);
-        let a = tile_at(q + step);
-        let b = tile_at(q - step);
-        let da = select(vec3<f32>(1e30), a.xyz - x, a.w > 0.0);
-        let db = select(vec3<f32>(1e30), x - b.xyz, b.w > 0.0);
-        d[axis] = select(db, da, dot(da, da) < dot(db, db));
-    }
-    var n = cross(d[1], d[0]);
-    if dot(n, n) < 1e-30 || any(abs(n) > vec3<f32>(1e20)) {
-        return vec3<f32>(0.0);
-    }
-    n = normalize(n);
-    return select(-n, n, dot(n, cameras[0].position_near.xyz - x) >= 0.0);
-}
-
 // The share of the cosine-weighted hemisphere about `n` at pixel `p`
 // (frame point `x`) that the depth buffer leaves open within distance `r`:
 // along each of NEAR_SLICES directions across the screen and both their
@@ -568,13 +552,11 @@ fn gather_near(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_
             own = textureLoad(gbuf_orm, p, 0).r;
             v = own;
         } else {
-            let n = geometric_normal(p, at.xyz);
-            if any(n != vec3<f32>(0.0)) {
-                // A block's footprint at the pixel: what one ray a block
-                // misses.
-                let r = f32(side()) * footprint_at(at.xyz);
-                v = horizon(p, at.xyz, n, r, i32(side()));
-            }
+            // About the drawn face: a normal map would count the surface's
+            // own plane as an occluder. Over a block's footprint at the
+            // pixel: what one ray a block misses.
+            let r = f32(side()) * footprint_at(at.xyz);
+            v = horizon(p, at.xyz, face_at(p), r, i32(side()));
         }
     }
     near_v[li] = v;
@@ -725,8 +707,8 @@ fn toward(x: vec3<f32>, r: Res) -> vec3<f32> {
 // Whether a reservoir received at `q` (normal `nq`) serves a receiver at `x`
 // (normal `n`, a pixel `footprint` wide there) whose samples are within
 // `reach`: the frame's surface stops, the denoiser's (`surface_stops_weight`).
-fn same_surface(x: vec3<f32>, n: vec3<f32>, q: vec3<f32>, nq: vec3<f32>, footprint: f32, reach: f32) -> bool {
-    return distance(x, q) <= reach && surface_stops_weight(x, n, q, nq, footprint) > 0.0;
+fn same_surface(x: vec3<f32>, n: vec3<f32>, face: vec3<f32>, q: vec3<f32>, nq: vec3<f32>, footprint: f32, reach: f32) -> bool {
+    return distance(x, q) <= reach && surface_stops_weight(x, n, face, q, nq, footprint) > 0.0;
 }
 
 // The internal pixel frame point `x` projects to this frame.
@@ -1172,7 +1154,7 @@ fn resample_temporal(b: vec2<u32>) -> f32 {
                 // (a block across an occluder's foot: the reprojection's
                 // rejection, which leaves a temporal sample traced from the
                 // same surface; its validity over time is the re-trace's).
-                if r.valid && same_surface(x, n, r.receiver, r.normal, footprint, block_reach(footprint))
+                if r.valid && same_surface(x, n, face_at(vec2<i32>(p)), r.receiver, r.normal, footprint, block_reach(footprint))
                     && surface_stops_seen(vec2<i32>(p), screen_pixel(r.receiver), x, n, r.receiver, r.normal) {
                     // The surface's confidence, also where it left the sample
                     // nothing: a light gone out entirely is what the
@@ -1271,12 +1253,13 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     domains[0] = own;
     if (gather.info.z & GATHER_REUSE) != 0u {
         let reach = (gather.reuse.w * f32(side()) * 1.41421356 + 1.0) * footprint;
+        let face = face_at(vec2<i32>(traced_pixel(id.xy)));
         for (var k = 0u; k < GATHER_NEIGHBOURS; k++) {
             let q = neighbour(i, id.xy, k);
             if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(traced)) || all(q == b) { continue; }
             let r = res_unpack(reservoirs[u32(q.y) * traced.x + u32(q.x)], gather.eye.xyz);
             if !r.valid || r.m <= 0.0 { continue; }
-            if !same_surface(x, n, r.receiver, r.normal, footprint, reach) { continue; }
+            if !same_surface(x, n, face, r.receiver, r.normal, footprint, reach) { continue; }
             if !surface_stops_seen(vec2<i32>(traced_pixel(id.xy)), vec2<i32>(traced_pixel(vec2<u32>(q))), x, n, r.receiver, r.normal) { continue; }
             domains[count] = r;
             count += 1u;
