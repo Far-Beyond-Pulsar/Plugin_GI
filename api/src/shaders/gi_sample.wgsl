@@ -116,6 +116,16 @@ fn gi_level_irradiance_with(level: u32, p: vec3<f32>, n: vec3<f32>, visibility: 
     return GiLevelSample(vec4<f32>(sum / weights, held), true);
 }
 
+// How much of eye-relative point `p` level `level` answers for: 1 in its grid,
+// falling to 0 at the grid's edge, where the next level takes over.
+fn gi_level_share(level: u32, p: vec3<f32>) -> f32 {
+    let grid = frame_gi.levels[level];
+    let local = (p - grid.origin.xyz) / grid.origin.w;
+    let from_edges = min(local, vec3<f32>(f32(GI_SIDE) - 2.0) - local);
+    // Probes from one in, so all 8 around the point are in the grid.
+    return clamp((min(from_edges.x, min(from_edges.y, from_edges.z)) - 1.0) / 2.0, 0.0, 1.0);
+}
+
 // Irradiance / pi at eye-relative point `p` with normal `n` (rgb), and how
 // much the probes hold it (a: 1 where the clipmap holds the point, falling to
 // 0 toward its outer edge, and where the point is hidden from the probes
@@ -136,14 +146,11 @@ fn gi_irradiance_with(p: vec3<f32>, n: vec3<f32>, visibility: bool) -> vec4<f32>
     var held = 0.0;
     var left = 1.0;
     for (var level = 0u; level < GI_LEVELS && left > 1e-3; level++) {
-        let grid = frame_gi.levels[level];
-        let local = (p - grid.origin.xyz) / grid.origin.w;
-        // Probes from one in, so all 8 around the point are in the grid.
-        let edge = min(min(local.x, local.y), min(local.z, min(min(f32(GI_SIDE) - 2.0 - local.x, f32(GI_SIDE) - 2.0 - local.y), f32(GI_SIDE) - 2.0 - local.z))) - 1.0;
-        if edge < 0.0 { continue; }
+        let within = gi_level_share(level, p);
+        if within <= 0.0 { continue; }
         let here = gi_level_irradiance_with(level, p, n, visibility);
         if !here.covered { continue; }
-        let share = left * clamp(edge / 2.0, 0.0, 1.0);
+        let share = left * within;
         let take = share * here.irradiance.w;
         sum += here.irradiance.rgb * take;
         held += take;

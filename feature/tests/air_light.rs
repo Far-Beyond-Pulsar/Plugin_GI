@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{gpu, half2, Harness, Setup, Shape};
+use common::{gpu, half2, Gpu, Harness, Setup, Shape};
 use glam::{DVec3, Mat4, Vec3};
 use helio_core::GpuCameraUniforms;
 use helio_frame_api::air_light::{self, SIZE};
@@ -20,9 +20,13 @@ struct Cell {
 
 /// The volume `h`'s probes give a camera at its eye looking along -Z.
 fn cells(h: &Harness) -> Vec<Cell> {
-    let (device, queue) = (&h.gpu.device, &h.gpu.queue);
+    cells_from(h.gpu, h.setup.eye, h.buffers())
+}
+
+/// The same from the GI frame and probes in `buffers`, for a camera at `eye`.
+fn cells_from(gpu: &Gpu, eye: Vec3, [frame, probes]: [wgpu::Buffer; 2]) -> Vec<Cell> {
+    let (device, queue) = (&gpu.device, &gpu.queue);
     let (tan_x, tan_y) = (16.0 / 9.0 * 0.5, 0.5);
-    let eye = h.setup.eye;
     let view_proj = helio_core::depth::perspective(2.0 * f32::atan(tan_y), tan_x / tan_y, 0.1)
         * Mat4::from_translation(-eye);
     let camera = GpuCameraUniforms {
@@ -60,7 +64,6 @@ fn cells(h: &Harness) -> Vec<Cell> {
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    let [frame, probes] = h.buffers();
     let mut pass = helio_pass_gi::GiAirPass::new(device, Default::default());
     let mut encoder = device.create_command_encoder(&Default::default());
     pass.record(
@@ -106,6 +109,78 @@ fn cells(h: &Harness) -> Vec<Cell> {
 /// Frames until every probe took its turn (`MAX_UPDATES` a frame, the
 /// coarser levels' at half the finest's rate).
 const EVERY_PROBE: usize = 48;
+
+/// Probes as a dark cave leaves them, with its floor at height 4 and its roof
+/// at 7 under a bright world: in the rock and on its faces they are dropped.
+/// The finer levels have a row of probes on the floor, so a cell just under it
+/// has no live probe around it there, and the coarser ones reach past the
+/// roof. The cell is filtered with the air over the floor, so it is dark too.
+#[test]
+fn the_air_under_a_cave_s_floor_is_as_dark_as_the_cave() {
+    const FLOOR: f64 = 4.0;
+    const ROOF: f64 = 7.0;
+    let Some(gpu) = gpu() else { return };
+    let eye = DVec3::new(0.3, FLOOR + 1.7, 0.2);
+    let clipmap = helio_gi_api::Clipmap::around(eye, helio_gi_api::DEFAULT_FINEST_SPACING);
+    let frame = helio_gi_api::GpuFrame {
+        levels: clipmap.levels(eye),
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let words = helio_gi_api::PROBE_WORDS as usize;
+    let mut probes = vec![0u32; helio_gi_api::PROBES as usize * words];
+    // Half floats: the first harmonic of a radiance of 1 from every side
+    // (1 / 0.282095), and a distance of 1000 m.
+    const ONE: u32 = 0x4317;
+    const FAR: u32 = 0x63D0;
+    for (index, probe) in probes.chunks_exact_mut(words).enumerate() {
+        let height = clipmap.position(index as u32).y;
+        let outside = height > ROOF + 0.5;
+        if !outside && (height <= FLOOR || height >= ROOF) {
+            continue;
+        }
+        if outside {
+            (probe[0], probe[1]) = (ONE | ONE << 16, ONE);
+        }
+        // Active, and updated once. The probes over the roof see none of the
+        // cave (their rays end at once).
+        probe[6] = 1 | 1 << 8;
+        if !outside {
+            probe[8..].fill(FAR | FAR << 16);
+        }
+    }
+    use wgpu::util::DeviceExt;
+    let buffer = |contents: &[u8], usage| {
+        let desc = wgpu::util::BufferInitDescriptor {
+            label: Some("cave probes"),
+            contents,
+            usage,
+        };
+        gpu.device.create_buffer_init(&desc)
+    };
+    let buffers = [
+        buffer(bytemuck::bytes_of(&frame), wgpu::BufferUsages::UNIFORM),
+        buffer(bytemuck::cast_slice(&probes), wgpu::BufferUsages::STORAGE),
+    ];
+    let mut under = 0;
+    // As far as the levels go whose probes stand closer than the roof.
+    const NEAR_CELLS: f32 = 15.0;
+    for cell in cells_from(gpu, Vec3::ZERO, buffers) {
+        let from_floor = 1.7 + cell.from_camera.y;
+        let far = cell.from_camera.abs().max_element() > NEAR_CELLS;
+        if far || !(-2.0..0.0).contains(&from_floor) {
+            continue;
+        }
+        assert!(cell.held > 0.95, "{}: held {}", cell.from_camera, cell.held);
+        assert!(
+            cell.light.max_element() < 0.01,
+            "{}, {from_floor} m from the floor: {}",
+            cell.from_camera,
+            cell.light
+        );
+        under += 1;
+    }
+    assert!(under > 100, "{under} cells under the floor");
+}
 
 /// Under a sky of radiance 1 over black ground the air is lit from half of
 /// the directions: a mean radiance of 0.5 at any height, and the cells in the
