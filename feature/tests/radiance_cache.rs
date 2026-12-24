@@ -1046,6 +1046,64 @@ fn a_small_cache_evicts_and_reuses_its_slots() {
     until(&mut h, "the first set is lit again", all_found);
 }
 
+/// A working set six times the load, a twelfth of it met at random a frame:
+/// the cells let in stay long enough to settle. (Claimed as asked, hundreds
+/// of cells a frame came and went and none settled.)
+#[test]
+fn a_flood_of_hits_leaves_settled_cells() {
+    let setup = Setup {
+        gi: GiSettings {
+            cache_slots_log2: Some(12),
+            cache_rays: Some(1024),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (room, _) = furnace(&setup, 0.0);
+    let c = setup.world_eye();
+    let Some(mut h) = harness(setup, vec![room]) else {
+        return;
+    };
+    let load = 1i64 << 11;
+    let lit = 1024 / helio_pass_gi::cache::RAYS_PER_CELL;
+    let floor = i64::from(lit / HISTORY_MIN);
+    // Whole spaces of 30 cells (as in the test above), 33 of 400 a frame.
+    let mut draw = 1u32;
+    let mut met = move || -> Vec<CacheQuery> {
+        (0..33)
+            .flat_map(|_| {
+                draw = helio_frame_api::sampling::hash(draw);
+                let space = space_of_slot(1 + draw % 400);
+                (0..30).map(move |i| CacheQuery {
+                    world: c + DVec3::new(f64::from(i % 6) - 2.5, -1.5, f64::from(i / 6) - 2.0),
+                    normal: Vec3::Y,
+                    space,
+                })
+            })
+            .collect()
+    };
+    let (mut new, mut wanted, mut settled, mut cells) = (0i64, 0i64, 0i64, 0i64);
+    let (warm, judged) = (600, 100);
+    for frame in 0..warm + judged {
+        h.read_cache(met(), true);
+        let stats = h.frame_stats();
+        if frame < warm {
+            continue;
+        }
+        let of = |name: &str| stats.get(name).unwrap_or(0) as i64;
+        new += of("radiance_cache.new");
+        wanted += of("radiance_cache.wanted");
+        settled += of("radiance_cache.settled");
+        cells += of("radiance_cache.cells");
+    }
+    let [new, wanted, settled, cells] = [new, wanted, settled, cells].map(|n| n / judged);
+    println!("{cells} cells, {settled} settled; {new} new a frame of {wanted} asked for");
+    assert!(cells <= load + i64::from(lit), "{cells} cells");
+    assert!(wanted > 10 * floor, "no flood: {wanted}");
+    assert!(new <= 3 * floor, "{new} new a frame, {floor} settle");
+    assert!(settled * 3 >= cells, "{settled} of {cells} settled");
+}
+
 /// Two coordinate spaces at one place (two rooms in one box, one glowing 1,
 /// the other 3, each seen only by its own space's rays): a wall point read
 /// in each space finds its own room's light, pi and 3 pi.

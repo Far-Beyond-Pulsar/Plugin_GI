@@ -34,12 +34,13 @@
 // - `reflect_rays` (a texel): its traced pixel's ray into the stream
 //   `gi_reflections`: a visible normal of the pixel's GGX lobe (Dupuy and
 //   Benyoub 2023), the view mirrored about it. No ray for the sky, a pixel a
-//   remap drew, or a surface rougher than the traced limit.
+//   remap drew, or a surface rougher than the traced limit: that texel's path
+//   holds no sample from the start, and the stream has no row for it.
 // - `reflect_bounce` (a ray, once a bounce): what bounce `REFLECT_BOUNCE`'s
 //   ray met, into its texel's path, and the next bounce's ray. The next
 //   stream holds the paths that go on and nothing else, packed, each row's
 //   texel beside it (as a wavefront tracer's queues: Laine et al., HPG 2013);
-//   `reflect_finish` writes its header.
+//   `reflect_finish` writes its header, as it does the first stream's.
 // - `reflect_last` (a ray): what the last stream's ray met, into its path.
 // - `reflect_light` (a texel): the path, as the denoiser's samples.
 // - `reflect_apply` (a pixel): the layer. Smooth surfaces take the filtered
@@ -87,8 +88,8 @@ struct ReflectOwnHit {
     surface: SceneSurface,
 }
 
-// The bounce whose rays a pipeline reads: 0 the pixels' own ray, a row a
-// texel; then each ray a path goes on with, a row a path that does.
+// The bounce whose rays a pipeline reads: 0 the pixels' own ray, then each
+// ray a path goes on with; a row a path that has one.
 override REFLECT_BOUNCE: u32 = 0u;
 // The frame statistic counting the rays of the stream `reflect_finish` closes.
 override REFLECT_STAT: u32 = 0u;
@@ -116,7 +117,7 @@ struct ReflectPath {
 @group(0) @binding(7) var<storage, read_write> rays: array<SceneRay>;
 @group(0) @binding(8) var<storage, read_write> paths: array<ReflectPath>;
 // A packed stream's rows: their count, then each row's texel. `rows_out` the
-// stream being written, `rows_in` the one read (unused at bounce 0).
+// stream being written, `rows_in` the one read.
 @group(0) @binding(9) var<storage, read_write> rows_out: array<atomic<u32>>;
 @group(0) @binding(10) var<storage, read> rows_in: array<u32>;
 // The header of the stream `rows_out` packs (`RayStreamHeader`'s words), and
@@ -195,10 +196,11 @@ fn reflect_traced_share(roughness: f32) -> f32 {
 // The probes' light along the dominant direction of the specular lobe of a
 // surface of normal `n` seen from `v`, at eye-relative `at`. The direction
 // leans toward the normal as the lobe widens (Lagarde and de Rousiers,
-// "Moving Frostbite to PBR").
+// "Moving Frostbite to PBR"). A point hidden from the probes does not take the
+// open sky (`gi_irradiance_filled`).
 fn reflect_probes(at: vec3<f32>, v: vec3<f32>, n: vec3<f32>, roughness: f32) -> vec4<f32> {
     let dominant = normalize(mix(reflect(-v, n), n, roughness * roughness));
-    return gi_irradiance(at, dominant);
+    return gi_irradiance_filled(at, dominant);
 }
 
 // A reflection ray off surface `s` at frame point `x` seen from `v`, started
@@ -226,24 +228,42 @@ fn reflect_no_ray() -> SceneRay {
 }
 
 @compute @workgroup_size(8, 8)
-fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>) {
+fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    if li == 0u { atomicStore(&w_rows, 0u); }
+    workgroupBarrier();
     let traced = reflect_frame.size.zw;
-    if any(id.xy >= traced) { return; }
+    let inside = all(id.xy < traced);
     let i = id.y * traced.x + id.x;
     let side = reflect_frame.info.x;
     let p = vec2<i32>(denoise_traced_pixel(id.xy, reflect_frame.info.y, side, reflect_frame.size.xy));
     var ray = reflect_no_ray();
-    var origin = 0u;
-    let r = receiver(p);
-    if r.valid && r.roughness < reflect_frame.tuning.x {
+    var r: Receiver;
+    if inside { r = receiver(p); }
+    let want = r.valid && r.roughness < reflect_frame.tuning.x;
+    if want {
         let v = normalize(reflect_frame.eye.xyz - r.x);
         let pixel = reflect_frame.tuning.y * max(dot(r.x - reflect_frame.eye.xyz, reflect_frame.forward.xyz), 0.0);
         ray = reflect_ray(r.x, r.n, surface_data(vec3<f32>(1.0), r.n, r.roughness, 0.0, vec3<f32>(0.0)), v,
             texel_sample(i, reflect_frame.info.y, 7u), f32(side) * pixel, 0.0, reflect_frame.info.w);
-        origin = SCENE_ORIGIN_SURFACE;
     }
-    rays[i] = ray;
-    ray_origins[i] = origin;
+    // The workgroup's rays in one block of the stream: neighbours' together.
+    var slot = 0u;
+    if want { slot = atomicAdd(&w_rows, 1u); }
+    workgroupBarrier();
+    if li == 0u {
+        let here = atomicLoad(&w_rows);
+        w_base = select(0u, atomicAdd(&rows_out[0], here), here > 0u);
+    }
+    workgroupBarrier();
+    if !inside { return; }
+    if want {
+        let row = w_base + slot;
+        rays[row] = ray;
+        ray_origins[row] = SCENE_ORIGIN_SURFACE;
+        atomicStore(&rows_out[1u + row], i);
+    } else {
+        paths[i] = ReflectPath(vec3<f32>(0.0), -1.0, vec3<f32>(1.0), scene_pack_unit(ray.dir));
+    }
     atomicStore(&hit_head[i], REFLECT_NONE);
 }
 
@@ -558,9 +578,6 @@ fn reflect_write_own(slot: u32, texel: u32, step: ReflectStep) {
 const REFLECT_NO_TEXEL: u32 = 0xffffffffu;
 
 fn reflect_texel(i: u32) -> u32 {
-    if REFLECT_BOUNCE == 0u {
-        return select(REFLECT_NO_TEXEL, i, i < reflect_frame.size.z * reflect_frame.size.w);
-    }
     if i >= rows_in[0] { return REFLECT_NO_TEXEL; }
     return rows_in[1u + i];
 }
@@ -662,6 +679,14 @@ fn traced_light(p: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(value.rgb, select(0.0, 1.0, value.w >= 0.0));
 }
 
+// The layer where traced light shows with weight `shown` over the probes'. At
+// 0 and at 1 the other one is not read.
+fn reflect_layer(probes: vec4<f32>, traced: vec3<f32>, shown: f32) -> vec4<f32> {
+    if shown <= 0.0 { return probes; }
+    if shown >= 1.0 { return vec4<f32>(traced, 1.0); }
+    return mix(probes, vec4<f32>(traced, 1.0), shown);
+}
+
 @compute @workgroup_size(8, 8)
 fn reflect_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= reflect_frame.size.xy) { return; }
@@ -671,16 +696,16 @@ fn reflect_apply(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(layer_out, p, vec4<f32>(0.0));
         return;
     }
-    // The layer's rgb is radiance before Fresnel, a its coverage.
-    let v = normalize(reflect_frame.eye.xyz - r.x);
-    let probes = reflect_probes(r.x - gi_trace.eye.xyz, v, r.n, r.roughness);
-    var layer = vec4<f32>(probes.rgb, probes.a);
+    // The layer's rgb is radiance before Fresnel, a its coverage. The probes
+    // are read only where some of their light shows.
     let share = reflect_traced_share(r.roughness);
-    if share > 0.0 {
-        let traced = traced_light(p);
-        if traced.w > 0.0 {
-            layer = vec4<f32>(mix(probes.rgb, traced.rgb, share), mix(probes.a, 1.0, share));
-        }
+    var traced = vec4<f32>(0.0);
+    if share > 0.0 { traced = traced_light(p); }
+    let shown = select(0.0, share, traced.w > 0.0);
+    var probes = vec4<f32>(0.0);
+    if shown < 1.0 {
+        let v = normalize(reflect_frame.eye.xyz - r.x);
+        probes = reflect_probes(r.x - gi_trace.eye.xyz, v, r.n, r.roughness);
     }
-    textureStore(layer_out, p, layer);
+    textureStore(layer_out, p, reflect_layer(probes, traced.rgb, shown));
 }

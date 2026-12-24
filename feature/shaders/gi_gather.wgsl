@@ -746,10 +746,10 @@ fn block_reach(footprint: f32) -> f32 {
 // lights sampled at the pixels it does not, and an emitter that brightened
 // would leave its rise in the sample on top of the direct light's.
 fn cache_luminance(point: vec3<f32>, side: vec3<f32>, footprint: f32, surface: SceneSurface, space: u32, dir: vec3<f32>) -> f32 {
-    let c = radiance_cache_read(point, side, space, footprint);
-    if !c.found { return 0.0; }
     let face = scene_surface_face(surface);
     let s = bsdf_facing(scene_surface_unpack(surface), face, -dir);
+    let c = radiance_cache_read(point, side, space, footprint, any(surface_transmission(s) > vec3<f32>(0.0)));
+    if !c.found { return 0.0; }
     let refl = bsdf_directional_albedo(s, max(dot(s.normal, -dir), 0.0));
     let glow = select(s.emissive, vec3<f32>(0.0), (gather.info.z & GATHER_PIXELS_SAMPLED) != 0u);
     return luminance(refl * (c.direct + c.indirect) / PI + glow);

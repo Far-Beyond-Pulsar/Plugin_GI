@@ -144,11 +144,9 @@ impl Run {
     /// still compiles its graph's pipelines and shows its status screen).
     fn indirect(&self) -> Option<Vec<[f32; 4]>> {
         let pass = self.renderer.find_pass::<GiResolvePass>()?;
-        Some(indirect(&read(
-            &self.device,
-            &self.queue,
-            pass.irradiance()?,
-        )))
+        let words = read(&self.device, &self.queue, pass.irradiance()?);
+        // The first half: the fronts.
+        Some(indirect(&words[..words.len() / 2]))
     }
 
     /// The mean radiance of the filtered reflections.

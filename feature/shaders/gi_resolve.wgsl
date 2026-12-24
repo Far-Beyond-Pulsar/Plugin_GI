@@ -16,6 +16,13 @@
 // probes' times the near field's occlusion where it has no light yet or a
 // remap put the pixel in another space. Its debug views show the probes (GI_PROBES_VIEW)
 // or the radiance cache (RADIANCE_CACHE_VIEW).
+//
+// A two-sided surface (a leaf) also passes on the light arriving at its back:
+// its word pair in a second set of rows behind the frame's (at its own index
+// plus the frame's pixels) holds the probes' irradiance / pi about the
+// opposite normal and how much it holds the pixel, as the first. The probes
+// hold light from every direction, so this is the light found behind the
+// surface, not a share of the light on its front.
 
 @group(0) @binding(0) var<uniform> frame_gi: GiFrame;
 @group(0) @binding(1) var<storage, read> gi_probes: array<u32>;
@@ -24,7 +31,7 @@
 @group(0) @binding(4) var gbuf_depth: texture_depth_2d;
 @group(0) @binding(5) var<storage, read_write> out_irradiance: array<vec2<u32>>;
 // x: debug mode (GI_PROBES_VIEW, RADIANCE_CACHE_VIEW: those instead), y:
-// remaps published.
+// remaps published, z: the G-buffer's surface flags bound (`surface_extra`).
 @group(0) @binding(6) var<uniform> resolve_view: vec4<u32>;
 @group(0) @binding(7) var surface_tags: texture_2d<f32>;
 @group(0) @binding(8) var<uniform> view_remaps: HelioViewRemaps;
@@ -44,18 +51,32 @@
 // gather's rays meet the occluders themselves). The probes' irradiance has
 // met none of them, so it takes V itself, x y.
 @group(0) @binding(16) var near_field: texture_2d<f32>;
+// The G-buffer's surface flags in its alpha (`gbuffer_extra`); a stand-in
+// while `resolve_view.z` is 0.
+@group(0) @binding(17) var surface_extra: texture_2d<f32>;
 
+// `SURFACE_FLAG_TWO_SIDED` of `frame_surface` (a test holds them equal).
+const GI_SURFACE_TWO_SIDED: u32 = 8u;
 const GI_PROBES_VIEW: u32 = 36u;
 const RADIANCE_CACHE_VIEW: u32 = 39u;
 const GI_NEAR_FIELD_VIEW: u32 = 37u;
 const PI: f32 = 3.14159265;
+
+// The cache at frame point `p` with normal `n`: its surface's cell, or the
+// leaves' where there is none (the G-buffer's channels bound here do not say
+// which the pixel is).
+fn cache_at(p: vec3<f32>, n: vec3<f32>) -> RadianceCacheIrradiance {
+    let c = radiance_cache_read(p, n, cameras[0].view_info.w, 0.0, false);
+    if c.found { return c; }
+    return radiance_cache_read(p, n, cameras[0].view_info.w, 0.0, true);
+}
 
 // The cache's cell a ray meeting frame point `p` with normal `n` reads (in
 // the camera's space, any reach), as `gi_irradiance` holds light: its
 // irradiance / pi, weight 0 where no cell holds a value; darker toward its
 // cell's edges (along the two axes across its side).
 fn cache_view(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
-    let c = radiance_cache_read(p, n, cameras[0].view_info.w, 0.0);
+    let c = cache_at(p, n);
     if !c.found { return vec4<f32>(0.0); }
     let q = radiance_cache_cells(p, c.level);
     let f = abs(q - floor(q) - 0.5);
@@ -132,7 +153,7 @@ fn probes_at(px: Pixel) -> vec4<f32> {
     // them. Where the cache has none either the probes' hold stays, and the
     // lighting takes the sky's ambient for the rest.
     if e.w < 1.0 {
-        let c = radiance_cache_read(px.position, px.normal, cameras[0].view_info.w, 0.0);
+        let c = cache_at(px.position, px.normal);
         if c.found {
             e = vec4<f32>(mix(c.indirect / PI, e.rgb, e.w), 1.0);
         }
@@ -152,12 +173,26 @@ fn store(at: u32, e: vec4<f32>) {
     out_irradiance[at] = vec2<u32>(pack2x16float(e.rg), pack2x16float(vec2<f32>(e.b, e.a)));
 }
 
+// Writes the back rows of the pixel at `id` where its surface passes light
+// through (`SURFACE_FLAG_TWO_SIDED`).
+fn store_behind(id: vec2<u32>, size: vec2<u32>, px: Pixel) {
+    if resolve_view.z == 0u { return; }
+    let flags = u32(round(max(textureLoad(surface_extra, vec2<i32>(id), 0).a, 0.0)));
+    if (flags & GI_SURFACE_TWO_SIDED) == 0u { return; }
+    var back = px;
+    back.normal = -px.normal;
+    var e = vec4<f32>(0.0);
+    if px.lit { e = probes_at(back); }
+    store(size.x * size.y + id.y * size.x + id.x, e);
+}
+
 @compute @workgroup_size(8, 8)
 fn gi_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(gbuf_depth);
     if id.x >= size.x || id.y >= size.y { return; }
     let at = id.y * size.x + id.x;
     let px = pixel_at(id.xy, size);
+    store_behind(id.xy, size, px);
     if !px.lit {
         out_irradiance[at] = vec2<u32>(0u);
         return;
@@ -203,6 +238,7 @@ fn gi_resolve_pixels(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= size.x || id.y >= size.y { return; }
     let at = id.y * size.x + id.x;
     let px = pixel_at(id.xy, size);
+    store_behind(id.xy, size, px);
     if !px.lit {
         out_irradiance[at] = vec2<u32>(0u);
         return;
