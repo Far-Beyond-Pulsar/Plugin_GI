@@ -208,7 +208,9 @@ const NEAR_SLICES: u32 = 4u;
 @group(0) @binding(9) var<storage, read_write> reservoirs: array<GatherReservoir>;
 // A texel's: x this frame's ray's hit distance (GATHER_NO_HIT: none), y the
 // confidence its previous reservoir's re-trace left (1 where none ran), z
-// the confidence of what its temporal reservoir took, w unused.
+// the confidence of what its temporal reservoir took, w the share of its
+// own sample's light it gives back where the neighbour its visibility ray
+// asks for does not see that sample (`gather_spatial`; 0: none asked).
 @group(0) @binding(10) var<storage, read_write> texels: array<vec4<f32>>;
 @group(0) @binding(11) var<storage, read> hits: array<SceneHit>;
 @group(0) @binding(12) var<storage, read> surfaces: array<SceneSurface>;
@@ -1281,12 +1283,21 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let own_luminance = luminance(scene_unpack_radiance(own.radiance));
     var c = reservoir_combine();
     // The canonical sample's weight: a share of each pair's, against that
-    // neighbour's receiver's target at it.
+    // neighbour's receiver's target at it. A neighbour that does not see the
+    // sample could not have found it, and leaves this texel its whole share:
+    // `hidden` is what the pairs keep of theirs between them, `asked` one of
+    // those neighbours, drawn by what it keeps.
     var own_m = select(0.0, 1.0, count == 1u);
+    var hidden = 0.0;
+    var asked = 0u;
     for (var j = 1u; j < count; j++) {
         let share = reservoir_pair_share(own.m, domains[j].m, others, total);
         let g = point_geometry(domains[j].receiver, domains[j].normal, own_y);
-        own_m += reservoir_pairwise(own.m / others, own_luminance * own.geometry, domains[j].m, own_luminance * g, share);
+        let kept = reservoir_pairwise(own.m / others, own_luminance * own.geometry, domains[j].m, own_luminance * g, share);
+        own_m += kept;
+        let lost = share - kept;
+        hidden += lost;
+        if choice(i, 16u + j) * hidden < lost { asked = j; }
     }
     let own_pc = own_luminance * own.geometry;
     c = reservoir_add(c, 0u, own_m * own_pc * own.weight, own_pc, own.m, choice(i, 11u));
@@ -1326,6 +1337,24 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         // Mark the origin as a primary-view surface so tracers skip its own
         // slope steps (`STEPS`) instead of self-occluding spatial reuse rays.
         visibility_hits[i] = scene_occlusion_ask(0u, SCENE_ORIGIN_SURFACE);
+    } else if asked != 0u && aim > 0.0 {
+        // Its own sample needs no ray from here: the texel's ray asks the
+        // neighbour drawn whether it sees the sample. Where it does not, the
+        // sample takes back what the pairs kept (`gather_signal`), and the
+        // mean is the one visibility in every weight would give, at no ray
+        // more than one a texel (the discarded samples of hidden neighbours
+        // alone left a surface beside an occluder's edge darker than it is).
+        let other = domains[asked];
+        let mark = footprint_at(other.receiver);
+        let o = other.receiver + other.normal * scene_surface_offset(other.receiver, mark);
+        var reach = GI_RAY_REACH;
+        if !own.sky {
+            reach = max(distance(own.sample, o) - 2.0 * scene_surface_offset(own.sample, mark), 0.0);
+        }
+        let cone = scene_cone_in_space(scene_ray_cone(mark, 0.0, RAY_MASK_ALL), gather.info.w);
+        visibility_rays[i] = SceneRay(o, max(reach, 1e-4), toward(o, own), cone);
+        visibility_hits[i] = scene_occlusion_ask(0u, SCENE_ORIGIN_SURFACE);
+        texels[i].w = hidden / own_m;
     }
 }
 
@@ -1364,6 +1393,9 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         var through = vec3<f32>(1.0);
         if tested {
             through = scene_occlusion_through(visibility_answers[i]);
+            // The ray of a neighbour asked about the texel's own sample: the
+            // share it kept, where it does not see it.
+            if t.w > 0.0 { through = vec3<f32>(1.0 + t.w * (1.0 - max(through.x, max(through.y, through.z)))); }
         }
         e = chosen.xyz * through;
         dir = scene_unpack_unit(bitcast<u32>(chosen.w));

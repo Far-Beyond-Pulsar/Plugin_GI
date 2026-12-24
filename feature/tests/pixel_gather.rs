@@ -682,6 +682,67 @@ fn occluded_reuse(motion: Option<fn(u64) -> Camera>) {
     }
 }
 
+/// Reuse among receivers that do not see the same light: a floor in the
+/// dapple of a grille of bars before a glowing panel, so that a pixel's
+/// neighbours, on its plane and with nothing between them, miss the part of
+/// the panel its own sample found. A neighbour's sample the pixel does not
+/// see is worth nothing, and its own sample takes back the share the
+/// neighbours could not have found: the floor is as light as one plain ray a
+/// pixel finds it. (Discarding the hidden samples alone left it at 0.97, and
+/// Sponza's vaults, lit past an arch's edge, at 0.76.)
+#[test]
+fn reuse_keeps_the_light_only_some_neighbours_see() {
+    let camera = Camera::perspective_look_at(
+        Vec3::new(1.0, 4.5, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::Y,
+        1.2,
+        1.0,
+        0.1,
+        100.0,
+    );
+    let mut means = Vec::new();
+    for reuse in [false, true] {
+        let Some(mut run) = Run::new(
+            GiQuality::Pixels(TraceBlock::Four),
+            reuse,
+            camera.clone(),
+            |w| {
+                let dark = [0.05; 3];
+                spawn_box(
+                    w,
+                    Vec3::new(0.0, -0.25, 0.0),
+                    Vec3::new(5.0, 0.25, 5.0),
+                    [0.7; 3],
+                );
+                for bar in 0..12 {
+                    spawn_box(
+                        w,
+                        Vec3::new(-2.0, 1.5, -4.4 + 0.8 * bar as f32),
+                        Vec3::new(0.05, 1.5, 0.25),
+                        dark,
+                    );
+                }
+                spawn_glowing_box(
+                    w,
+                    Vec3::new(-4.9, 1.0, 0.0),
+                    Vec3::new(0.05, 0.75, 0.5),
+                    [0.5; 3],
+                    20.0,
+                );
+            },
+        ) else {
+            return;
+        };
+        run.settle_means(if reuse { "reuse" } else { "plain" });
+        means.push(run.signal_mean(1024));
+    }
+    let [plain, reused] = [0, 1].map(|k: usize| means[k].iter().sum::<f32>());
+    let ratio = reused / plain;
+    eprintln!("the dappled floor, reuse / plain: {ratio:.4}");
+    assert!((ratio - 1.0).abs() < 0.02, "{ratio}");
+}
+
 /// A light switched off: the re-traced samples find their light gone and
 /// the confidence the denoiser is given drops, so the indirect diffuse
 /// follows the cache rather than the denoiser's history, and the cache
