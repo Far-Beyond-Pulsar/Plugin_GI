@@ -262,6 +262,11 @@ impl ApplicationHandler for App {
             .with_hardware_ray_queries(hardware_ray_queries)
             .with_feature(common::gi_settings(Default::default()))
             .with_feature(common::direct_settings())
+            // A layer on a wall under a roof is not lit by the open sky.
+            .with_feature(helio_pass_transparent::TransparencySettings {
+                bounced_light: true,
+                ..Default::default()
+            })
             .with_feature(helio_capture::reference_settings(Default::default()));
         if let Some(quality) = tsr() {
             config = config.with_tsr_quality(quality);

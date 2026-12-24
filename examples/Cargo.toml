@@ -42,6 +42,7 @@ helio-pass-debug-overlay = { workspace = true }
 helio-pass-forward-lit = { workspace = true }
 helio-pass-gi = { workspace = true }
 helio-pass-reference = { workspace = true }
+helio-pass-transparent = { workspace = true }
 helio-pass-perf-overlay = { workspace = true }
 helio-vg-stream = { workspace = true }
 helio-pass-sky = { workspace = true, features = ["host-rows"] }
