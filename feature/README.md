@@ -251,6 +251,18 @@ pixel-wide read finds at each pixel's surface (39, `RADIANCE_CACHE_VIEW`:
 its irradiance / pi, dark purple where none holds a value, cell edges
 darker); deferred lighting shows both as it shows `gi_irradiance`.
 
+## The air
+
+Fog and smoke take the probes' light through the frame's `air_light`
+(`helio_frame_api::air_light`): GI offers a source wherever its update builds,
+and the first medium that asks adds `GiAirPass`, which fills the frame's coarse
+volume (48 x 27 x 32 cells) with each cell's mean radiance, the probes' first
+harmonic by the weights of the resolve. It runs only while a medium is in the
+scene and traces nothing. A cell no probe around it sees is inside something:
+it takes those probes' light as if it saw them, because the air beside it is
+filtered with it, and the sky's in its place would glow along a cave's walls.
+Past the clipmap the sky's light takes over.
+
 ## The radiance cache
 
 The frame's contract (`helio_frame_api::rays::radiance_cache`, its WGSL
