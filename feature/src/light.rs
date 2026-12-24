@@ -120,18 +120,27 @@ fn cache_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
     ]
 }
 
+/// What [`GiLightPass`] writes in a frame.
+struct LightRows {
+    lights: LightBatchBuffers,
+    pdfs: LightPdfBatchBuffers,
+    pending: wgpu::Buffer,
+    probe_emission: wgpu::Buffer,
+    cells: wgpu::Buffer,
+}
+
 /// The hits' light from the cache, and the cache rays' light queries (module
 /// docs).
 pub struct GiLightPass {
     rays: Stream,
     batch: LightBatch,
-    lights: LightBatchBuffers,
+    light_header: wgpu::Buffer,
     pdf_batch: LightPdfBatch,
-    pdfs: LightPdfBatchBuffers,
-    pending: wgpu::Buffer,
-    probe_emission: wgpu::Buffer,
-    cells: wgpu::Buffer,
+    pdf_header: wgpu::Buffer,
+    /// This frame's rows.
+    rows: Option<LightRows>,
     cache_cells: u32,
+    cache_rays: u32,
     stats: wgpu::Buffer,
     layout: wgpu::BindGroupLayout,
     light: helio_core::shader::DeferredCompute,
@@ -219,27 +228,11 @@ impl GiLightPass {
                 &constants,
             ),
             layout,
-            lights: LightBatchBuffers::new(device, &batch),
-            pdfs: LightPdfBatchBuffers::new(device, &pdf_batch),
-            pending: buffer(
-                device,
-                "GI pending light",
-                u64::from(rays.capacity) * PENDING_BYTES,
-                wgpu::BufferUsages::STORAGE,
-            ),
-            probe_emission: buffer(
-                device,
-                "GI probe emission",
-                u64::from(crate::MAX_RAYS) * 8,
-                wgpu::BufferUsages::STORAGE,
-            ),
-            cells: buffer(
-                device,
-                "GI cell pending light",
-                u64::from(config.cache.rays) * CELL_PENDING_BYTES,
-                wgpu::BufferUsages::STORAGE,
-            ),
+            light_header: stream::header_buffer(device, "GI light header"),
+            pdf_header: stream::header_buffer(device, "GI density header"),
+            rows: None,
             cache_cells: config.cache.cells(),
+            cache_rays: config.cache.rays,
             stats: stats.buffer().clone(),
             no_atmosphere: buffer(
                 device,
@@ -287,6 +280,7 @@ impl RenderPass for GiLightPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        self.rows = None;
         let binding = |name: &str| ctx.registry.buffer_binding(name);
         let (
             Some(frame),
@@ -331,6 +325,37 @@ impl RenderPass for GiLightPass {
                 SKY_RADIANCE,
             ))
             .unwrap_or(&self.no_sky_radiance);
+        let lease = |name, label, count: u32, bytes: u64| {
+            ctx.lease_buffer(name, label, u64::from(count) * bytes)
+        };
+        let LightRows {
+            lights,
+            pdfs,
+            pending,
+            probe_emission,
+            cells,
+        } = &*self.rows.insert(LightRows {
+            lights: LightBatchBuffers::of_frame(ctx, &self.batch, &self.light_header),
+            pdfs: LightPdfBatchBuffers::of_frame(ctx, &self.pdf_batch, &self.pdf_header),
+            pending: lease(
+                GI_PENDING,
+                "GI pending light",
+                self.rays.capacity,
+                PENDING_BYTES,
+            ),
+            probe_emission: lease(
+                crate::GI_PROBE_EMISSION,
+                "GI probe emission",
+                crate::MAX_RAYS,
+                8,
+            ),
+            cells: lease(
+                CELL_PENDING,
+                "GI cell pending light",
+                self.cache_rays,
+                CELL_PENDING_BYTES,
+            ),
+        });
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
@@ -353,30 +378,30 @@ impl RenderPass for GiLightPass {
                     entry(5, trace),
                     entry(6, hits),
                     entry(7, surfaces),
-                    entry(11, &self.pending),
+                    entry(11, pending),
                     entry(12, answered),
-                    entry(13, &self.lights.header),
-                    entry(14, &self.lights.queries),
+                    entry(13, &lights.header),
+                    entry(14, &lights.queries),
                     entry(16, &self.stats),
                     entry(17, cache_frame),
                     entry(18, slots),
                     entry(19, entries),
                     entry(20, plan),
                     entry(21, list),
-                    entry(22, &self.cells),
+                    entry(22, cells),
                     entry(23, rays),
-                    entry(25, &self.pdfs.header),
-                    entry(26, &self.pdfs.queries),
-                    entry(29, &self.probe_emission),
+                    entry(25, &pdfs.header),
+                    entry(26, &pdfs.queries),
+                    entry(29, probe_emission),
                 ],
             },
         );
         let mut cmds = ctx.graphics_cmds();
         // The batch's count, from 0, and no samples yet; no densities yet.
-        cmds.clear_buffer(&self.lights.header, 0, None);
-        cmds.clear_buffer(&self.pdfs.header, 0, None);
-        self.lights.clear(&mut cmds);
-        self.pdfs.clear(&mut cmds);
+        cmds.clear_buffer(&lights.header, 0, None);
+        cmds.clear_buffer(&pdfs.header, 0, None);
+        lights.clear(&mut cmds);
+        pdfs.clear(&mut cmds);
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("GI light"),
             timestamp_writes: None,
@@ -393,11 +418,14 @@ impl RenderPass for GiLightPass {
     }
 
     fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        frame.write_buffer_binding(GI_PENDING, &self.pending, "GILight");
-        frame.write_buffer_binding(crate::GI_PROBE_EMISSION, &self.probe_emission, "GILight");
-        frame.write_buffer_binding(CELL_PENDING, &self.cells, "GILight");
-        self.lights.publish(&self.batch, frame, "GILight");
-        self.pdfs.publish(&self.pdf_batch, frame, "GILight");
+        let Some(rows) = &self.rows else {
+            return;
+        };
+        frame.write_buffer_binding(GI_PENDING, &rows.pending, "GILight");
+        frame.write_buffer_binding(crate::GI_PROBE_EMISSION, &rows.probe_emission, "GILight");
+        frame.write_buffer_binding(CELL_PENDING, &rows.cells, "GILight");
+        rows.lights.publish(&self.batch, frame, "GILight");
+        rows.pdfs.publish(&self.pdf_batch, frame, "GILight");
     }
 }
 
@@ -410,7 +438,9 @@ pub struct GiShadowPass {
     cache_cells: u32,
     /// The shadow stream's answers, started each frame.
     answers: std::sync::Arc<stream::Answers>,
-    buffers: StreamBuffers,
+    /// The shadow stream's header, and this frame's rows.
+    shadow_header: wgpu::Buffer,
+    buffers: Option<StreamBuffers>,
     layout: wgpu::BindGroupLayout,
     shadow: helio_core::shader::DeferredCompute,
     header: helio_core::shader::DeferredCompute,
@@ -495,7 +525,8 @@ impl GiShadowPass {
                 &constants,
             ),
             layout,
-            buffers: StreamBuffers::new(device, &shadows),
+            shadow_header: stream::header_buffer(device, "GI shadow header"),
+            buffers: None,
             stats: stats.buffer().clone(),
             cache: helio_core::gpu_cache::GpuCache::new(),
             reads: helio_frame_api::static_names(&reads),
@@ -532,6 +563,7 @@ impl RenderPass for GiShadowPass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.answers.begin();
+        self.buffers = None;
         let binding = |name: &str| ctx.registry.buffer_binding(name);
         let (
             Some(frame),
@@ -573,6 +605,11 @@ impl RenderPass for GiShadowPass {
         else {
             return Ok(());
         };
+        let buffers = &*self.buffers.insert(StreamBuffers::of_frame(
+            ctx,
+            &self.shadows,
+            &self.shadow_header,
+        ));
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
@@ -584,9 +621,9 @@ impl RenderPass for GiShadowPass {
                     entry(5, trace),
                     entry(6, hits),
                     entry(7, surfaces),
-                    entry(8, &self.buffers.rays),
-                    entry(9, &self.buffers.hits),
-                    entry(10, &self.buffers.header),
+                    entry(8, &buffers.rays),
+                    entry(9, &buffers.hits),
+                    entry(10, &buffers.header),
                     entry(11, pending),
                     entry(14, queries),
                     entry(15, samples),
@@ -606,7 +643,7 @@ impl RenderPass for GiShadowPass {
         );
         let mut cmds = ctx.graphics_cmds();
         // The shadow stream's count, from 0.
-        cmds.clear_buffer(&self.buffers.header, 0, None);
+        cmds.clear_buffer(&buffers.header, 0, None);
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("GI shadow"),
             timestamp_writes: None,
@@ -623,6 +660,8 @@ impl RenderPass for GiShadowPass {
     }
 
     fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        self.buffers.publish(&self.shadows, frame, "GIShadow");
+        if let Some(buffers) = &self.buffers {
+            buffers.publish(&self.shadows, frame, "GIShadow");
+        }
     }
 }

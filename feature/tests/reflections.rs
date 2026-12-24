@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use glam::Vec3;
 use helio::{
-    required_experimental_features, required_wgpu_features, required_wgpu_limits, Camera,
-    RendererBuilder, RendererConfig,
+    Camera, RendererBuilder, RendererConfig, required_experimental_features,
+    required_wgpu_features, required_wgpu_limits,
 };
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_pass_denoise::RadianceDenoisePass;
@@ -202,6 +202,12 @@ fn furnace_reflects_its_radiance(
     // whose hit the screen showed ends there, so with screen hits the first
     // stream holds only the rest.
     let stats = renderer.frame_stats().latest();
+    // The first stream holds a row a texel that has a ray, and no other.
+    assert_eq!(
+        stats.get("rays.gi_reflections").unwrap_or(0),
+        samples as u64,
+        "a row a traced texel with a ray"
+    );
     for bounce in 1..=3 {
         let rays = stats
             .get(&format!("rays.gi_reflections_bounce_{bounce}"))

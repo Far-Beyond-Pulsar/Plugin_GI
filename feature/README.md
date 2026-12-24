@@ -276,6 +276,23 @@ and marked by the readers whose hits make the working set. GI publishes it
   of an update started in a solid (the surface it was taken on is gone:
   terrain streamed in finer, an edit) is unseated: no value, its life
   cleared, not lit until the next mark seats it at that mark's hit.
+- **Leaves** (a hit light passes through) key volumes, not surfaces: a cube
+  one level wider, no layers, on one of the six axis directions, which the
+  hit draws by the square of its normal's component along it (the mean is
+  the light on the leaf's side; a curtain's faces stay apart). Its light
+  holds through the cube, so nothing descends. Its rays go about the axis,
+  each off the side of its leaf it leaves by. As surfaces, a crown's leaves
+  blocked one another's cells, and each claimed up to three finer ones. A
+  wall thinner than the cube does not part the leaves on its two sides.
+- **How many cells a frame claims** (`claims_plan`): what the load leaves
+  free, cells unused for 32 frames included, and at most the cells lit in a
+  frame; with none free, a 16th of those (512), so a cell stays for the 16
+  updates it needs. Marks draw for it (the queue's `used` word is the share
+  turned away), so what is hit most gets in first; a hit turned away is lit
+  on the spot. A cell never lit is not evicted for the load.
+  In a model of a gorge full of leaves fitted to its measured statistics
+  (44,000 new cells a frame, none settled, 60% of the hits lit), the two
+  together light 93% of the hits with 512 new cells a frame.
 - **Where a cell's light holds** (`radiance_cache_holds`): each cell keeps
   how far from its point along its surface its rays found nothing in the
   way, in 8 directions (from the rays that went low, below 45 degrees over
@@ -306,8 +323,7 @@ and marked by the readers whose hits make the working set. GI publishes it
   and needs into histograms; evicted, the cells no reader marked for 128
   frames and, past half the slots, the least recently read, exactly as many
   as the cells in use exceed it by, never one marked this frame or the last
-  (a working set larger than the slots churns; it never turns new keys away
-  for good); lit by need, `rays / 4` cells at most: never lit, a part
+  (a working set larger than the slots holds its most hit cells); lit by need, `rays / 4` cells at most: never lit, a part
   restarting, the refresh (each cell once in `max(21, cells / (rays / 4))`
   frames: the finest probes' period, longer where the cells in use
   outnumber that many frames' budget), then those still
@@ -332,10 +348,11 @@ and marked by the readers whose hits make the working set. GI publishes it
   standard deviations and 1% apart; the bounced part has its own) restarts a part at its next update. A
   ray that started inside a solid (the cell's point behind a corner's other
   surface) is left out of the update.
-- **Statistics**: `radiance_cache.cells` (in use), `.new`, `.evicted`,
+- **Statistics**: `radiance_cache.cells` (in use), `.new`, `.wanted` (new
+  cells the marks asked for), `.evicted`,
   `.lit`, `.settled`; and every reader's hits by how the cache answered the
   side its ray met, `gi.hits.<reader>.<state>` (readers `probes`, `cache`,
-  `pixels`; states `cache`, `absent` (a key the full table turned away),
+  `pixels`; states `cache`, `absent` (a claim turned away),
   `new` (no value yet, a cell the hit's own mark claimed included),
   `unexplored`, `occluded`, and `far_own`: a far side lit by the reader's
   own light sample).
@@ -450,14 +467,14 @@ of each setting).
 `src/reflections.rs`, `shaders/gi_reflect.wgsl`. The node `gi_reflections`
 (after the resolve, primary view, deferred lighting) traces a ray from each
 traced pixel's specular lobe into the stream `gi_reflections` and follows
-it. A hit sends back the radiance cache's light as its diffuse lobe reflects
+it. Every stream holds the rays there are and nothing else (a traced pixel
+that is sky or rougher than the limit has none, a path that ends has no
+further one), packed on the GPU, and is dispatched indirectly. A hit sends back the radiance cache's light as its diffuse lobe reflects
 it (`gi_hit_light`, specular apart: none for a metal), its material's
 emission, and what its specular lobe reflects (the split sum, as the
 lighting composites a pixel): from a further ray while the hit is smoother
 than the limit and the path has bounces left (streams
-`gi_reflections_bounce_1..3`, a pass and the tracers each; a bounce's
-stream holds the rays of the paths that go on and nothing else, packed on the
-GPU, and is dispatched indirectly), else from the
+`gi_reflections_bounce_1..3`, a pass and the tracers each), else from the
 probes along the lobe. The frame's denoiser filters the paths as a radiance
 signal, published as an indirect-specular layer. Surfaces rougher than the
 limit take the probes' light along their lobe. Settings (`gi` group):
@@ -468,8 +485,8 @@ colour from the frame's history and its path ends there; the hit is as sharp
 and as fully lit as on screen, with the camera's glints on glossy surfaces,
 and every other hit is lit from the cache; Helio's
 `docs/architecture/rendering.md`, r4). Memory a traced pixel: 32
-bytes of path, and 84 a bounce (its stream and rows); work a bounce follows
-the paths that go on. It claims a specular
+bytes of path, and 84 a stream (its rows and their texels); work follows the
+rays there are. It claims a specular
 layer after screen-space and planar reflections; with both on, none is left
 and it logs that it is off. The design and what is open: Helio
 `docs/architecture/rendering.md`, section 6.

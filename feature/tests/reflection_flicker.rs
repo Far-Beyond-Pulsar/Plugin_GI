@@ -247,14 +247,12 @@ impl Room {
 
     fn diffuse(&self) -> Vec<f32> {
         let resolve = self.renderer.find_pass::<GiResolvePass>().unwrap();
-        indirect(&read(
-            &self.device,
-            &self.queue,
-            resolve.irradiance().unwrap(),
-        ))
-        .iter()
-        .map(|p| (p[0] + p[1] + p[2]) / 3.0)
-        .collect()
+        let words = read(&self.device, &self.queue, resolve.irradiance().unwrap());
+        // The first half: the fronts.
+        indirect(&words[..words.len() / 2])
+            .iter()
+            .map(|p| (p[0] + p[1] + p[2]) / 3.0)
+            .collect()
     }
 }
 
