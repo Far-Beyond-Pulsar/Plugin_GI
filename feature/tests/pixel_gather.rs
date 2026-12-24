@@ -113,6 +113,7 @@ impl Run {
                 format: config.surface_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         let rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
