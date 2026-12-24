@@ -128,8 +128,8 @@ use helio_frame_api::rays::stream::{self, Stream};
 use helio_frame_api::sampling::HASH_SNIPPET;
 
 use crate::{
-    buffer, compute, entry, pipeline_layout, storage, uniform, GI_ANSWERED,
-    GI_COMMON_SNIPPET, GI_PENDING, GI_RAYS_SNIPPET,
+    buffer, compute, entry, pipeline_layout, storage, uniform, GI_ANSWERED, GI_COMMON_SNIPPET,
+    GI_PENDING, GI_RAYS_SNIPPET,
 };
 
 /// Rays a lit cell traces a frame (module docs).

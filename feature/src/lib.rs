@@ -479,12 +479,7 @@ impl Probes {
                 u64::from(PROBES * PROBE_WORDS) * 4,
                 storage,
             ),
-            lists: buffer(
-                device,
-                "GI lists",
-                u64::from(LIST_COUNT + 1) * 4,
-                storage,
-            ),
+            lists: buffer(device, "GI lists", u64::from(LIST_COUNT + 1) * 4, storage),
             trace: buffer(device, "GI trace", TRACE_BYTES, uniform),
             answered: buffer(device, "GI answered", 16, storage),
             rays: StreamBuffers::new(device, stream),
