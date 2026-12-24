@@ -54,7 +54,7 @@ changes as the world is dug and built.
   probe from), falls asleep and takes one turn in 4 (`GI_AWAY_*`; RTXGI's
   probe classification, decided on the GPU). It goes on updating because
   something may be built beside it (it wakes at its first update that finds
-  it), and because what floats in the air (particles) reads it. Its
+  it), and because what floats in the air (particles, fog, smoke) reads it. Its
   hysteresis stands for the turns it slept through, so its light follows a
   change in the same time. One that slept in a solid now gone (ground dug
   away) starts over rather than blend from the solid's dark.
