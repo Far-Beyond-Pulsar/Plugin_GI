@@ -47,7 +47,8 @@
 // - `gather_validate` (a texel): a re-traced sample's light now; a sample
 //   whose light changed lowers the confidence written for the denoiser.
 // - `gather_temporal` (a texel): this frame's sample combined with the
-//   reservoir where the traced pixel was last frame (`frame_history`).
+//   reservoir where the traced pixel was last frame (`frame_history`), and
+//   limited where it brings far more than its workgroup's do.
 // - `gather_spatial` (a texel): that combined with neighbours' (not kept:
 //   only the temporal reservoirs carry over); a visibility ray from the
 //   receiver to the sample it chose, where that sample came from another
@@ -1091,17 +1092,42 @@ fn choice(i: u32, k: u32) -> f32 {
     return f32(frame_hash(frame_hash(i ^ (k * 0x85ebca6bu)) ^ gather.info.y * 0x27d4eb2fu) >> 8u) / 16777216.0;
 }
 
+// The light a workgroup's reservoirs bring: x its luminance, y whether any.
+var<workgroup> wg_brings: array<vec2<f32>, 64>;
+
 @compute @workgroup_size(8, 8)
-fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
+fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let traced = traced_size();
-    if any(id.xy >= traced) { return; }
-    let i = id.y * traced.x + id.x;
-    let p = traced_pixel(id.xy);
+    var brings = 0.0;
+    if all(id.xy < traced) { brings = resample_temporal(id.xy); }
+    wg_brings[li] = vec2<f32>(brings, select(0.0, 1.0, brings > 0.0));
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s >>= 1u) {
+        if li < s { wg_brings[li] += wg_brings[li + s]; }
+        workgroupBarrier();
+    }
+    // A reservoir that boils (`frame_reservoir`).
+    let most = reservoir_boil_limit(wg_brings[0].x, wg_brings[0].y);
+    if (gather.info.z & GATHER_REUSE) != 0u && brings > most {
+        let i = id.y * traced.x + id.x;
+        var kept = res_unpack(reservoirs[i], gather.eye.xyz);
+        kept.weight *= most / brings;
+        kept.m = min(kept.m, 1.0);
+        reservoirs[i] = res_pack(kept);
+    }
+}
+
+// Texel `b`'s reservoir this frame, stored: the luminance of the irradiance
+// it brings.
+fn resample_temporal(b: vec2<u32>) -> f32 {
+    let traced = traced_size();
+    let i = b.y * traced.x + b.x;
+    let p = traced_pixel(b);
     let at = position_at(vec2<i32>(p));
     texels[i] = vec4<f32>(GATHER_NO_HIT, texels[i].y, 1.0, 0.0);
     if at.w == 0.0 || remapped(vec2<i32>(p)) {
         reservoirs[i] = res_pack(no_res());
-        return;
+        return 0.0;
     }
     let eye = gather.eye.xyz;
     let here = res_receiver(at.xyz, helio_gbuffer_normal(textureLoad(gbuf_normal, vec2<i32>(p), 0).xyz), eye);
@@ -1135,9 +1161,9 @@ fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         if taps.weights[best] > 0.0 {
             let q = clamp(history_tap(taps, best), vec2<i32>(0), vec2<i32>(internal_size()) - 1);
-            let b = vec2<u32>(q) / side();
-            if all(b < traced) {
-                let j = b.y * traced.x + b.x;
+            let was = vec2<u32>(q) / side();
+            if all(was < traced) {
+                let j = was.y * traced.x + was.x;
                 let r = res_unpack(previous[j], gather.previous_eye.xyz);
                 let footprint = footprint_at(x);
                 // The history's receiver must be this one's surface point
@@ -1162,9 +1188,11 @@ fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if !f.valid && !prev.valid {
         reservoirs[i] = res_pack(no_res());
-        return;
+        return 0.0;
     }
-    reservoirs[i] = res_pack(temporal_resample(f, prev, here, gather.previous_eye.xyz - eye, eye, choice(i, 0u), gather.reuse.x));
+    let out = temporal_resample(f, prev, here, gather.previous_eye.xyz - eye, eye, choice(i, 0u), gather.reuse.x);
+    reservoirs[i] = res_pack(out);
+    return out.weight * out.geometry * luminance(scene_unpack_radiance(out.radiance));
 }
 
 // Receiver `here`'s reservoir (kept, from eye `eye`) from this frame's
