@@ -56,6 +56,7 @@ fn cells_from(gpu: &Gpu, eye: Vec3, [frame, probes]: [wgpu::Buffer; 2]) -> Vec<C
         format: air_light::FORMAT,
         usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let row = (SIZE[0] * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let bytes = device.create_buffer(&wgpu::BufferDescriptor {

@@ -587,6 +587,7 @@ impl RenderPass for GiGatherPass {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&Default::default());
             self.near = Some((texture, view, size));
@@ -1643,6 +1644,7 @@ impl RenderPass for GiGatherSignalPass {
                         | wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
             };
             let textures = [make(), make()];
