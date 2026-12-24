@@ -21,7 +21,8 @@ const EVERY_WAY: vec3<f32> = vec3<f32>(0.0);
 fn gi_air(@builtin(global_invocation_id) cell: vec3<u32>) {
     let size = textureDimensions(volume_out);
     if any(cell >= size) { return; }
-    let p = cameras[0].position_near.xyz + air_light_cell(cameras[0], cell, size);
+    // From the eye, as the probes are read.
+    let p = air_light_cell(cameras[0], cell, size);
     var light = gi_irradiance_with(p, EVERY_WAY, true);
     if light.a < 0.999 {
         // Hidden from the probes around it, the cell is inside something. It

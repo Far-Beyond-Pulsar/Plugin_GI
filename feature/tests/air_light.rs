@@ -155,8 +155,10 @@ fn the_air_over_the_ground_takes_half_the_sky() {
 fn a_dark_room_s_air_takes_no_sky() {
     let Some(gpu) = gpu() else { return };
     const SKY: f32 = 5.0;
+    // The eye metres off the frame's origin: the probes are read from the eye.
     let setup = Setup {
         sky: SKY,
+        eye: Vec3::new(9.0, -4.0, 7.0),
         ..Default::default()
     };
     let eye = setup.world_eye();
