@@ -1010,13 +1010,14 @@ fn the_near_field_shrinks_with_the_block() {
     assert!(shares[2] < 0.05, "{shares:?}");
 }
 
-/// A normal map does not light a floor by itself: a flat grey floor under a
-/// lamp in a black room, its normals tilted by 45 degrees. A seventh of the
-/// hemisphere about such a normal lies below the floor (`(1 - cos 45) / 2`),
-/// and a ray sent there met the floor from inside, a hand's breadth away, and
-/// brought its light back. Nothing else is lit, so there is no indirect light.
-#[test]
-fn a_tilted_normal_brings_no_light_out_of_its_own_surface() {
+/// The lamp's illuminance on the floor of [`tilted_floor`] under it, times the
+/// floor's albedo: what the floor sends out.
+const TILTED_FLOOR: f32 = 0.5 * 100.0 / (2.5 * 2.5);
+
+/// A flat grey floor of roughness `roughness` under a lamp in a black room,
+/// seen from above, its normals tilted by `tilt` radians. Nothing else is
+/// lit, so nothing but the lamp lights the floor.
+fn tilted_floor(tilt: f32, roughness: f32) -> Option<Run> {
     let camera = Camera::perspective_look_at(
         Vec3::new(0.0, 1.4, 0.0),
         Vec3::ZERO,
@@ -1026,16 +1027,17 @@ fn a_tilted_normal_brings_no_light_out_of_its_own_surface() {
         0.05,
         100.0,
     );
-    let Some(mut run) = Run::new(GiQuality::Pixels(TraceBlock::Four), camera, |world| {
-        let grey = helio_mats::MaterialRow::new([0.5, 0.5, 0.5, 1.0], 1.0, 0.0, [1.0; 3], 0.0);
+    Run::new(GiQuality::Pixels(TraceBlock::Four), camera, move |world| {
+        let grey =
+            helio_mats::MaterialRow::new([0.5, 0.5, 0.5, 1.0], roughness, 0.0, [1.0; 3], 0.0);
         mesh_scene::spawn_box_shaded(
             world,
             Vec3::new(0.0, -0.05, 0.0),
             Vec3::new(CEILING_HALF, 0.05, CEILING_HALF),
             grey,
-            |n| {
+            move |n| {
                 if n == Vec3::Y {
-                    Vec3::new(1.0, 1.0, 0.0).normalize()
+                    Vec3::new(tilt.sin(), tilt.cos(), 0.0)
                 } else {
                     n
                 }
@@ -1058,14 +1060,36 @@ fn a_tilted_normal_brings_no_light_out_of_its_own_surface() {
         );
         let entity = world.spawn();
         world.insert(entity, room_light(100.0));
-    }) else {
+    })
+}
+
+/// A normal map does not light a floor by itself: a rough floor, its normals
+/// tilted by 45 degrees. A seventh of the hemisphere about such a normal lies
+/// below the floor (`(1 - cos 45) / 2`), and a ray sent there met the floor
+/// from inside, a hand's breadth away, and brought its light back.
+#[test]
+fn a_tilted_normal_brings_no_light_out_of_its_own_surface() {
+    let Some(mut run) = tilted_floor(std::f32::consts::FRAC_PI_4, 1.0) else {
         return;
     };
     run.settle_means("tilted floor");
     let image = run.signal_mean(32);
     let mean = image.iter().sum::<f32>() / image.len() as f32;
-    // The lamp's illuminance under it, times the floor's albedo.
-    let floor = 0.5 * 100.0 / (2.5f32 * 2.5);
-    eprintln!("tilted floor: {mean} of the {floor} it sends out");
-    assert!(mean < 1e-3 * floor, "{mean} of {floor}");
+    eprintln!("tilted floor: {mean} of the {TILTED_FLOOR} it sends out");
+    assert!(mean < 1e-3 * TILTED_FLOOR, "{mean} of {TILTED_FLOOR}");
+}
+
+/// Nor does a floor show its own light in its gloss: a smooth one, its
+/// normals tilted by 60 degrees. The camera's half angle is 29 degrees, so
+/// every pixel's view is mirrored at least a degree into the floor, and a ray
+/// sent there met the floor it left.
+#[test]
+fn a_tilted_normal_reflects_no_light_of_its_own_surface() {
+    let Some(mut run) = tilted_floor(std::f32::consts::FRAC_PI_3, 0.05) else {
+        return;
+    };
+    run.settle_means("tilted glossy floor");
+    let mean = run.reflections().unwrap().max_element();
+    eprintln!("tilted glossy floor: reflects {mean} of the {TILTED_FLOOR} it sends out");
+    assert!(mean < 1e-3 * TILTED_FLOOR, "{mean} of {TILTED_FLOOR}");
 }

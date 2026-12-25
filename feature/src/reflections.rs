@@ -49,7 +49,7 @@ use helio_frame_api::rays::stream::{
 };
 
 use crate::gather::{
-    depth_texture, dispatch, gbuffer_views, layout, optional_surfaces, storage_texture,
+    depth_texture, dispatch, face_texture, gbuffer_views, layout, optional_surfaces, storage_texture,
     stream_rows, view_entry, AnswerWord, GBuffer, GBufferIn, Groups, HitLighting, HitPorts, SNIPPETS,
 };
 use crate::{buffer, column, compute, entry, storage, texture, uniform, written};
@@ -343,6 +343,7 @@ impl Finish {
 #[derive(Clone, Copy)]
 struct RaysPorts {
     gbuffer: GBufferIn,
+    face: Port<Texture>,
     frame: Port<Buffer>,
     paths: Port<Buffer>,
     hit_light: Port<Buffer>,
@@ -380,12 +381,14 @@ impl GiReflectRaysPass {
         batch: LightBatch,
     ) -> Self {
         let mut entries = surface_entries().to_vec();
+        entries.push(face_texture());
         entries.extend([7, 8, 9, 32, 42].map(|binding| storage(binding, false)));
         let (layout, pipeline) = kernel(device, "reflect_rays", &entries, &[]);
         let finish = Finish::new(device, &out);
         let mut io = Io::default();
         let ports = RaysPorts {
             gbuffer: GBufferIn::declare(&mut io),
+            face: io.read(history::FACE.name, history::FACE),
             frame: io.publish("gi_reflect_frame", REFLECT_FRAME),
             paths: io.publish("gi_reflect_paths", REFLECT_PATHS),
             hit_light: io.publish("gi_reflect_hit_light", REFLECT_HIT_LIGHT),
@@ -493,7 +496,9 @@ impl RenderPass for GiReflectRaysPass {
             hit_head: ctx.lease_buffer(
                 self.io.hit_head, "GI reflect hit head", u64::from(n) * 4),
         });
+        let face = ctx.view(self.io.face);
         let mut entries = surface_bindings(&self.frame, ctx.camera, &g).to_vec();
+        entries.push(view_entry(46, &face));
         entries.push(entry(7, &rows.stream.rays));
         entries.push(entry(8, paths));
         entries.push(entry(9, &rows.texels));

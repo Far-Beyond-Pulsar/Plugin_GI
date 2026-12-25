@@ -240,7 +240,7 @@ pub(crate) fn depth_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 /// The drawn faces ([`history::FACE`], 46).
-fn face_texture() -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn face_texture() -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Uint,

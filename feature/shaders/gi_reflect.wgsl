@@ -162,6 +162,8 @@ struct ReflectPath {
 // The frame's indirect diffuse (`helio_frame_api::lighting::INDIRECT_DIFFUSE`),
 // or one empty element.
 @group(0) @binding(43) var<storage, read> indirect_diffuse: array<vec2<u32>>;
+// The drawn face at a pixel (`history::FACE`, `history_face`).
+@group(0) @binding(46) var surface_face: texture_2d<u32>;
 
 // The share of the screen, from its border, over which a hit goes from its
 // own lighting to the screen's colour, so nothing switches at the edge.
@@ -226,10 +228,16 @@ fn reflect_probes(at: vec3<f32>, v: vec3<f32>, n: vec3<f32>, roughness: f32, own
 }
 
 // A reflection ray off surface `s` at frame point `x` seen from `v`, started
-// off the surface along `off`: the view mirrored about a visible normal of its
-// lobe drawn by `u`, a cone `width` wide there that spreads by what the lobe
-// adds to `spread`, in coordinate space `space`.
-fn reflect_ray(x: vec3<f32>, off: vec3<f32>, s: SurfaceData, v: vec3<f32>, u: vec2<f32>, width: f32, spread: f32, space: u32) -> SceneRay {
+// off the drawn face (its normal `face`, on `v`'s side): the view mirrored
+// about a visible normal of its lobe drawn by `u`, a cone `width` wide there
+// that spreads by what the lobe adds to `spread`, in coordinate space `space`.
+//
+// A normal map or smoothed normals can mirror the view into the drawn face:
+// from there a ray meets the surface it left, and a floor shows its own light
+// along every bump. Such a ray goes on as the face mirrors it, close over the
+// surface, where Cycles bends the normal to send it
+// (`ensure_valid_specular_reflection`).
+fn reflect_ray(x: vec3<f32>, face: vec3<f32>, s: SurfaceData, v: vec3<f32>, u: vec2<f32>, width: f32, spread: f32, space: u32) -> SceneRay {
     let frame = bsdf_frame(s);
     let local = bsdf_local_view(frame, v);
     let alpha = bsdf_alphas(s);
@@ -238,11 +246,13 @@ fn reflect_ray(x: vec3<f32>, off: vec3<f32>, s: SurfaceData, v: vec3<f32>, u: ve
     // A microfacet that turns the ray under the surface carries no light:
     // the mirror's direction stands for it.
     if wi.z <= 1e-3 { wi = reflect(-local, vec3<f32>(0.0, 0.0, 1.0)); }
-    let direction = normalize(bsdf_to_world(frame, wi));
+    var direction = normalize(bsdf_to_world(frame, wi));
+    let over = dot(direction, face);
+    if over < 0.0 { direction -= 2.0 * over * face; }
     let cone = scene_cone_in_space(
         scene_ray_cone(width, min(spread + max(alpha.x, alpha.y), REFLECT_SPREAD_LIMIT), RAY_MASK_ALL),
         space);
-    return SceneRay(x + off * scene_surface_offset(x, width), GI_RAY_REACH, direction, cone);
+    return SceneRay(x + face * scene_surface_offset(x, width), GI_RAY_REACH, direction, cone);
 }
 
 fn reflect_no_ray() -> SceneRay {
@@ -265,7 +275,7 @@ fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
     if want {
         let v = normalize(reflect_frame.eye.xyz - r.x);
         let pixel = reflect_frame.tuning.y * max(dot(r.x - reflect_frame.eye.xyz, reflect_frame.forward.xyz), 0.0);
-        ray = reflect_ray(r.x, r.n, surface_data(vec3<f32>(1.0), r.n, r.roughness, 0.0, vec3<f32>(0.0)), v,
+        ray = reflect_ray(r.x, history_face(textureLoad(surface_face, p, 0).r), surface_data(vec3<f32>(1.0), r.n, r.roughness, 0.0, vec3<f32>(0.0)), v,
             texel_sample(i, reflect_frame.info.y, 7u), f32(side) * pixel, 0.0, reflect_frame.info.w);
     }
     // The workgroup's rays in one block of the stream: neighbours' together.
