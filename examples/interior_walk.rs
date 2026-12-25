@@ -266,7 +266,9 @@ fn number(key: &str) -> Option<u32> {
 /// The temporal resolve asked for (`HELIO_TSR`).
 fn tsr() -> Option<helio::TsrQuality> {
     let name = std::env::var("HELIO_TSR").ok()?;
-    let known = helio::TsrQuality::from_name(&name);
+    let known = helio::TsrQuality::ALL
+        .into_iter()
+        .find(|quality| quality.name() == name);
     assert!(
         known.is_some(),
         "HELIO_TSR={name}: not one of {:?}",
