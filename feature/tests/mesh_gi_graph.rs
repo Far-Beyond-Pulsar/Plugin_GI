@@ -109,7 +109,9 @@ fn a_mesh_scene_s_probes_trace_its_meshes_on_frames_with_a_tlas() {
         read(
             &device,
             &queue,
-            renderer.buffer_of(helio_pass_gi::GI_PROBES).expect("the probes"),
+            renderer
+                .buffer_of(helio_pass_gi::GI_PROBES)
+                .expect("the probes"),
         )
     };
     // No TLAS published: every ray misses, and the probes hold.
