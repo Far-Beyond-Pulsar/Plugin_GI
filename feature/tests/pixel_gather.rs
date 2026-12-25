@@ -819,9 +819,11 @@ fn a_sunlit_spot_lights_the_floor_as_the_integral_says_and_evenly() {
     assert!(most < 256.0, "{most}");
 }
 
-/// The window of [`light_through_a_window_is_found_and_kept`]'s room,
+/// The window of [`light_through_a_window`]'s room,
 /// in its wall at x = `CEILING_HALF`: from and to, up and along.
 const WINDOW: [[f32; 2]; 2] = [[1.0, -0.8], [2.2, 0.8]];
+/// How thick the wall round it is.
+const WINDOW_WALL: f32 = 0.05;
 /// The street's houses: how far each front is from the room's middle, and from
 /// and to along z.
 const HOUSES: [[f32; 3]; 4] = [
@@ -847,6 +849,12 @@ fn through_the_window(x: f32, z: f32, radiance: impl Fn(f32, f32) -> f32) -> f32
         .map(|i| {
             let up = y0 + (y1 - y0) * at(i % STEPS);
             let along = z0 + (z1 - z0) * at(i / STEPS) - z;
+            // (The wall is thick: its outer edge hides some of what the inner
+            // one lets in.)
+            let out = (across + WINDOW_WALL) / across;
+            if !(y0..=y1).contains(&(up * out)) || !(z0..=z1).contains(&(z + along * out)) {
+                return 0.0;
+            }
             let far = across * across + up * up + along * along;
             radiance(up / across, along / across) * up * across / (far * far) * piece
         })
@@ -873,119 +881,125 @@ fn street_radiance(x: f32, z: f32, up: f32, along: f32) -> f32 {
 
 /// All the light a dark room has comes through its window, from a sunlit street
 /// (fronts at several distances) or from the sky: some cosine ray in a hundred
-/// finds it. The floor has half its light within 16 frames, and then the
+/// finds it. The floor has four fifths of its light within 16 frames, and then the
 /// integral's, however long the guide goes on learning (`gi_guide.wgsl`).
-#[test]
-fn light_through_a_window_is_found_and_kept() {
-    for street in [true, false] {
-        let camera = Camera::perspective_look_at(
-            Vec3::new(0.0, 1.4, 0.0),
-            Vec3::ZERO,
-            Vec3::Z,
-            1.6,
-            1.0,
-            0.05,
-            100.0,
-        );
-        let sky = AmbientLight {
-            color: [1.0; 3],
-            intensity: if street { 0.0 } else { 3.0 },
+fn light_through_a_window(street: bool) {
+    let camera = Camera::perspective_look_at(
+        Vec3::new(0.0, 1.4, 0.0),
+        Vec3::ZERO,
+        Vec3::Z,
+        1.6,
+        1.0,
+        0.05,
+        100.0,
+    );
+    let sky = AmbientLight {
+        color: [1.0; 3],
+        intensity: if street { 0.0 } else { 3.0 },
+    };
+    let (quality, direct) = (
+        GiQuality::Pixels(TraceBlock::One),
+        DirectSettings::default(),
+    );
+    let Some(mut run) = Run::under_sky(quality, direct, sky, camera, |world| {
+        let mut black = |from: Vec3, to: Vec3| {
+            let (centre, half) = (0.5 * (from + to), 0.5 * (to - from));
+            mesh_scene::spawn_surface_box(world, centre, half, [0.0; 3], 0.0, 0.8, 1.0);
         };
-        let (quality, direct) = (
-            GiQuality::Pixels(TraceBlock::One),
-            DirectSettings::default(),
-        );
-        let Some(mut run) = Run::under_sky(quality, direct, sky, camera, |world| {
-            let mut black = |from: Vec3, to: Vec3| {
-                let (centre, half) = (0.5 * (from + to), 0.5 * (to - from));
-                mesh_scene::spawn_surface_box(world, centre, half, [0.0; 3], 0.0, 0.8, 1.0);
-            };
-            let (h, top) = (CEILING_HALF, CEILING);
-            black(Vec3::new(-h, -0.1, -h), Vec3::new(h, 0.0, h));
-            black(Vec3::new(-h, top, -h), Vec3::new(h + 0.05, top + 0.1, h));
-            black(Vec3::new(-h - 0.1, -0.1, -h), Vec3::new(-h, top + 0.1, h));
-            for z in [-h - 0.05, h + 0.05] {
-                black(
-                    Vec3::new(-h - 0.1, -0.1, z - 0.05),
-                    Vec3::new(h + 0.05, top + 0.1, z + 0.05),
-                );
-            }
-            // The wall round the window.
-            let [[y0, z0], [y1, z1]] = WINDOW;
-            for ((ya, za), (yb, zb)) in [
-                ((-0.1, -h), (y0, h)),
-                ((y1, -h), (top, h)),
-                ((y0, -h), (y1, z0)),
-                ((y0, z1), (y1, h)),
-            ] {
-                black(Vec3::new(h, ya, za), Vec3::new(h + 0.05, yb, zb));
-            }
-            if !street {
-                return;
-            }
-            for [front, from, to] in HOUSES {
-                spawn_box(
-                    world,
-                    Vec3::new(front + 0.5, 0.5 * HOUSE_HEIGHT, 0.5 * (from + to)),
-                    Vec3::new(0.5, 0.5 * HOUSE_HEIGHT, 0.5 * (to - from)),
-                    [1.0; 3],
-                );
-            }
-            let mut sun = room_light(STREET_SUN);
-            sun.light_type = 0;
-            sun.color_intensity = [1.0, 1.0, 1.0, STREET_SUN];
-            let way = STREET_SUN_WAY.normalize();
-            sun.direction_outer = [way.x, way.y, way.z, 0.0];
-            let entity = world.spawn();
-            world.insert(entity, sun);
-        }) else {
-            return;
-        };
-        let texels = run.until("a signal", |run| {
-            let [s0, _] = run.signal()?;
-            s0.iter().any(|v| *v > 0.0).then_some(s0.len() / 4)
-        });
-        let width = (texels as f64).sqrt() as usize;
-        // (The camera's right is the scene's -x, its down +z.)
-        let across =
-            |x: usize| (1.0 - (x as f32 + 0.5) / width as f32 * 2.0) * 1.4 * (0.8f32).tan();
-        let truth: f32 = (0..texels)
-            .map(|i| {
-                let (x, z) = (across(i % width), across(i / width));
-                through_the_window(x, z, |up, along| {
-                    if street {
-                        street_radiance(x, z, up, along)
-                    } else {
-                        3.0
-                    }
-                })
-            })
-            .sum();
-        // `frames` frames' light, over the integral's, and the share of their
-        // rays that leave the room.
-        let mut over = |frames: usize| {
-            let (mut light, mut out) = (0.0, 0);
-            for _ in 0..frames {
-                run.frame();
-                let [s0, _] = run.signal().unwrap();
-                light += s0.chunks(4).map(|t| t[0]).sum::<f32>();
-                out += s0.chunks(4).filter(|t| t[3] > 9.5).count();
-            }
-            let got = light / frames as f32 / truth;
-            let out = out as f32 / (frames * texels) as f32;
-            eprintln!("street {street}: {got:.3} of the integral, {out:.3} of the rays go out");
-            got
-        };
-        over(8);
-        let early = over(8);
-        for frames in [16, 32, 64] {
-            over(frames);
+        let (h, top) = (CEILING_HALF, CEILING);
+        black(Vec3::new(-h, -0.1, -h), Vec3::new(h, 0.0, h));
+        black(Vec3::new(-h, top, -h), Vec3::new(h + 0.05, top + 0.1, h));
+        black(Vec3::new(-h - 0.1, -0.1, -h), Vec3::new(-h, top + 0.1, h));
+        for z in [-h - 0.05, h + 0.05] {
+            black(
+                Vec3::new(-h - 0.1, -0.1, z - 0.05),
+                Vec3::new(h + 0.05, top + 0.1, z + 0.05),
+            );
         }
-        let late = over(64);
-        let what = if street { "the street" } else { "the sky" };
-        assert!(early > 0.65, "{what}: {early} of its light by frame 16");
-        assert!((late - 1.0).abs() < 0.05, "{what}: {late} of its light");
+        // The wall round the window.
+        let [[y0, z0], [y1, z1]] = WINDOW;
+        for ((ya, za), (yb, zb)) in [
+            ((-0.1, -h), (y0, h)),
+            ((y1, -h), (top, h)),
+            ((y0, -h), (y1, z0)),
+            ((y0, z1), (y1, h)),
+        ] {
+            black(Vec3::new(h, ya, za), Vec3::new(h + WINDOW_WALL, yb, zb));
+        }
+        if !street {
+            return;
+        }
+        for [front, from, to] in HOUSES {
+            spawn_box(
+                world,
+                Vec3::new(front + 0.5, 0.5 * HOUSE_HEIGHT, 0.5 * (from + to)),
+                Vec3::new(0.5, 0.5 * HOUSE_HEIGHT, 0.5 * (to - from)),
+                [1.0; 3],
+            );
+        }
+        let mut sun = room_light(STREET_SUN);
+        sun.light_type = 0;
+        sun.color_intensity = [1.0, 1.0, 1.0, STREET_SUN];
+        let way = STREET_SUN_WAY.normalize();
+        sun.direction_outer = [way.x, way.y, way.z, 0.0];
+        let entity = world.spawn();
+        world.insert(entity, sun);
+    }) else {
+        return;
+    };
+    let texels = run.until("a signal", |run| {
+        let [s0, _] = run.signal()?;
+        s0.iter().any(|v| *v > 0.0).then_some(s0.len() / 4)
+    });
+    let width = (texels as f64).sqrt() as usize;
+    // (The camera's right is the scene's -x, its down +z.)
+    let across = |x: usize| (1.0 - (x as f32 + 0.5) / width as f32 * 2.0) * 1.4 * (0.8f32).tan();
+    let truth: f32 = (0..texels)
+        .map(|i| {
+            let (x, z) = (across(i % width), across(i / width));
+            through_the_window(x, z, |up, along| {
+                if street {
+                    street_radiance(x, z, up, along)
+                } else {
+                    3.0
+                }
+            })
+        })
+        .sum();
+    // `frames` frames' light, over the integral's, and the share of their
+    // rays that leave the room.
+    let mut over = |frames: usize| {
+        let (mut light, mut out) = (0.0, 0);
+        for _ in 0..frames {
+            run.frame();
+            let [s0, _] = run.signal().unwrap();
+            light += s0.chunks(4).map(|t| t[0]).sum::<f32>();
+            out += s0.chunks(4).filter(|t| t[3] > 9.5).count();
+        }
+        let got = light / frames as f32 / truth;
+        let out = out as f32 / (frames * texels) as f32;
+        eprintln!("street {street}: {got:.3} of the integral, {out:.3} of the rays go out");
+        got
+    };
+    over(8);
+    let early = over(8);
+    for frames in [16, 32, 64] {
+        over(frames);
     }
+    let late = over(64);
+    let what = if street { "the street" } else { "the sky" };
+    assert!(early > 0.8, "{what}: {early} of its light by frame 16");
+    assert!((late - 1.0).abs() < 0.05, "{what}: {late} of its light");
+}
+
+#[test]
+fn a_streets_light_through_a_window_is_found_and_kept() {
+    light_through_a_window(true);
+}
+
+#[test]
+fn the_skys_light_through_a_window_is_found_and_kept() {
+    light_through_a_window(false);
 }
 
 /// The sun over a closed room, a thousand times its lamp's light: the light tree
