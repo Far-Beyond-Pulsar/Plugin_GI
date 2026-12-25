@@ -724,10 +724,10 @@ impl ApplicationHandler for App {
                     PerfOverlayMode::PassOutput => PerfOverlayMode::Disabled,
                 };
                 if let Ok(mut renderer) = state.renderer.try_borrow_mut() {
-                    if let Some(pass) =
-                        renderer.find_pass_mut::<helio_pass_perf_overlay::PerfOverlayPass>()
+                    if let Some(overlay) =
+                        renderer.offered(helio_pass_perf_overlay::PERF_OVERLAY)
                     {
-                        pass.set_mode(state.perf_overlay_mode);
+                        overlay.0.lock().unwrap().set_mode(state.perf_overlay_mode);
                     }
                 }
                 println!("[debug] perf overlay mode = {:?}", state.perf_overlay_mode);
@@ -745,10 +745,10 @@ impl ApplicationHandler for App {
             } => {
                 state.debug_overlay_enabled = !state.debug_overlay_enabled;
                 if let Ok(mut renderer) = state.renderer.try_borrow_mut() {
-                    if let Some(pass) =
-                        renderer.find_pass_mut::<helio_pass_debug_overlay::DebugOverlayPass>()
+                    if let Some(overlay) =
+                        renderer.offered(helio_pass_debug_overlay::DEBUG_OVERLAY)
                     {
-                        pass.set_enabled(state.debug_overlay_enabled);
+                        overlay.0.lock().unwrap().enabled = state.debug_overlay_enabled;
                     }
                 }
                 println!("[debug] debug overlay = {}", state.debug_overlay_enabled);
@@ -945,7 +945,7 @@ impl AppState {
             let dump = std::env::var("HELIO_REFERENCE_DUMP").ok();
             if dump.is_some() && self.capture.upcoming() + 1 == self.capture.at() {
                 if let Some(display) =
-                    renderer.find_pass::<helio_pass_reference::ReferenceDisplay>()
+                    renderer.offered(helio_pass_reference::REFERENCE_HANDLE)
                 {
                     display.request_snapshot();
                 }

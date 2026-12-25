@@ -11,9 +11,11 @@ use std::sync::{Arc, Mutex};
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Vec3};
 use helio_core::{
-    BufferHandle, GpuCameraUniforms, PassContext, PrepareContext, RenderGraph, RenderPass,
-    Result as HelioResult, SceneBufferProjection, SceneInput,
+    BufferHandle, GpuCameraUniforms, PassContext, PortReads, PrepareContext, RenderGraph,
+    RenderPass, Result as HelioResult, SceneBufferProjection, SceneInput,
 };
+use helio_core::graph::ports::{Access, Buffer, Io, Port, PortDecl};
+use helio_core::render_environment::ENVIRONMENT;
 use helio_feature_api::{BuildEnv, FeatureSet, FrameDesc, NodeBuild, NodeRegistry};
 use helio_frame_api::rays::light_samples;
 use helio_frame_api::rays::radiance_cache::{self, RadianceCacheEntry, RadianceCacheSlot};
@@ -252,6 +254,8 @@ pub type Origin = Arc<Mutex<DVec3>>;
 
 /// The analytic tracer's pass for one stream.
 struct AnalyticPass {
+    decls: Vec<PortDecl>,
+    io: stream::StreamPorts,
     stream: Stream,
     id: TracerId,
     shapes: Shapes,
@@ -263,8 +267,6 @@ struct AnalyticPass {
     /// What an occlusion stream binds for its surfaces.
     no_surfaces: wgpu::Buffer,
     count: u32,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
 impl AnalyticPass {
@@ -336,11 +338,11 @@ impl AnalyticPass {
                 mapped_at_creation: false,
             })
         };
-        let mut writes = vec![stream.hits];
-        writes.extend(stream.surfaces);
+        let mut io = Io::default();
+        let ports = stream.declare_tracer(&mut io);
         Self {
-            reads: helio_frame_api::static_names(&[stream.header, stream.rays, stream.hits]),
-            writes: helio_frame_api::static_names(&writes),
+            decls: io.into_ports(),
+            io: ports,
             stream,
             id,
             shapes,
@@ -360,12 +362,8 @@ impl RenderPass for AnalyticPass {
         "AnalyticTracer"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -392,17 +390,17 @@ impl RenderPass for AnalyticPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
+        let written = |port: Port<Buffer>| ctx.written(port).then(|| ctx.buffer(port));
         let (Some(header), Some(rays), Some(hits)) = (
-            binding(self.stream.header),
-            binding(self.stream.rays),
-            binding(self.stream.hits),
+            written(self.io.header),
+            written(self.io.rays),
+            written(self.io.hits),
         ) else {
             return Ok(());
         };
-        let surfaces = match self.stream.surfaces {
-            Some(name) => binding(name),
-            None => Some(&self.no_surfaces),
+        let surfaces = match self.io.surfaces {
+            Some(port) => written(port),
+            None => Some(self.no_surfaces.clone()),
         };
         let Some(surfaces) = surfaces else {
             return Ok(());
@@ -418,15 +416,14 @@ impl RenderPass for AnalyticPass {
             label: Some("analytic tracer"),
             layout: &self.layout,
             entries: &[
-                entry(0, header),
-                entry(1, rays),
-                entry(2, hits),
-                entry(3, surfaces),
+                entry(0, &header),
+                entry(1, &rays),
+                entry(2, &hits),
+                entry(3, &surfaces),
                 entry(4, &self.rows),
                 entry(5, &self.info),
             ],
         });
-        let header = header.clone();
         let mut cmds = ctx.graphics_cmds();
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("analytic tracer"),
@@ -464,10 +461,9 @@ pub fn analytic_tracer(shapes: Shapes, origin: Origin) -> Tracer {
 /// A late tracer's pass: it traces nothing, and answers its stream short
 /// while `late` is set (a kind whose kernels still compile).
 struct LatePass {
+    decls: Vec<PortDecl>,
     late: Arc<std::sync::atomic::AtomicBool>,
     answers: Arc<stream::Answers>,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
 impl RenderPass for LatePass {
@@ -475,12 +471,8 @@ impl RenderPass for LatePass {
         "LateTracer"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, _ctx: &mut PassContext) -> HelioResult<()> {
@@ -497,11 +489,12 @@ pub fn late_tracer(late: Arc<std::sync::atomic::AtomicBool>) -> Tracer {
         name: "late",
         supported: Arc::new(|_| true),
         trace: Arc::new(move |build, stream, _| {
+            let mut io = Io::default();
+            stream.declare_tracer(&mut io);
             let pass = LatePass {
+                decls: io.into_ports(),
                 late: late.clone(),
                 answers: stream::answers(build.env, stream),
-                reads: helio_frame_api::static_names(&[stream.header, stream.hits]),
-                writes: helio_frame_api::static_names(&[stream.hits]),
             };
             build.graph.add_pass(Box::new(pass));
             Ok(())
@@ -515,6 +508,9 @@ pub fn late_tracer(late: Arc<std::sync::atomic::AtomicBool>) -> Tracer {
 /// cache's frame, slots and entries as they are published, for the test to
 /// read.
 struct Capture {
+    decls: Vec<PortDecl>,
+    /// GI's frame and probes, then the cache's frame, slots and entries.
+    io: [Port<Buffer>; 5],
     out: Arc<Mutex<Option<[wgpu::Buffer; 2]>>>,
     cache: Arc<Mutex<Option<[wgpu::Buffer; 3]>>>,
 }
@@ -524,26 +520,18 @@ impl RenderPass for Capture {
         "Capture"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            GI_FRAME,
-            GI_PROBES,
-            radiance_cache::FRAME,
-            radiance_cache::SLOTS,
-            radiance_cache::ENTRIES,
-        ]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let binding = |name: &str| ctx.registry.buffer_binding(name).cloned();
-        if let (Some(frame), Some(probes)) = (binding(GI_FRAME), binding(GI_PROBES)) {
+        let [frame, probes, cache_frame, slots, entries] = self
+            .io
+            .map(|port| ctx.written(port).then(|| ctx.buffer(port)));
+        if let (Some(frame), Some(probes)) = (frame, probes) {
             *self.out.lock().unwrap() = Some([frame, probes]);
         }
-        if let (Some(frame), Some(slots), Some(entries)) = (
-            binding(radiance_cache::FRAME),
-            binding(radiance_cache::SLOTS),
-            binding(radiance_cache::ENTRIES),
-        ) {
+        if let (Some(frame), Some(slots), Some(entries)) = (cache_frame, slots, entries) {
             *self.cache.lock().unwrap() = Some([frame, slots, entries]);
         }
         Ok(())
@@ -619,6 +607,9 @@ fn read_cache(@builtin(global_invocation_id) id: vec3<u32>) {
 /// A pass reading (and marking) the frame's radiance cache at the test's
 /// queries after GI's node, as a reader outside GI does.
 struct CacheReader {
+    decls: Vec<PortDecl>,
+    /// The cache's frame, slots and entries.
+    io: [Port<Buffer>; 3],
     queries: CacheQueries,
     origin: Origin,
     layout: wgpu::BindGroupLayout,
@@ -696,7 +687,16 @@ impl CacheReader {
                 mapped_at_creation: false,
             })
         };
+        let mut io = Io::default();
+        let kept = Access::StorageReadWrite;
+        let ports = [
+            io.optional("radiance_cache_frame", radiance_cache::FRAME),
+            io.modify("radiance_cache_slots", radiance_cache::SLOTS, kept),
+            io.modify("radiance_cache_entries", radiance_cache::ENTRIES, kept),
+        ];
         Self {
+            decls: io.into_ports(),
+            io: ports,
             queries,
             origin,
             layout,
@@ -714,16 +714,8 @@ impl RenderPass for CacheReader {
         "CacheReader"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            radiance_cache::FRAME,
-            radiance_cache::SLOTS,
-            radiance_cache::ENTRIES,
-        ]
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        &[radiance_cache::SLOTS, radiance_cache::ENTRIES]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -759,12 +751,10 @@ impl RenderPass for CacheReader {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let (Some(frame), Some(slots), Some(entries)) = (
-            binding(radiance_cache::FRAME),
-            binding(radiance_cache::SLOTS),
-            binding(radiance_cache::ENTRIES),
-        ) else {
+        let [Some(frame), Some(slots), Some(entries)] = self
+            .io
+            .map(|port| ctx.written(port).then(|| ctx.buffer(port)))
+        else {
             return Ok(());
         };
         if self.count == 0 {
@@ -781,9 +771,9 @@ impl RenderPass for CacheReader {
             label: Some("cache reader"),
             layout: &self.layout,
             entries: &[
-                entry(0, frame),
-                entry(1, slots),
-                entry(2, entries),
+                entry(0, &frame),
+                entry(1, &slots),
+                entry(2, &entries),
                 entry(3, &self.input),
                 entry(4, &self.out),
                 entry(5, &self.info),
@@ -976,9 +966,10 @@ pub fn build(
 
 /// The names of `graph`'s passes, in order.
 pub fn pass_names(graph: &RenderGraph) -> Vec<String> {
-    (0..graph.pass_count())
-        .filter_map(|index| graph.pass_declaration(index))
-        .map(|pass| pass.pass.to_string())
+    graph
+        .pass_identities()
+        .into_iter()
+        .map(|pass| pass.name.to_string())
         .collect()
 }
 
@@ -1017,7 +1008,17 @@ impl Harness {
         );
         let captured = Arc::new(Mutex::new(None));
         let cache = Arc::new(Mutex::new(None));
+        let mut io = Io::default();
+        let ports = [
+            io.optional("gi_frame", GI_FRAME),
+            io.optional("gi_probes", GI_PROBES),
+            io.optional("radiance_cache_frame", radiance_cache::FRAME),
+            io.optional("radiance_cache_slots", radiance_cache::SLOTS),
+            io.optional("radiance_cache_entries", radiance_cache::ENTRIES),
+        ];
         graph.add_pass(Box::new(Capture {
+            decls: io.into_ports(),
+            io: ports,
             out: captured.clone(),
             cache: cache.clone(),
         }));
@@ -1117,28 +1118,26 @@ impl Harness {
 
     /// Renders a frame without waiting for it.
     pub fn submit(&mut self) {
-        let mut registry = helio_core::ResourceRegistry::empty();
         let sky = self.setup.sky;
-        registry.write(
-            helio_core::resource_keys::render_environment(),
-            helio_core::RenderEnvironment {
-                clear_color: [0.0; 4],
-                ambient_color: [1.0; 3],
-                ambient_intensity: sky,
-                tlas: None,
-            },
-            "test",
-        );
-        if let Some(frame) = &self.atmosphere {
-            use helio_frame_api::lighting::sky::SKY_FRAME;
-            registry.write(
-                helio_core::ResourceKey::<&wgpu::Buffer>::new(SKY_FRAME),
-                frame,
-                "test",
+        if let Some(column) = self.graph.host(ENVIRONMENT) {
+            self.graph.set_value(
+                column,
+                helio_core::RenderEnvironment {
+                    clear_color: [0.0; 4],
+                    ambient_color: [1.0; 3],
+                    ambient_intensity: sky,
+                    tlas: None,
+                },
             );
         }
+        if let Some(frame) = &self.atmosphere {
+            use helio_frame_api::lighting::sky::SKY_FRAME;
+            if let Some(column) = self.graph.host(SKY_FRAME) {
+                self.graph.set_buffer(column, frame);
+            }
+        }
         self.graph
-            .execute_with_registry(&self.scene, &self.target, &self.depth, &mut registry)
+            .execute(&self.scene, &self.target, &self.depth)
             .expect("the frame renders");
         self.scene.frame += 1;
     }

@@ -17,7 +17,7 @@ use helio::{
 };
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_pass_denoise::RadianceDenoisePass;
-use helio_pass_gi::{GiReflectResolvePass, GiResolvePass, GiSettings};
+use helio_pass_gi::GiSettings;
 
 mod mesh_scene;
 use mesh_scene::{adapter, indirect, read, read_texture, scene_db, spawn_surface_box};
@@ -194,8 +194,8 @@ impl Room {
         self.rays.publish(&mut self.renderer);
         self.renderer.render(&camera, &self.target).unwrap();
         self.renderer
-            .find_pass_matching::<RadianceDenoisePass>(|p| p.signal().name == "gi_reflections")
-            .and_then(RadianceDenoisePass::textures)
+            .offered(helio_pass_denoise::radiance_probe("gi_reflections"))
+            .and_then(|probe| probe.textures())
             .is_some()
     }
 
@@ -210,8 +210,8 @@ impl Room {
     fn reflections(&self) -> Vec<f32> {
         let textures = self
             .renderer
-            .find_pass_matching::<RadianceDenoisePass>(|p| p.signal().name == "gi_reflections")
-            .and_then(RadianceDenoisePass::textures)
+            .offered(helio_pass_denoise::radiance_probe("gi_reflections"))
+            .and_then(|probe| probe.textures())
             .unwrap();
         read_texture(&self.device, &self.queue, &textures[0])
             .chunks(4)
@@ -227,12 +227,12 @@ impl Room {
         let mut sum = Vec::new();
         for _ in 0..frames {
             self.hold(0.0, 1);
-            let pass = self.renderer.find_pass::<GiReflectResolvePass>().unwrap();
-            let light = read_texture(
-                &self.device,
-                &self.queue,
-                &pass.signal_textures().unwrap()[0],
-            );
+            let signal = GiSettings::default()
+                .reflection_config()
+                .expect("reflections are on")
+                .signal();
+            let traced = self.renderer.view_of(signal.input(0)).expect("the traced signal");
+            let light = read_texture(&self.device, &self.queue, traced.texture());
             sum.resize(light.len() / 4, 0.0);
             for (sum, t) in sum.iter_mut().zip(light.chunks(4)) {
                 *sum += if t[3] < 0.0 {
@@ -246,8 +246,11 @@ impl Room {
     }
 
     fn diffuse(&self) -> Vec<f32> {
-        let resolve = self.renderer.find_pass::<GiResolvePass>().unwrap();
-        let words = read(&self.device, &self.queue, resolve.irradiance().unwrap());
+        let irradiance = self
+            .renderer
+            .buffer_of(helio_pass_gi::GI_IRRADIANCE)
+            .expect("the indirect diffuse");
+        let words = read(&self.device, &self.queue, irradiance);
         // The first half: the fronts.
         indirect(&words[..words.len() / 2])
             .iter()

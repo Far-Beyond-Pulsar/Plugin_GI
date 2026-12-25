@@ -38,14 +38,23 @@
 //! [`eye`]).
 
 use glam::{DVec3, Vec3};
-use helio_core::graph::ResourceBuilder;
-use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
+use helio_core::graph::ports::{
+    Access, Buffer, Contract, Io, Layout, Opt, Port, PortDecl, Ports, Texture, Value,
+};
+use helio_core::render_environment::ENVIRONMENT;
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderEnvironment, RenderPass,
+    Result as HelioResult,
+};
+use helio_frame_api::gbuffer;
 use helio_frame_api::lighting::{
     VIEW_REMAPS, VIEW_REMAPS_BYTES, VIEW_REMAP_SPACES, VIEW_REMAP_SPACES_BYTES,
 };
 use helio_frame_api::rays::light_samples::{LightBatch, LightPdfBatch, PixelsSampled};
 use helio_frame_api::rays::radiance_cache;
-use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, SurfaceDetail};
+use helio_frame_api::rays::stream::{
+    self, RayClass, Stream, StreamBuffers, StreamPorts, SurfaceDetail,
+};
 use helio_frame_api::sampling::HASH_SNIPPET;
 use std::collections::VecDeque;
 
@@ -128,11 +137,11 @@ pub fn pdf_batch(config: &GiConfig) -> LightPdfBatch {
 /// GI's own graph keys between its passes: this frame's update and reset
 /// lists, the frame's rays (`GiTrace`), what each ray's light waits on
 /// (`GiPending`) and whether anything answered.
-const GI_LISTS: &str = "gi_lists";
-const GI_TRACE: &str = "gi_trace";
-const GI_PENDING: &str = "gi_pending";
-const GI_PROBE_EMISSION: &str = "gi_probe_emission";
-const GI_ANSWERED: &str = "gi_answered";
+const GI_LISTS: Contract<Buffer> = column("gi_lists", 4);
+const GI_TRACE: Contract<Buffer> = column("gi_trace", TRACE_BYTES);
+const GI_PENDING: Contract<Buffer> = column("gi_pending", PENDING_BYTES);
+const GI_PROBE_EMISSION: Contract<Buffer> = column("gi_probe_emission", 8);
+const GI_ANSWERED: Contract<Buffer> = column("gi_answered", 4);
 
 /// `GiTrace` (`gi_rays.wgsl`).
 #[repr(C)]
@@ -140,6 +149,16 @@ const GI_ANSWERED: &str = "gi_answered";
 struct GpuTrace {
     eye: [f32; 4],
     info: [u32; 4],
+}
+
+/// A buffer column of the plugin's own passes, `stride` bytes a row.
+pub(crate) const fn column(name: &'static str, stride: u64) -> Contract<Buffer> {
+    Contract::buffer(name, Layout { id: name, stride })
+}
+
+/// The buffer of a port whose producer ran this frame.
+pub(crate) fn written(ctx: &PassContext, port: Port<Buffer>) -> Option<wgpu::Buffer> {
+    ctx.written(port).then(|| ctx.buffer(port))
 }
 
 const TRACE_BYTES: u64 = std::mem::size_of::<GpuTrace>() as u64;
@@ -507,9 +526,46 @@ impl Default for GiConfig {
     }
 }
 
+/// Where the probe clipmap was placed this frame: what a host or test reads
+/// the probes by (`renderer.offered(GI_CLIPMAP)`).
+pub const GI_CLIPMAP: Contract<Value<Clipmap>> =
+    Contract::<Value<Clipmap>>::value("gi_clipmap", "helio.gi.clipmap");
+
 /// The start of the probes' update (module docs): GI's stream's generator
 /// (its probe rays; the cache's follow).
+/// The probe update's pins.
+#[derive(Clone, Copy)]
+pub struct GiUpdatePorts {
+    pub environment: Opt<Value<RenderEnvironment>>,
+    pub frame: Port<Buffer>,
+    pub probes: Port<Buffer>,
+    pub lists: Port<Buffer>,
+    pub trace: Port<Buffer>,
+    pub answered: Port<Buffer>,
+    pub clipmap: Port<Value<Clipmap>>,
+    pub rays: StreamPorts,
+}
+
+impl Ports for GiUpdatePorts {
+    fn declare(io: &mut Io) -> Self {
+        // The stream's contracts do not depend on its capacity.
+        let stream = gi_stream(&GiConfig::default());
+        Self {
+            environment: io.host_maybe("render_environment", ENVIRONMENT),
+            frame: io.publish("gi_frame", GI_FRAME),
+            probes: io.publish("gi_probes", GI_PROBES),
+            lists: io.publish("gi_lists", GI_LISTS),
+            trace: io.publish("gi_trace", GI_TRACE),
+            answered: io.publish("gi_answered", GI_ANSWERED),
+            clipmap: io.publish("gi_clipmap", GI_CLIPMAP),
+            rays: stream.declare_owner(io),
+        }
+    }
+}
+
 pub struct GiPass {
+    decls: Vec<PortDecl>,
+    io: GiUpdatePorts,
     config: GiConfig,
     stream: Stream,
     /// The probe stream's answers, started each frame.
@@ -522,7 +578,6 @@ pub struct GiPass {
     /// The frame's statistics and the probe stream's count in them.
     stats: helio_core::FrameStats,
     stat: helio_core::StatSlot,
-    writes: &'static [&'static str],
     /// This frame's probe counts: updated, reset; its probes to update and
     /// those that came in.
     counts: [u32; 2],
@@ -564,7 +619,10 @@ impl GiPass {
         let pipeline_layout = pipeline_layout(device, "GI update", &layout);
         let pipeline = |entry: &str| compute(device, &module, &pipeline_layout, entry, &[]);
         let stream = gi_stream(&config);
+        let (decls, io) = GiUpdatePorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             config,
             stream,
             answers,
@@ -575,16 +633,6 @@ impl GiPass {
             cache: helio_core::gpu_cache::GpuCache::new(),
             stats: stats.clone(),
             stat: stream.stat(stats),
-            writes: helio_frame_api::static_names(&[
-                GI_FRAME,
-                GI_PROBES,
-                GI_LISTS,
-                GI_TRACE,
-                GI_ANSWERED,
-                stream.header,
-                stream.rays,
-                stream.hits,
-            ]),
             counts: [0; 2],
             list: Vec::with_capacity(MAX_UPDATES as usize),
             entered: Vec::new(),
@@ -722,15 +770,9 @@ impl RenderPass for GiPass {
         "GI"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[helio_core::resource_keys::RENDER_ENVIRONMENT]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn declare_resources(&self, _builder: &mut ResourceBuilder) {}
 
     fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
         let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
@@ -745,10 +787,8 @@ impl RenderPass for GiPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        let environment = ctx
-            .registry
-            .get::<helio_core::RenderEnvironment>(helio_core::resource_keys::render_environment());
-        let (ambient, intensity) = environment.map_or(([0.5, 0.5, 0.6], 1.0), |e| {
+        let environment = ctx.try_value(self.io.environment);
+        let (ambient, intensity) = environment.as_deref().map_or(([0.5, 0.5, 0.6], 1.0), |e| {
             (e.ambient_color, e.ambient_intensity)
         });
         let sky = Vec3::from(ambient) * intensity;
@@ -771,14 +811,17 @@ impl RenderPass for GiPass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo) {
         let s = &self.state;
-        frame.write_buffer_binding(GI_FRAME, &s.frame, "GI");
-        frame.write_buffer_binding(GI_PROBES, &s.probes, "GI");
-        frame.write_buffer_binding(GI_LISTS, &s.lists, "GI");
-        frame.write_buffer_binding(GI_TRACE, &s.trace, "GI");
-        frame.write_buffer_binding(GI_ANSWERED, &s.answered, "GI");
-        s.rays.publish(&self.stream, frame, "GI");
+        ports.publish_buffer(self.io.frame, &s.frame);
+        ports.publish_buffer(self.io.probes, &s.probes);
+        ports.publish_buffer(self.io.lists, &s.lists);
+        ports.publish_buffer(self.io.trace, &s.trace);
+        ports.publish_buffer(self.io.answered, &s.answered);
+        if let Some(clipmap) = s.clipmap {
+            ports.publish(self.io.clipmap, clipmap);
+        }
+        s.rays.publish(&self.io.rays, ports);
     }
 }
 
@@ -789,7 +832,47 @@ impl RenderPass for GiPass {
 /// views show the probes ([`GI_PROBES_VIEW`]) and the radiance cache's cells
 /// ([`RADIANCE_CACHE_VIEW`]: what a pixel-wide ray's read of the frame's
 /// cache finds at each pixel's surface).
+/// The resolve's pins. The gather's textures are ports of the passes built
+/// with a gather ([`GiResolvePass::with_gather`]), not pins.
+#[derive(Clone, Copy)]
+pub struct GiResolvePorts {
+    pub frame: Port<Buffer>,
+    pub probes: Port<Buffer>,
+    pub normal: Port<Texture>,
+    pub depth: Port<Texture>,
+    pub surface: Opt<Texture>,
+    pub extra: Opt<Texture>,
+    pub view_remaps: Opt<Buffer>,
+    pub view_remap_spaces: Opt<Buffer>,
+    /// The radiance cache's frame, slots and entries.
+    pub cache: [Port<Buffer>; 3],
+    pub irradiance: Port<Buffer>,
+}
+
+impl Ports for GiResolvePorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            frame: io.optional("gi_frame", GI_FRAME),
+            probes: io.optional("gi_probes", GI_PROBES),
+            normal: io.read("normal", gbuffer::NORMAL),
+            depth: io.read("depth", gbuffer::DEPTH),
+            surface: io.maybe("surface", gbuffer::SURFACE),
+            extra: io.maybe("extra", gbuffer::EXTRA),
+            view_remaps: io.maybe("view_remaps", VIEW_REMAPS),
+            view_remap_spaces: io.maybe("view_remap_spaces", VIEW_REMAP_SPACES),
+            cache: [
+                io.optional("radiance_cache_frame", radiance_cache::FRAME),
+                io.optional("radiance_cache_slots", radiance_cache::SLOTS),
+                io.optional("radiance_cache_entries", radiance_cache::ENTRIES),
+            ],
+            irradiance: io.publish("indirect_diffuse", GI_IRRADIANCE),
+        }
+    }
+}
+
 pub struct GiResolvePass {
+    decls: Vec<PortDecl>,
+    io: GiResolvePorts,
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
     /// The pixels' gather it resolves, if any.
@@ -816,13 +899,14 @@ struct ResolveGather {
     uniform: wgpu::Buffer,
     values: [u32; 4],
     written: Option<[u32; 4]>,
-    reads: &'static [&'static str],
+    /// The filtered signal's two textures and the near field.
+    inputs: [Opt<Texture>; 3],
 }
 
 impl GiResolvePass {
     /// The resolve of the pixels' gather: `filtered` (what the frame's
     /// denoiser made of the gather's signal, traced at one pixel a block of
-    /// `side` x `side`) times the near field ([`gather::NEAR_FIELD`]), the
+    /// `side` x `side`) times the near field ([`gather::near_field`]), the
     /// probes' irradiance where it has no light yet.
     pub fn with_gather(
         device: &wgpu::Device,
@@ -844,14 +928,14 @@ impl GiResolvePass {
         );
         let pipeline_layout = pipeline_layout(device, "GI resolve pixels", &layout);
         let pipeline = compute(device, &module, &pipeline_layout, "gi_resolve_pixels", &[]);
-        let mut reads = vec![
-            helio_frame_api::gbuffer::GROUP,
-            helio_frame_api::gbuffer::DEPTH,
-            GI_FRAME,
-            GI_PROBES,
-            gather::NEAR_FIELD,
+        let mut io = Io::default();
+        pass.io = GiResolvePorts::declare(&mut io);
+        let inputs = [
+            io.maybe("gathered0", filtered.textures[0]),
+            io.maybe("gathered1", filtered.textures[1]),
+            io.maybe("near_field", gather::near_field()),
         ];
-        reads.extend(filtered.textures);
+        pass.decls = io.into_ports();
         pass.gather = Some(ResolveGather {
             filtered,
             layout,
@@ -864,7 +948,7 @@ impl GiResolvePass {
             ),
             values: [side, 0, u32::from(filtered.denoiser.is_some()), 0],
             written: None,
-            reads: helio_frame_api::static_names(&reads),
+            inputs,
         });
         pass
     }
@@ -928,7 +1012,10 @@ impl GiResolvePass {
             VIEW_REMAPS_BYTES,
             wgpu::BufferUsages::UNIFORM,
         );
+        let (decls, io) = GiResolvePorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             layout,
             pipeline,
             gather: None,
@@ -1132,20 +1219,8 @@ impl RenderPass for GiResolvePass {
         "GIResolve"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        if let Some(g) = &self.gather {
-            return g.reads;
-        }
-        &[
-            helio_frame_api::gbuffer::GROUP,
-            helio_frame_api::gbuffer::DEPTH,
-            GI_FRAME,
-            GI_PROBES,
-        ]
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        &[GI_IRRADIANCE]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -1157,76 +1232,48 @@ impl RenderPass for GiResolvePass {
         Ok(())
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(helio_frame_api::gbuffer::GROUP);
-        builder.read_optional(helio_frame_api::gbuffer::SURFACE);
-        builder.read_optional(helio_frame_api::gbuffer::EXTRA);
-        builder.read_optional(VIEW_REMAPS);
-        builder.read_optional(VIEW_REMAP_SPACES);
-        for key in [
-            radiance_cache::FRAME,
-            radiance_cache::SLOTS,
-            radiance_cache::ENTRIES,
-        ] {
-            builder.read_optional(key);
-        }
-    }
-
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let (Some(frame), Some(probes)) = (
-            ctx.registry.buffer_binding(GI_FRAME),
-            ctx.registry.buffer_binding(GI_PROBES),
-        ) else {
+        let (Some(frame), Some(probes)) =
+            (written(ctx, self.io.frame), written(ctx, self.io.probes))
+        else {
             self.out = None;
             return Ok(());
         };
-        let Some(gbuffer) = ctx
-            .registry
-            .get::<helio_core::ViewGroup<'_, 4>>(ResourceKey::new(helio_frame_api::gbuffer::GROUP))
-        else {
-            return Err(helio_core::Error::ResourceNotFound(
-                helio_frame_api::gbuffer::GROUP.into(),
-            ));
-        };
-        let remaps = ctx
-            .registry
-            .texture_view(ResourceKey::new(helio_frame_api::gbuffer::SURFACE))
-            .zip(ctx.registry.buffer_binding(VIEW_REMAPS))
-            .zip(ctx.registry.buffer_binding(VIEW_REMAP_SPACES))
-            .map(|((surface, maps), spaces)| (surface, maps, spaces));
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let cache = match (
-            binding(radiance_cache::FRAME),
-            binding(radiance_cache::SLOTS),
-            binding(radiance_cache::ENTRIES),
-        ) {
-            (Some(frame), Some(slots), Some(entries)) => Some([frame, slots, entries]),
+        let normal = ctx.view(self.io.normal);
+        let depth = ctx.view(self.io.depth);
+        let surface = ctx.try_view(self.io.surface);
+        let maps = ctx.try_buffer(self.io.view_remaps);
+        let spaces = ctx.try_buffer(self.io.view_remap_spaces);
+        let remaps = match (&surface, &maps, &spaces) {
+            (Some(surface), Some(maps), Some(spaces)) => Some((surface, maps, spaces)),
             _ => None,
         };
-        let gathered = self.gather.as_ref().and_then(|g| {
-            let view = |name: &'static str| ctx.registry.texture_view(ResourceKey::new(name));
-            Some([
-                view(g.filtered.textures[0])?,
-                view(g.filtered.textures[1])?,
-                view(gather::NEAR_FIELD)?,
-            ])
-        });
-        let extra = ctx
-            .registry
-            .texture_view(ResourceKey::new(helio_frame_api::gbuffer::EXTRA));
+        let held = self.io.cache.map(|port| written(ctx, port));
+        let cache = match &held {
+            [Some(frame), Some(slots), Some(entries)] => Some([frame, slots, entries]),
+            _ => None,
+        };
+        let gathered = self.gather.as_ref().map(|g| g.inputs.map(|h| ctx.try_view(h)));
+        let gathered = match &gathered {
+            Some([Some(a), Some(b), Some(near)]) => Some([a, b, near]),
+            _ => None,
+        };
+        let extra = ctx.try_view(self.io.extra);
+        let camera = ctx.camera.clone();
+        let size = [ctx.width, ctx.height];
         let mut cmds = ctx.graphics_cmds();
         self.record_with_remaps(
             ctx.device,
             ctx.queue,
             &mut cmds,
-            [frame, probes, ctx.camera],
-            gbuffer.views[1],
-            ctx.depth,
-            [ctx.width, ctx.height],
+            [&frame, &probes, &camera],
+            &normal,
+            &depth,
+            size,
             remaps,
             cache,
             gathered,
-            extra,
+            extra.as_ref(),
         );
         Ok(())
     }
@@ -1256,9 +1303,9 @@ impl RenderPass for GiResolvePass {
         VIEWS
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo) {
         if let Some((out, _)) = &self.out {
-            frame.write_buffer_binding(GI_IRRADIANCE, out, "GIResolve");
+            ports.publish_buffer(self.io.irradiance, out);
         }
     }
 }

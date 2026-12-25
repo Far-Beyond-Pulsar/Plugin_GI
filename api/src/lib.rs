@@ -12,6 +12,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, I64Vec3, Vec3};
+use helio_core::graph::ports::{Buffer, Contract, Layout};
 use helio_core::PrepareContext;
 
 /// Levels of the clipmap, each twice as far apart as the one inside it.
@@ -46,10 +47,22 @@ pub const PROBE_WORDS: u32 = 72;
 
 /// Graph keys of what the passes publish: the frame's [`GpuFrame`] and the
 /// probes' records (what `gi_sample` reads).
-pub const GI_FRAME: &str = "gi_frame";
-pub const GI_PROBES: &str = "gi_probes";
+pub const GI_FRAME: Contract<Buffer> = Contract::buffer(
+    "gi_frame",
+    Layout {
+        id: "helio.gi_frame",
+        stride: FRAME_BYTES,
+    },
+);
+pub const GI_PROBES: Contract<Buffer> = Contract::buffer(
+    "gi_probes",
+    Layout {
+        id: "helio.gi_probe",
+        stride: PROBE_WORDS as u64 * 4,
+    },
+);
 /// The probes' irradiance at each pixel: the frame's indirect diffuse.
-pub const GI_IRRADIANCE: &str = helio_frame_api::lighting::INDIRECT_DIFFUSE;
+pub const GI_IRRADIANCE: Contract<Buffer> = helio_frame_api::lighting::INDIRECT_DIFFUSE;
 /// Debug mode of the probes' view (`GiResolvePass`; deferred lighting shows
 /// it as it shows `gi_irradiance`).
 pub const GI_PROBES_VIEW: u32 = 36;

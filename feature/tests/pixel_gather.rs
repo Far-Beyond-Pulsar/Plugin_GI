@@ -16,8 +16,7 @@ use helio::{
 use helio_frame_api::denoise::TraceBlock;
 use helio_light_api::{DirectQuality, DirectSettings};
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
-use helio_pass_denoise::RadianceDenoisePass;
-use helio_pass_gi::{GiGatherPass, GiGatherSignalPass, GiQuality, GiResolvePass, GiSettings};
+use helio_pass_gi::{GiQuality, GiSettings};
 
 mod mesh_scene;
 use mesh_scene::{
@@ -40,6 +39,8 @@ struct Run {
     /// Where the camera is on a frame, for a test whose camera moves.
     motion: Option<fn(u64) -> Camera>,
     frames: u64,
+    /// The gather's signal (none with the probes alone).
+    signal: Option<helio_frame_api::denoise::Signal>,
 }
 
 impl Run {
@@ -118,6 +119,14 @@ impl Run {
             .create_view(&Default::default());
         let rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
         Some(Self {
+            signal: GiSettings {
+                quality,
+                pixel_reuse: reuse,
+                ..Default::default()
+            }
+            .config()
+            .pixels
+            .map(|pixels| pixels.signal()),
             device,
             queue,
             scene,
@@ -144,18 +153,18 @@ impl Run {
     /// The frame's indirect diffuse, a pixel each (none while the renderer
     /// still compiles its graph's pipelines and shows its status screen).
     fn indirect(&self) -> Option<Vec<[f32; 4]>> {
-        let pass = self.renderer.find_pass::<GiResolvePass>()?;
-        let words = read(&self.device, &self.queue, pass.irradiance()?);
+        let irradiance = self.renderer.buffer_of(helio_pass_gi::GI_IRRADIANCE)?;
+        let words = read(&self.device, &self.queue, irradiance);
         // The first half: the fronts.
         Some(indirect(&words[..words.len() / 2]))
     }
 
     /// The mean radiance of the filtered reflections.
     fn reflections(&self) -> Option<Vec3> {
-        let pass = self
+        let probe = self
             .renderer
-            .find_pass_matching::<RadianceDenoisePass>(|p| p.signal().name == "gi_reflections")?;
-        let texels = read_texture(&self.device, &self.queue, &pass.textures()?[0]);
+            .offered(helio_pass_denoise::radiance_probe("gi_reflections"))?;
+        let texels = read_texture(&self.device, &self.queue, &probe.textures()?[0]);
         let sum = texels
             .chunks(4)
             .map(|t| Vec3::new(t[0], t[1], t[2]))
@@ -164,16 +173,17 @@ impl Run {
     }
 
     fn near_field(&self) -> Option<Vec<f32>> {
-        let pass = self.renderer.find_pass::<GiGatherPass>()?;
-        Some(read_texture(&self.device, &self.queue, pass.near_field()?))
+        let near = self.renderer.view_of(helio_pass_gi::gather::near_field())?;
+        Some(read_texture(&self.device, &self.queue, near.texture()))
     }
 
     fn signal(&self) -> Option<[Vec<f32>; 2]> {
-        let pass = self.renderer.find_pass::<GiGatherSignalPass>()?;
-        let [a, b] = pass.signal_textures()?;
+        let signal = self.signal?;
+        let a = self.renderer.view_of(signal.input(0))?;
+        let b = self.renderer.view_of(signal.input(1))?;
         Some([
-            read_texture(&self.device, &self.queue, a),
-            read_texture(&self.device, &self.queue, b),
+            read_texture(&self.device, &self.queue, a.texture()),
+            read_texture(&self.device, &self.queue, b.texture()),
         ])
     }
 
