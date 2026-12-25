@@ -983,7 +983,7 @@ fn light_through_a_window_is_found_and_kept() {
         }
         let late = over(64);
         let what = if street { "the street" } else { "the sky" };
-        assert!(early > 0.45, "{what}: {early} of its light by frame 16");
+        assert!(early > 0.65, "{what}: {early} of its light by frame 16");
         assert!((late - 1.0).abs() < 0.05, "{what}: {late} of its light");
     }
 }

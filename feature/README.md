@@ -548,10 +548,10 @@ radiance `L` that brings the irradiance `E` fills `E / L` of the solid angle
 (`guide_first_spread`; `E` is what no place of the cell brought). So a window
 is one place from its first find on, and a sunlit spot is a narrow one. The
 sky is a place too, all of it at one distance (`GUIDE_SKY`); an open sky is
-not, being even light. With one ray for each of 1024 texels, a dark room with a window
-on a sunlit street has 53% of its light in frames 9 to 16 and all of it from frame
-64 on (before, 39%, and 87% after 192 frames: the places had drifted off the
-window).
+not, being even light. With one ray for each of
+1024 texels, a dark room with a window on a sunlit street has 82% of its light in
+frames 9 to 16 and one under an open sky 86% (53% and 27% with places where rays
+end and no place for the sky).
 
 What a cell finds goes on a *board* too, the cell of the same table four
 times as wide that all sides share: the cells under it try it the next frame,
