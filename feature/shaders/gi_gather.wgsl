@@ -258,6 +258,8 @@ const NEAR_SLICES: u32 = 4u;
 @group(0) @binding(51) var<storage, read> light_tree_info: LightTreeInfo;
 // Where the light comes from in each part of the scene (`gi_guide`).
 @group(0) @binding(52) var<storage, read_write> guide: array<GuideCell>;
+// What this frame's samples tell it.
+@group(0) @binding(53) var<storage, read_write> guide_told: array<GuideTold>;
 
 override GATHER_LIGHTS_MET: u32 = 0u;
 
@@ -812,7 +814,6 @@ fn texel_ray(i: u32, p: vec2<i32>, frame: u32) -> TexelRay {
     let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0).xyz);
     let u = texel_sample(i, frame, 0u);
     let own = texel_guide(i, at.xyz, n);
-    if own.cell != GUIDE_NONE { atomicStore(&guide[own.cell].used, gather.info.y); }
     let guided = guide_draw(own.guide, frame_unit(frame_hash(i ^ frame_hash(frame ^ 0xd1b54a35u))), u);
     let dir = select(cosine_about(n, u), guided.xyz, guided.w > 0.0);
     var ray = leaving(at.xyz, n, block_width(at.xyz), dir);
@@ -1481,7 +1482,6 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         let own = texel_guide(i, at.xyz, n);
         var cell = own.cell;
         if cell == GUIDE_NONE { cell = guide_claim(own.at.key); }
-        if cell != GUIDE_NONE { atomicStore(&guide[cell].used, gather.info.y); }
         // What it got of late, as far as its light still holds
         // (`gather_validate`).
         var was = 0.0;

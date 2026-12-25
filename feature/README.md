@@ -533,7 +533,12 @@ hemisphere, is a sample of no light (`GATHER_LOST`), as in the path tracer:
 traced, it met its own surface from inside and brought that surface's light
 back (bright lines along a floor's joints).
 
-Memory: 360 bytes a cell, 720 KiB, whatever the scene. A frame: up to 8 cones
+What the cells hold (`GuideCell`) and what a frame tells them (`GuideTold`,
+atomics) are two buffers. Every texel looks its cell up in the first, plain:
+DirectX has no atomic load, and naga writes one as an exchange, for which a
+thousand texels of one cell would queue.
+
+Memory: 376 bytes a cell, 752 KiB, whatever the scene. A frame: up to 8 cones
 a density (a texel's ray, and each lamps' hit it weighs), the atomics of what
 a ray tells its cell, and two passes over the 2048 cells. Checked against the
 integral for the sun through a hole 10 cm wide: `tests/pixel_gather.rs`.

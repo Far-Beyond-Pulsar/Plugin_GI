@@ -150,8 +150,10 @@ const GATHER_EMISSION: Contract<Buffer> = column("gi_gather_emission", 8);
 /// view's (its cells are keyed by their world place).
 const GATHER_GUIDE: Contract<Buffer> = column("gi_gather_guide", GUIDE_CELL_BYTES);
 /// `GuideCell`'s bytes, and the cells the guide holds (`GUIDE_CELLS`).
-const GUIDE_CELL_BYTES: u64 = 372;
+const GUIDE_CELL_BYTES: u64 = 252;
 const GUIDE_CELLS: u32 = 2048;
+/// `GuideTold`'s bytes: what a frame's texels tell a cell.
+const GUIDE_TOLD_BYTES: u64 = 124;
 /// `GatherNew`'s bytes before its texels.
 const NEW_TEXELS_HEAD: u64 = 16;
 
@@ -1621,6 +1623,9 @@ pub struct GiGatherSignalPass {
     validate: helio_core::shader::DeferredCompute,
     write: helio_core::shader::DeferredCompute,
     guide: [helio_core::shader::DeferredCompute; 2],
+    /// What the frame's texels tell the guide's cells (`GuideTold`), this
+    /// pass's alone.
+    told: wgpu::Buffer,
     cache: helio_core::gpu_cache::GpuCache,
 }
 
@@ -1647,6 +1652,7 @@ impl GiGatherSignalPass {
             storage(34, true),
             face_texture(46),
             storage(52, false),
+            storage(53, false),
         ]);
         entries.extend(HitLighting::entries());
         let layout = layout(device, "GI gather signal", &entries);
@@ -1677,6 +1683,12 @@ impl GiGatherSignalPass {
             validate: pipeline("gather_validate"),
             write: pipeline("gather_signal"),
             guide: [pipeline("gather_guide"), pipeline("gather_guide_take")],
+            told: buffer(
+                device,
+                "GI gather guide told",
+                u64::from(GUIDE_CELLS) * GUIDE_TOLD_BYTES,
+                wgpu::BufferUsages::STORAGE,
+            ),
             layout,
             outputs: None,
             lighting: HitLighting::new(device),
@@ -1782,6 +1794,7 @@ impl RenderPass for GiGatherSignalPass {
             entry(34, &shadow_answers),
             view_entry(46, &face),
             entry(52, &guide),
+            entry(53, &self.told),
         ];
         entries.extend(self.lighting.bind(&lit));
         self.cache.end_frame();
@@ -1967,6 +1980,7 @@ mod tests {
             ("GatherKept", KEPT_BYTES),
             ("GatherHitLight", HIT_LIGHT_BYTES),
             ("GuideCell", GUIDE_CELL_BYTES),
+            ("GuideTold", GUIDE_TOLD_BYTES),
         ] {
             let (handle, _) = module
                 .types
