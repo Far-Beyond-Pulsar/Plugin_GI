@@ -280,8 +280,8 @@ fn need_bin(s: u32, life: CacheLife, refresh: u32) -> u32 {
 }
 
 // The plan's words that a walk's threads read, loaded by one thread a
-// workgroup: a naga `atomicLoad` is an `InterlockedOr` on DirectX 12, and one
-// a thread on the same word serialises the walk.
+// workgroup: an `atomicLoad` costs two to seven plain reads (measured on an
+// RTX Spark; on DirectX 12 naga writes it as an `InterlockedOr`).
 struct WalkPlan {
     items: u32,
     kept_before: u32,
