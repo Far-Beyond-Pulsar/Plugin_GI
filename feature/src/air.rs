@@ -4,8 +4,11 @@
 //! frames one of them is there; it reads the probes as the resolve does and
 //! traces nothing.
 
-use helio_core::graph::{ResourceBuilder, SceneContent};
-use helio_core::{PassContext, RenderPass, ResourceRegistry, Result as HelioResult};
+use helio_core::graph::ports::{
+    Buffer, Contract, Extent, Io, Layers, Port, PortDecl, Texture, TextureType,
+};
+use helio_core::graph::SceneContent;
+use helio_core::{PassContext, PassIo, RenderPass, Result as HelioResult};
 use helio_frame_api::air_light::{self, Readers, SIZE};
 use helio_frame_api::media;
 use helio_frame_api::rays::stream;
@@ -14,6 +17,7 @@ use crate::{
     compute, entry, pipeline_layout, storage, uniform, FRAME_BYTES, GI_COMMON_SNIPPET, GI_FRAME,
     GI_PROBES, GI_SAMPLE_SNIPPET,
 };
+use crate::written;
 
 /// The snippets `gi_air.wgsl` is built with.
 pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
@@ -25,10 +29,25 @@ pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
 ];
 
 /// Graph key of the source's volume.
-pub const GI_AIR: &str = "gi_air";
+pub const GI_AIR: Contract<Texture> = {
+    let mut ty = TextureType::internal(air_light::FORMAT).extent(Extent::Absolute(SIZE[0], SIZE[1]));
+    ty.dim = wgpu::TextureViewDimension::D3;
+    ty.layers = Layers::Setting("air_light");
+    Contract::texture("gi_air", ty)
+};
+
+/// The pins of [`GiAirPass`].
+#[derive(Clone, Copy)]
+struct AirPorts {
+    frame: Port<Buffer>,
+    probes: Port<Buffer>,
+    volume: Port<Texture>,
+}
 
 /// The probes' light on the cells of the air (module docs).
 pub struct GiAirPass {
+    decls: Vec<PortDecl>,
+    io: AirPorts,
     readers: Readers,
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
@@ -70,7 +89,15 @@ impl GiAirPass {
             &SNIPPETS,
         );
         let pipeline_layout = pipeline_layout(device, "GI air", &layout);
+        let mut io = Io::default();
+        let ports = AirPorts {
+            frame: io.optional("gi_frame", GI_FRAME),
+            probes: io.optional("gi_probes", GI_PROBES),
+            volume: io.publish("gi_air", GI_AIR),
+        };
         Self {
+            decls: io.into_ports(),
+            io: ports,
             readers,
             pipeline: compute(device, &module, &pipeline_layout, "gi_air", &[]),
             layout,
@@ -122,16 +149,8 @@ impl RenderPass for GiAirPass {
         "GIAir"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[GI_FRAME, GI_PROBES]
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        &[GI_AIR]
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        helio_frame_api::static_names(&self.readers.rows())
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn is_member(&mut self, scene: &mut SceneContent<'_>) -> bool {
@@ -144,14 +163,8 @@ impl RenderPass for GiAirPass {
         self.cache = helio_core::gpu_cache::GpuCache::new();
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read_optional(GI_FRAME);
-        builder.read_optional(GI_PROBES);
-    }
-
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let probes = binding(GI_FRAME).zip(binding(GI_PROBES));
+        let probes = written(ctx, self.io.frame).zip(written(ctx, self.io.probes));
         self.lit = probes.is_some();
         let Some((frame, probes)) = probes else {
             return Ok(());
@@ -161,13 +174,14 @@ impl RenderPass for GiAirPass {
             .get_or_insert_with(|| air_light::volume(ctx.device, "GI air"))
             .clone();
         let mut cmds = ctx.graphics_cmds();
-        self.record(ctx.device, &mut cmds, [frame, probes, ctx.camera], &volume);
+        let camera = ctx.camera.clone();
+        self.record(ctx.device, &mut cmds, [&frame, &probes, &camera], &volume);
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo) {
         if let Some(volume) = self.volume.as_ref().filter(|_| self.lit) {
-            frame.write_texture_binding(GI_AIR, volume, "GIAir");
+            ports.publish_view(self.io.volume, volume);
         }
     }
 }

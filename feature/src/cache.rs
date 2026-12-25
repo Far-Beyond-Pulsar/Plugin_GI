@@ -129,7 +129,8 @@
 
 use std::sync::Arc;
 
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Access, Buffer, Contract, Io, Port, PortDecl};
+use helio_core::{PassContext, PassIo, PrepareContext, RenderPass, Result as HelioResult};
 use helio_frame_api::rays::radiance_cache::{
     self, RadianceCacheEntry, RadianceCacheFrame, RadianceCacheSlot, ENTRIES, FRAME, LEVELS, SLOTS,
 };
@@ -140,6 +141,8 @@ use crate::{
     buffer, compute, entry, pipeline_layout, storage, uniform, GI_ANSWERED, GI_COMMON_SNIPPET,
     GI_PENDING, GI_RAYS_SNIPPET,
 };
+use crate::gather::optional_surfaces;
+use crate::{column, written};
 
 /// Rays a lit cell traces a frame (module docs).
 pub const RAYS_PER_CELL: u32 = 4;
@@ -213,12 +216,12 @@ pub fn refresh_period() -> u32 {
 }
 
 /// GI's graph keys of the cache's own buffers (between its passes).
-const CACHE_LIFE: &str = "gi_cache_life";
-const CACHE_CELLS: &str = "gi_cache_cells";
-pub(crate) const CACHE_PLAN: &str = "gi_cache_plan";
-pub(crate) const CACHE_LIST: &str = "gi_cache_list";
+const CACHE_LIFE: Contract<Buffer> = column("gi_cache_life", 4);
+const CACHE_CELLS: Contract<Buffer> = column("gi_cache_cells", 4);
+pub(crate) const CACHE_PLAN: Contract<Buffer> = column("gi_cache_plan", 4);
+pub(crate) const CACHE_LIST: Contract<Buffer> = column("gi_cache_list", 4);
 /// What GI's light pass leaves a cache ray for its cell's own direct light.
-pub(crate) const CELL_PENDING: &str = "gi_cell_pending";
+pub(crate) const CELL_PENDING: Contract<Buffer> = column("gi_cell_pending", 20);
 /// Words of `cache_plan`.
 const PLAN_WORDS: u64 = 82;
 /// Bytes of a `CacheLife`.
@@ -392,9 +395,26 @@ impl State {
 
 /// The cache's eviction, its list of cells to light and their rays (module
 /// docs): after the probes' rays, before the stream's tracers.
+/// The pins of [`RadianceCache`].
+#[derive(Clone, Copy)]
+struct CachePorts {
+    /// The stream it adds its rays to.
+    header: Port<Buffer>,
+    rays: Port<Buffer>,
+    hits: Port<Buffer>,
+    frame: Port<Buffer>,
+    slots: Port<Buffer>,
+    entries: Port<Buffer>,
+    life: Port<Buffer>,
+    plan: Port<Buffer>,
+    list: Port<Buffer>,
+    cells: Port<Buffer>,
+}
+
 pub struct RadianceCache {
+    decls: Vec<PortDecl>,
+    io: CachePorts,
     state: State,
-    rays: Stream,
     layout: wgpu::BindGroupLayout,
     /// The indirect dispatches' group (`cache_begin`, `cache_end`).
     args_layout: wgpu::BindGroupLayout,
@@ -406,8 +426,6 @@ pub struct RadianceCache {
     generate: helio_core::shader::DeferredCompute,
     stats: wgpu::Buffer,
     cache: helio_core::gpu_cache::GpuCache,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
 impl RadianceCache {
@@ -457,7 +475,23 @@ impl RadianceCache {
         let pipeline = |entry: &str| compute(device, &module, &pipeline_layout, entry, &constants);
         let writer =
             |entry: &str| compute(device, &module, &args_pipeline_layout, entry, &constants);
+        let kept = Access::StorageReadWrite;
+        let mut io = Io::default();
+        let ports = CachePorts {
+            header: io.modify(rays.header, rays.header_contract(), kept),
+            rays: io.modify(rays.rays, rays.rays_contract(), kept),
+            hits: io.modify(rays.hits, rays.hits_contract(), kept),
+            frame: io.publish("radiance_cache_frame", FRAME),
+            slots: io.publish("radiance_cache_slots", SLOTS),
+            entries: io.publish("radiance_cache_entries", ENTRIES),
+            life: io.publish("gi_cache_life", CACHE_LIFE),
+            plan: io.publish("gi_cache_plan", CACHE_PLAN),
+            list: io.publish("gi_cache_list", CACHE_LIST),
+            cells: io.publish("gi_cache_cells", CACHE_CELLS),
+        };
         Self {
+            decls: io.into_ports(),
+            io: ports,
             begin: writer("cache_begin"),
             scan: pipeline("cache_scan"),
             plan: pipeline("cache_plan_main"),
@@ -469,20 +503,6 @@ impl RadianceCache {
             state: State::new(device, config),
             stats: stats.buffer().clone(),
             cache: helio_core::gpu_cache::GpuCache::new(),
-            reads: helio_frame_api::static_names(&[rays.header, rays.rays, rays.hits]),
-            writes: helio_frame_api::static_names(&[
-                FRAME,
-                SLOTS,
-                ENTRIES,
-                CACHE_LIFE,
-                CACHE_PLAN,
-                CACHE_LIST,
-                CACHE_CELLS,
-                rays.header,
-                rays.rays,
-                rays.hits,
-            ]),
-            rays,
         }
     }
 
@@ -498,12 +518,8 @@ impl RenderPass for RadianceCache {
         "RadianceCache"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
@@ -532,11 +548,10 @@ impl RenderPass for RadianceCache {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
         let (Some(header), Some(rays), Some(hits)) = (
-            binding(self.rays.header),
-            binding(self.rays.rays),
-            binding(self.rays.hits),
+            written(ctx, self.io.header),
+            written(ctx, self.io.rays),
+            written(ctx, self.io.hits),
         ) else {
             return Ok(());
         };
@@ -554,9 +569,9 @@ impl RenderPass for RadianceCache {
                     entry(3, &s.life),
                     entry(4, &s.plan),
                     entry(5, &s.list),
-                    entry(7, rays),
-                    entry(8, hits),
-                    entry(9, header),
+                    entry(7, &rays),
+                    entry(8, &hits),
+                    entry(9, &header),
                     entry(10, &self.stats),
                     entry(11, &s.cells),
                 ],
@@ -595,33 +610,43 @@ impl RenderPass for RadianceCache {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo) {
         let s = &self.state;
-        frame.write_buffer_binding(FRAME, &s.frame, "RadianceCache");
-        frame.write_buffer_binding(SLOTS, &s.slots, "RadianceCache");
-        frame.write_buffer_binding(ENTRIES, &s.entries, "RadianceCache");
-        frame.write_buffer_binding(CACHE_LIFE, &s.life, "RadianceCache");
-        frame.write_buffer_binding(CACHE_PLAN, &s.plan, "RadianceCache");
-        frame.write_buffer_binding(CACHE_LIST, &s.list, "RadianceCache");
-        frame.write_buffer_binding(CACHE_CELLS, &s.cells, "RadianceCache");
+        ports.publish_buffer(self.io.frame, &s.frame);
+        ports.publish_buffer(self.io.slots, &s.slots);
+        ports.publish_buffer(self.io.entries, &s.entries);
+        ports.publish_buffer(self.io.life, &s.life);
+        ports.publish_buffer(self.io.plan, &s.plan);
+        ports.publish_buffer(self.io.list, &s.list);
+        ports.publish_buffer(self.io.cells, &s.cells);
     }
 }
 
-/// The lit cells' rays folded into them (module docs), once the shadow
-/// stream's tracers answered; on a frame either stream was answered short
-/// the cells hold, as the probes do.
+/// The pins of [`RadianceCacheFold`].
+#[derive(Clone, Copy)]
+struct FoldPorts {
+    frame: Port<Buffer>,
+    entries: Port<Buffer>,
+    life: Port<Buffer>,
+    plan: Port<Buffer>,
+    list: Port<Buffer>,
+    pending: Port<Buffer>,
+    cells: Port<Buffer>,
+    shadow_hits: Port<Buffer>,
+    answered: Port<Buffer>,
+    surfaces: Port<Buffer>,
+}
+
 pub struct RadianceCacheFold {
+    decls: Vec<PortDecl>,
+    io: FoldPorts,
     config: CacheConfig,
     /// GI's stream's answers and the shadow stream's.
     answers: [Arc<stream::Answers>; 2],
-    shadow_hits: &'static str,
-    /// GI's stream's surfaces (a cache ray's hit's face).
-    surfaces: Option<&'static str>,
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
     stats: wgpu::Buffer,
     cache: helio_core::gpu_cache::GpuCache,
-    reads: &'static [&'static str],
 }
 
 impl RadianceCacheFold {
@@ -656,31 +681,29 @@ impl RadianceCacheFold {
         let module = module(device);
         let pipeline_layout = pipeline_layout(device, "GI radiance cache fold", &layout);
         let constants = constants(&config, stats, &rays);
+        let kept = Access::StorageReadWrite;
+        let mut io = Io::default();
+        let ports = FoldPorts {
+            frame: io.optional("radiance_cache_frame", FRAME),
+            entries: io.modify("radiance_cache_entries", ENTRIES, kept),
+            life: io.modify("gi_cache_life", CACHE_LIFE, kept),
+            plan: io.optional("gi_cache_plan", CACHE_PLAN),
+            list: io.optional("gi_cache_list", CACHE_LIST),
+            pending: io.optional("gi_pending", GI_PENDING),
+            cells: io.optional("gi_cell_pending", CELL_PENDING),
+            shadow_hits: io.optional(shadows.hits, shadows.hits_contract()),
+            answered: io.optional("gi_answered", GI_ANSWERED),
+            surfaces: optional_surfaces(&mut io, &rays),
+        };
         Self {
+            decls: io.into_ports(),
+            io: ports,
             pipeline: compute(device, &module, &pipeline_layout, "cache_fold", &constants),
             layout,
             config,
             answers,
-            shadow_hits: shadows.hits,
-            surfaces: rays.surfaces,
             stats: stats.buffer().clone(),
             cache: helio_core::gpu_cache::GpuCache::new(),
-            reads: helio_frame_api::static_names(
-                &[
-                    FRAME,
-                    ENTRIES,
-                    CACHE_LIFE,
-                    CACHE_PLAN,
-                    CACHE_LIST,
-                    GI_PENDING,
-                    CELL_PENDING,
-                    GI_ANSWERED,
-                    shadows.hits,
-                ]
-                .into_iter()
-                .chain(rays.surfaces)
-                .collect::<Vec<_>>(),
-            ),
         }
     }
 }
@@ -690,19 +713,14 @@ impl RenderPass for RadianceCacheFold {
         "RadianceCacheFold"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        &[ENTRIES, CACHE_LIFE]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         if !self.answers.iter().all(|a| a.complete()) {
             return Ok(());
         }
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
         let (
             Some(frame),
             Some(entries),
@@ -715,16 +733,16 @@ impl RenderPass for RadianceCacheFold {
             Some(answered),
             Some(surfaces),
         ) = (
-            binding(FRAME),
-            binding(ENTRIES),
-            binding(CACHE_LIFE),
-            binding(CACHE_PLAN),
-            binding(CACHE_LIST),
-            binding(GI_PENDING),
-            binding(CELL_PENDING),
-            binding(self.shadow_hits),
-            binding(GI_ANSWERED),
-            self.surfaces.and_then(binding),
+            written(ctx, self.io.frame),
+            written(ctx, self.io.entries),
+            written(ctx, self.io.life),
+            written(ctx, self.io.plan),
+            written(ctx, self.io.list),
+            written(ctx, self.io.pending),
+            written(ctx, self.io.cells),
+            written(ctx, self.io.shadow_hits),
+            written(ctx, self.io.answered),
+            written(ctx, self.io.surfaces),
         )
         else {
             return Ok(());
@@ -736,17 +754,17 @@ impl RenderPass for RadianceCacheFold {
                 label: Some("GI radiance cache fold"),
                 layout: &self.layout,
                 entries: &[
-                    entry(0, frame),
-                    entry(2, entries),
-                    entry(3, life),
-                    entry(4, plan),
-                    entry(5, list),
+                    entry(0, &frame),
+                    entry(2, &entries),
+                    entry(3, &life),
+                    entry(4, &plan),
+                    entry(5, &list),
                     entry(10, &self.stats),
-                    entry(12, pending),
-                    entry(13, cells),
-                    entry(14, shadows),
-                    entry(15, answered),
-                    entry(16, surfaces),
+                    entry(12, &pending),
+                    entry(13, &cells),
+                    entry(14, &shadows),
+                    entry(15, &answered),
+                    entry(16, &surfaces),
                 ],
             },
         );

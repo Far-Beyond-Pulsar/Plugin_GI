@@ -38,8 +38,7 @@ use helio_feature_api::{
 use helio_frame_api::air_light::RegisterAirLight;
 use helio_frame_api::lighting::indirect_occlusion::OfferIndirectOcclusion;
 use helio_frame_api::lighting::{
-    claim_specular_layer, inputs_order, specular_layers, traced_specular, InputsOrder,
-    SpecularLayers,
+    inputs_order, claim_specular_layer, specular_layers, traced_specular, InputsOrder, SpecularLayers,
 };
 use helio_frame_api::rays::{light_samples, stream};
 use helio_frame_api::view::view_of;
@@ -47,11 +46,11 @@ use helio_frame_api::{FrameNode, Slot};
 
 use crate::reflections::{
     GiReflectApplyPass, GiReflectBouncePass, GiReflectLightPass, GiReflectRaysPass,
-    GiReflectResolvePass, GiReflectShadowPass,
+    GiReflectResolvePass, GiReflectShadowPass, GiReflectionPorts,
 };
 use crate::{
     GiAirPass, GiIntegratePass, GiLightPass, GiPass, GiResolvePass, GiSettings, GiShadowPass,
-    RadianceCache, RadianceCacheFold, GI_AIR,
+    GiResolvePorts, GiUpdatePorts, RadianceCache, RadianceCacheFold, GI_AIR,
 };
 
 /// World-space diffuse GI ([`crate`]).
@@ -128,7 +127,6 @@ fn node(
         build,
     )
     .with_param(ParamDesc::boolean("enabled", "Enabled", true))
-    .with_generated_pins()
 }
 
 /// The probes' update (module docs): its passes and the tracers' between
@@ -157,41 +155,46 @@ fn build_update(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         GiPass::new(&device, config, &stats, answers[0].clone())
             .with_pixels_sampled(pixels_sampled),
     ));
-    build.graph.add_pass(Box::new(RadianceCache::new(
-        &device,
-        config.cache,
-        &stats,
-        rays,
-    )));
-    stream::trace(build, &rays)?;
-    build
-        .graph
-        .add_pass(Box::new(GiLightPass::new(&device, &config, &stats)));
-    light_samples::sample(build, &crate::light_batch(&config.cache))?;
-    // The samplers whose lights GI's rays meet answer the cache rays' hits'
-    // densities (`gi_light.wgsl`).
-    let met = light_samples::pdf(build, &crate::pdf_batch(&config))?;
-    build.graph.add_pass(Box::new(GiShadowPass::new(
-        &device,
-        &config,
-        &stats,
-        answers[1].clone(),
-        met,
-    )));
-    stream::trace(build, &shadows)?;
-    build.graph.add_pass(Box::new(GiIntegratePass::new(
-        &device,
-        answers.clone(),
-        &shadows,
-    )));
-    build.graph.add_pass(Box::new(RadianceCacheFold::new(
-        &device,
-        config.cache,
-        &stats,
-        rays,
-        shadows,
-        answers,
-    )));
+    // What follows are the update node's private stages: its pins are
+    // [`GiUpdatePorts`].
+    build.hidden(|build| -> Result<(), String> {
+        build.graph.add_pass(Box::new(RadianceCache::new(
+            &device,
+            config.cache,
+            &stats,
+            rays,
+        )));
+        stream::trace(build, &rays)?;
+        build
+            .graph
+            .add_pass(Box::new(GiLightPass::new(&device, &config, &stats)));
+        light_samples::sample(build, &crate::light_batch(&config.cache))?;
+        // The samplers whose lights GI's rays meet answer the cache rays' hits'
+        // densities (`gi_light.wgsl`).
+        let met = light_samples::pdf(build, &crate::pdf_batch(&config))?;
+        build.graph.add_pass(Box::new(GiShadowPass::new(
+            &device,
+            &config,
+            &stats,
+            answers[1].clone(),
+            met,
+        )));
+        stream::trace(build, &shadows)?;
+        build.graph.add_pass(Box::new(GiIntegratePass::new(
+            &device,
+            answers.clone(),
+            &shadows,
+        )));
+        build.graph.add_pass(Box::new(RadianceCacheFold::new(
+            &device,
+            config.cache,
+            &stats,
+            rays,
+            shadows,
+            answers,
+        )));
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -234,6 +237,7 @@ impl Feature for GiFeature {
                  probes and folds the cache's cells. Builds nothing where nothing traces rays.",
                 build_update,
             )
+            .with_ports::<GiUpdatePorts>()
             .once_per_frame()
             .in_slot(Slot::Geometry, 20),
         );
@@ -252,14 +256,21 @@ impl Feature for GiFeature {
                         None => None,
                     };
                     let device = build.env.device.clone();
-                    let pass = match gathered {
-                        Some((filtered, side)) => GiResolvePass::with_gather(&device, filtered, side),
-                        None => GiResolvePass::new(&device),
-                    };
-                    build.graph.add_pass(Box::new(pass));
+                    match gathered {
+                        // With a gather the resolve reads its textures: its
+                        // ports are then not the node's pins.
+                        Some((filtered, side)) => build.hidden(|build| {
+                            let pass = GiResolvePass::with_gather(&device, filtered, side);
+                            build.graph.add_pass(Box::new(pass));
+                        }),
+                        None => {
+                            build.graph.add_pass(Box::new(GiResolvePass::new(&device)));
+                        }
+                    }
                     Ok(())
                 },
             )
+            .with_ports::<GiResolvePorts>()
             .in_slot(Slot::LightingInputs, 0),
         );
         registrar.node(
@@ -277,17 +288,19 @@ impl Feature for GiFeature {
                     {
                         return Ok(());
                     }
-                    let Some(layer) = claim_specular_layer(build.env) else {
+                    if !claim_specular_layer(build.env) {
                         log::warn!(
                             "traced reflections are off: screen-space and planar reflections took every specular layer"
                         );
                         return Ok(());
-                    };
-                    crate::reflections::build(build, config, layer)?;
+                    }
+                    crate::reflections::build(build, config)?;
                     traced_specular::of(build.env).set(config.max_roughness);
                     Ok(())
                 },
             )
+            .with_ports::<GiReflectionPorts>()
+            .main_only()
             // After the screen-space publishers: a later layer composites
             // over an earlier one.
             .in_slot(Slot::LightingInputs, 2),

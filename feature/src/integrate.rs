@@ -15,6 +15,7 @@
 
 use std::sync::Arc;
 
+use helio_core::graph::ports::{Access, Buffer, Io, Port, PortDecl};
 use helio_core::{PassContext, RenderPass, Result as HelioResult};
 use helio_frame_api::rays::stream;
 use helio_frame_api::sampling::HASH_SNIPPET;
@@ -23,6 +24,7 @@ use crate::{
     compute, entry, pipeline_layout, storage, uniform, FRAME_BYTES, GI_ANSWERED, GI_COMMON_SNIPPET,
     GI_FRAME, GI_LISTS, GI_PENDING, GI_PROBES, GI_RAYS_SNIPPET, MAX_UPDATES,
 };
+use crate::written;
 
 /// The snippets `gi_integrate.wgsl` is built with.
 pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
@@ -33,15 +35,26 @@ pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
 ];
 
 /// The probes' integration (module docs).
+/// The pins of [`GiIntegratePass`].
+#[derive(Clone, Copy)]
+struct IntegratePorts {
+    frame: Port<Buffer>,
+    probes: Port<Buffer>,
+    lists: Port<Buffer>,
+    pending: Port<Buffer>,
+    shadow_hits: Port<Buffer>,
+    answered: Port<Buffer>,
+}
+
 pub struct GiIntegratePass {
+    decls: Vec<PortDecl>,
+    io: IntegratePorts,
     /// GI's stream's answers and the shadow stream's.
     answers: [Arc<stream::Answers>; 2],
     /// The shadow stream's hits (what a probe's own light sample waits on).
-    shadow_hits: &'static str,
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
-    reads: &'static [&'static str],
 }
 
 impl GiIntegratePass {
@@ -74,20 +87,22 @@ impl GiIntegratePass {
             &SNIPPETS,
         );
         let pipeline_layout = pipeline_layout(device, "GI integrate", &layout);
+        let mut io = Io::default();
+        let ports = IntegratePorts {
+            frame: io.optional("gi_frame", GI_FRAME),
+            probes: io.modify("gi_probes", GI_PROBES, Access::StorageReadWrite),
+            lists: io.optional("gi_lists", GI_LISTS),
+            pending: io.optional("gi_pending", GI_PENDING),
+            shadow_hits: io.optional(shadows.hits, shadows.hits_contract()),
+            answered: io.optional("gi_answered", GI_ANSWERED),
+        };
         Self {
+            decls: io.into_ports(),
+            io: ports,
             answers,
-            shadow_hits: shadows.hits,
             pipeline: compute(device, &module, &pipeline_layout, "gi_integrate", &[]),
             layout,
             cache: helio_core::gpu_cache::GpuCache::new(),
-            reads: helio_frame_api::static_names(&[
-                GI_FRAME,
-                GI_PROBES,
-                GI_LISTS,
-                GI_PENDING,
-                GI_ANSWERED,
-                shadows.hits,
-            ]),
         }
     }
 }
@@ -97,26 +112,21 @@ impl RenderPass for GiIntegratePass {
         "GIIntegrate"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        &[GI_PROBES]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         if !self.answers.iter().all(|a| a.complete()) {
             return Ok(());
         }
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
         let (Some(frame), Some(probes), Some(lists), Some(pending), Some(shadows), Some(answered)) = (
-            binding(GI_FRAME),
-            binding(GI_PROBES),
-            binding(GI_LISTS),
-            binding(GI_PENDING),
-            binding(self.shadow_hits),
-            binding(GI_ANSWERED),
+            written(ctx, self.io.frame),
+            written(ctx, self.io.probes),
+            written(ctx, self.io.lists),
+            written(ctx, self.io.pending),
+            written(ctx, self.io.shadow_hits),
+            written(ctx, self.io.answered),
         ) else {
             return Ok(());
         };
@@ -127,12 +137,12 @@ impl RenderPass for GiIntegratePass {
                 label: Some("GI integrate"),
                 layout: &self.layout,
                 entries: &[
-                    entry(0, frame),
-                    entry(1, probes),
-                    entry(2, lists),
-                    entry(3, pending),
-                    entry(4, shadows),
-                    entry(5, answered),
+                    entry(0, &frame),
+                    entry(1, &probes),
+                    entry(2, &lists),
+                    entry(3, &pending),
+                    entry(4, &shadows),
+                    entry(5, &answered),
                 ],
             },
         );

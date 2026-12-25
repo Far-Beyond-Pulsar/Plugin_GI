@@ -15,8 +15,8 @@ use helio::{
 };
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_pass_denoise::RadianceDenoisePass;
-use helio_pass_gi::{GiReflectResolvePass, GiSettings, ReflectionQuality};
-use helio_pass_reference::{ReferenceDisplay, ReferenceSettings};
+use helio_pass_gi::{GiSettings, ReflectionQuality};
+use helio_pass_reference::ReferenceSettings;
 
 mod mesh_scene;
 use mesh_scene::{adapter, furnace_of, read_texture, scene_db};
@@ -122,7 +122,7 @@ fn furnace_reflects_its_radiance(
         100.0,
     );
     let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
-    if let Some(display) = renderer.find_pass::<ReferenceDisplay>() {
+    if let Some(display) = renderer.offered(helio_pass_reference::REFERENCE_HANDLE) {
         display.keep_tracing(true);
     }
 
@@ -140,14 +140,14 @@ fn furnace_reflects_its_radiance(
         rays.publish(&mut renderer);
         renderer.render(&camera, &target).unwrap();
         let Some([_, _]) = renderer
-            .find_pass_matching::<RadianceDenoisePass>(|p| p.signal().name == "gi_reflections")
-            .and_then(RadianceDenoisePass::textures)
+            .offered(helio_pass_denoise::radiance_probe("gi_reflections"))
+            .and_then(|probe| probe.textures())
         else {
             continue;
         };
         let denoised = renderer
-            .find_pass_matching::<RadianceDenoisePass>(|p| p.signal().name == "gi_reflections")
-            .and_then(RadianceDenoisePass::textures)
+            .offered(helio_pass_denoise::radiance_probe("gi_reflections"))
+            .and_then(|probe| probe.textures())
             .unwrap();
         let (value, lit) = mean(&read_texture(&device, &queue, &denoised[0]), |w| w > 0.0);
         if lit == 0 {
@@ -161,8 +161,8 @@ fn furnace_reflects_its_radiance(
                 .fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
             if hi - lo <= 0.01 * value && (value / RADIANCE - 1.0).abs() < 0.15 {
                 if let Some(img) = renderer
-                    .find_pass::<ReferenceDisplay>()
-                    .and_then(ReferenceDisplay::image)
+                    .offered(helio_pass_reference::REFERENCE_HANDLE)
+                    .and_then(|reference| reference.image())
                 {
                     if img.frames >= 48 {
                         let ref_words = mesh_scene::read(&device, &queue, &img.image);
@@ -182,8 +182,8 @@ fn furnace_reflects_its_radiance(
     };
 
     let denoised = renderer
-        .find_pass_matching::<RadianceDenoisePass>(|p| p.signal().name == "gi_reflections")
-        .and_then(RadianceDenoisePass::textures)
+        .offered(helio_pass_denoise::radiance_probe("gi_reflections"))
+            .and_then(|probe| probe.textures())
         .unwrap();
     let filtered = read_texture(&device, &queue, &denoised[0]);
     let (value, lit) = mean(&filtered, |w| w > 0.0);
@@ -192,11 +192,15 @@ fn furnace_reflects_its_radiance(
         filtered.len() / 4,
         "every pixel of a closed box holds a reflection"
     );
-    let signal = renderer
-        .find_pass::<GiReflectResolvePass>()
-        .and_then(GiReflectResolvePass::signal_textures)
-        .unwrap();
-    let (sample, samples) = mean(&read_texture(&device, &queue, &signal[0]), |w| w >= 0.0);
+    let signal = GiSettings {
+        reflections: quality,
+        ..Default::default()
+    }
+    .reflection_config()
+    .expect("reflections are on")
+    .signal();
+    let traced = renderer.view_of(signal.input(0)).expect("the traced signal");
+    let (sample, samples) = mean(&read_texture(&device, &queue, traced.texture()), |w| w >= 0.0);
     // Every path of a closed box of smooth walls goes on at every bounce
     // asked for, and no stream holds more than the paths that do; a path
     // whose hit the screen showed ends there, so with screen hits the first
@@ -463,7 +467,7 @@ fn mirror_room(
         100.0,
     );
     let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
-    if let Some(display) = renderer.find_pass::<ReferenceDisplay>() {
+    if let Some(display) = renderer.offered(helio_pass_reference::REFERENCE_HANDLE) {
         display.keep_tracing(true);
     }
 
@@ -475,14 +479,14 @@ fn mirror_room(
         rays.prepare(&scene.world).unwrap();
         rays.publish(&mut renderer);
         if ref_frames == 47 {
-            if let Some(display) = renderer.find_pass::<ReferenceDisplay>() {
+            if let Some(display) = renderer.offered(helio_pass_reference::REFERENCE_HANDLE) {
                 display.request_snapshot();
             }
         }
         renderer.render(&camera, &target).unwrap();
         let Some(img) = renderer
-            .find_pass::<ReferenceDisplay>()
-            .and_then(ReferenceDisplay::image)
+            .offered(helio_pass_reference::REFERENCE_HANDLE)
+                    .and_then(|reference| reference.image())
         else {
             continue;
         };
