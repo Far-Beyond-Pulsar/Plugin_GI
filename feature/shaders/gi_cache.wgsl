@@ -339,13 +339,18 @@ fn cache_scan(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invoc
 // share CACHE_CELLS updates a frame, so letting in a
 // CACHE_HISTORY_MIN-th of the smaller gives each its least history. Over the
 // load every cell is in use (`cache_plan_main`): none is let in.
+//
+// A share that let none in says only that about one of its size asked, not
+// that none did: counted as one, the share opens again over a few frames.
+// (As none, it opened at once for all: a flood of claims every third frame,
+// each over the load and shut again, and no cell stayed to settle.)
 fn claims_plan(kept: u32, stale: u32) {
     let slots = radiance_cache_frame.origin_z.z;
     let load = slots / 2u;
     let settling = select(0u, max(min(load, CACHE_CELLS) / CACHE_HISTORY_MIN, 1u), kept <= load);
     let room = f32(min(max(load - min(kept, load) + stale, settling), CACHE_CELLS));
     let away = f32(atomicLoad(&radiance_cache_slots[slots].used)) / 4294967296.0;
-    let wanted = f32(atomicLoad(&cache_plan[PLAN_NEW])) / max(1.0 - away, 1e-4);
+    let wanted = f32(max(atomicLoad(&cache_plan[PLAN_NEW]), 1u)) / max(1.0 - away, 1e-4);
     let next = clamp(1.0 - room / max(wanted, 1.0), 0.0, 0.9999);
     atomicStore(&radiance_cache_slots[slots].used, u32(next * 4294967040.0));
     atomicStore(&cache_plan[PLAN_WANTED], u32(wanted));

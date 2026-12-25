@@ -39,7 +39,7 @@ use helio_core::graph::ports::{
 };
 use helio_core::{PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult};
 use helio_frame_api::gbuffer;
-use helio_frame_api::lighting::INDIRECT_SPECULAR_LAYERS;
+use helio_frame_api::lighting::{INDIRECT_DIFFUSE, INDIRECT_SPECULAR_LAYERS};
 use helio_frame_api::denoise::{self, Filtered, Signal, TraceBlock};
 use helio_frame_api::history::{self, Need};
 use helio_frame_api::rays::light_samples::{self, LightBatch, LightBatchBuffers, LightBatchPorts};
@@ -140,7 +140,7 @@ const REFLECT_FRAME: Contract<Buffer> = column("gi_reflect_frame", FRAME_BYTES);
 const REFLECT_HIT_LIGHT: Contract<Buffer> = column("gi_reflect_hit_light", HIT_LIGHT_BYTES);
 const REFLECT_HIT_HEAD: Contract<Buffer> = column("gi_reflect_hit_head", 4);
 /// `ReflectOwnHit`'s bytes (`gi_reflect.wgsl`).
-const HIT_LIGHT_BYTES: u64 = 96;
+const HIT_LIGHT_BYTES: u64 = 112;
 
 fn module(device: &wgpu::Device) -> wgpu::ShaderModule {
     helio_core::shader::module_with(
@@ -1409,6 +1409,8 @@ impl Ports for GiReflectionPorts {
 struct ApplyPorts {
     gbuffer: GBufferIn,
     radiance: Opt<Texture>,
+    /// The pixels' indirect diffuse, whose light a rough reflection starts from.
+    diffuse: Opt<Buffer>,
     lit: HitPorts,
     layer: Port<Texture>,
 }
@@ -1425,6 +1427,8 @@ pub struct GiReflectApplyPass {
     frame: wgpu::Buffer,
     gpu: GpuReflectFrame,
     lighting: HitLighting,
+    /// Stands in for the frame's indirect diffuse where nothing publishes it.
+    no_diffuse: wgpu::Buffer,
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
@@ -1440,6 +1444,7 @@ impl GiReflectApplyPass {
         entries.extend([
             storage_texture(6, wgpu::TextureFormat::Rgba16Float),
             texture(13),
+            storage(43, true),
         ]);
         entries.extend(HitLighting::entries());
         let (layout, pipeline) = kernel(device, "reflect_apply", &entries, &[]);
@@ -1447,6 +1452,7 @@ impl GiReflectApplyPass {
         let ports = ApplyPorts {
             gbuffer: GBufferIn::declare(&mut io),
             radiance: io.maybe("radiance", filtered.textures[0]),
+            diffuse: io.maybe("indirect_diffuse", INDIRECT_DIFFUSE),
             lit: HitPorts::declare(&mut io, false),
             layer: io.entry("indirect_specular", INDIRECT_SPECULAR_LAYERS),
         };
@@ -1471,6 +1477,12 @@ impl GiReflectApplyPass {
             ),
             gpu,
             lighting: HitLighting::new(device),
+            no_diffuse: buffer(
+                device,
+                "GI reflect no indirect diffuse",
+                8,
+                wgpu::BufferUsages::STORAGE,
+            ),
             layout,
             pipeline,
             cache: helio_core::gpu_cache::GpuCache::new(),
@@ -1536,7 +1548,12 @@ impl RenderPass for GiReflectApplyPass {
         }
         helio_core::upload::write_buffer(ctx.queue, &self.frame, 0, bytemuck::bytes_of(&gpu));
         let mut entries = surface_bindings(&self.frame, ctx.camera, &g).to_vec();
-        entries.extend([view_entry(6, layer), view_entry(13, &radiance)]);
+        let diffuse = ctx.try_buffer(self.io.diffuse);
+        entries.extend([
+            view_entry(6, layer),
+            view_entry(13, &radiance),
+            entry(43, diffuse.as_ref().unwrap_or(&self.no_diffuse)),
+        ]);
         entries.extend(self.lighting.bind(&lit));
         self.cache.end_frame();
         let group = self.cache.bind_group(

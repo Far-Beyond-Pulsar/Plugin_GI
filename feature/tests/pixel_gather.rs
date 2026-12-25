@@ -159,6 +159,19 @@ impl Run {
         Some(indirect(&words[..words.len() / 2]))
     }
 
+    /// The mean radiance of the filtered reflections.
+    fn reflections(&self) -> Option<Vec3> {
+        let probe = self
+            .renderer
+            .offered(helio_pass_denoise::radiance_probe("gi_reflections"))?;
+        let texels = read_texture(&self.device, &self.queue, &probe.textures()?[0]);
+        let sum = texels
+            .chunks(4)
+            .map(|t| Vec3::new(t[0], t[1], t[2]))
+            .sum::<Vec3>();
+        Some(sum / (texels.len() / 4) as f32)
+    }
+
     fn near_field(&self) -> Option<Vec<f32>> {
         let near = self.renderer.view_of(helio_pass_gi::gather::near_field())?;
         Some(read_texture(&self.device, &self.queue, near.texture()))
@@ -297,6 +310,19 @@ fn furnace_camera() -> Camera {
     )
 }
 
+/// Straight down at the floor's middle.
+fn floor_camera() -> Camera {
+    Camera::perspective_look_at(
+        Vec3::new(0.0, 3.0, 0.0),
+        Vec3::ZERO,
+        Vec3::Z,
+        1.0,
+        1.0,
+        0.1,
+        100.0,
+    )
+}
+
 fn room_camera() -> Camera {
     Camera::perspective_look_at(
         Vec3::new(-2.0, 1.7, 3.0),
@@ -388,6 +414,45 @@ fn a_glowing_box_s_indirect_diffuse_is_its_radiance_at_every_quality() {
             "{quality:?}, truth {truth}: {ratio}"
         );
         assert!(relative < 0.12, "{quality:?}, truth {truth}: {relative}");
+    }
+}
+
+/// A box that glows with radiance 1 and reflects nothing diffusely, a pane of
+/// coloured glass 5 cm over its whole floor: the floor sees the walls' glow
+/// through the pane whichever way it looks, so its indirect diffuse is the
+/// pane's tint, from its own rays and from reused ones alike (a neighbour's
+/// sample is seen through this receiver's glass, once), and so is what it
+/// reflects.
+#[test]
+fn a_pane_tints_what_the_floor_under_it_gathers_and_reflects() {
+    let tint = Vec3::new(1.0, 0.5, 0.25);
+    let direct = DirectSettings {
+        enabled: false,
+        ..Default::default()
+    };
+    for reuse in [false, true] {
+        let quality = GiQuality::Pixels(TraceBlock::Four);
+        let Some(mut run) = Run::with_direct(quality, reuse, direct, floor_camera(), |world| {
+            mesh_scene::furnace_of(world, 0.0, 1.0, 0.2, 0.0);
+            mesh_scene::spawn_pane(world, Vec3::new(0.0, 0.05, 0.0), 5.0, tint);
+        }) else {
+            return;
+        };
+        run.settle(&format!("the floor under the pane, reuse {reuse}"));
+        let image = run.mean(32);
+        let gathered = image
+            .iter()
+            .map(|p| Vec3::new(p[0], p[1], p[2]))
+            .sum::<Vec3>()
+            / image.len() as f32;
+        let reflected = run.reflections().unwrap();
+        eprintln!("reuse {reuse}: gathered {gathered}, reflected {reflected} for {tint}");
+        for (what, got) in [("gathered", gathered), ("reflected", reflected)] {
+            assert!(
+                ((got - tint) / tint).abs().max_element() < 0.10,
+                "reuse {reuse}: {what} {got} for {tint}"
+            );
+        }
     }
 }
 
@@ -624,6 +689,67 @@ fn occluded_reuse(motion: Option<fn(u64) -> Camera>) {
             "the denoiser's output over its input, {what}: {ratio}"
         );
     }
+}
+
+/// Reuse among receivers that do not see the same light: a floor in the
+/// dapple of a grille of bars before a glowing panel, so that a pixel's
+/// neighbours, on its plane and with nothing between them, miss the part of
+/// the panel its own sample found. A neighbour's sample the pixel does not
+/// see is worth nothing, and its own sample takes back the share the
+/// neighbours could not have found: the floor is as light as one plain ray a
+/// pixel finds it. (Discarding the hidden samples alone left it at 0.97, and
+/// Sponza's vaults, lit past an arch's edge, at 0.76.)
+#[test]
+fn reuse_keeps_the_light_only_some_neighbours_see() {
+    let camera = Camera::perspective_look_at(
+        Vec3::new(1.0, 4.5, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::Y,
+        1.2,
+        1.0,
+        0.1,
+        100.0,
+    );
+    let mut means = Vec::new();
+    for reuse in [false, true] {
+        let Some(mut run) = Run::new(
+            GiQuality::Pixels(TraceBlock::Four),
+            reuse,
+            camera.clone(),
+            |w| {
+                let dark = [0.05; 3];
+                spawn_box(
+                    w,
+                    Vec3::new(0.0, -0.25, 0.0),
+                    Vec3::new(5.0, 0.25, 5.0),
+                    [0.7; 3],
+                );
+                for bar in 0..12 {
+                    spawn_box(
+                        w,
+                        Vec3::new(-2.0, 1.5, -4.4 + 0.8 * bar as f32),
+                        Vec3::new(0.05, 1.5, 0.25),
+                        dark,
+                    );
+                }
+                spawn_glowing_box(
+                    w,
+                    Vec3::new(-4.9, 1.0, 0.0),
+                    Vec3::new(0.05, 0.75, 0.5),
+                    [0.5; 3],
+                    20.0,
+                );
+            },
+        ) else {
+            return;
+        };
+        run.settle_means(if reuse { "reuse" } else { "plain" });
+        means.push(run.signal_mean(1024));
+    }
+    let [plain, reused] = [0, 1].map(|k: usize| means[k].iter().sum::<f32>());
+    let ratio = reused / plain;
+    eprintln!("the dappled floor, reuse / plain: {ratio:.4}");
+    assert!((ratio - 1.0).abs() < 0.02, "{ratio}");
 }
 
 /// A light switched off: the re-traced samples find their light gone and

@@ -377,18 +377,27 @@ fn a_lit_box_converges_to_its_radiosity_solution() {
     let Some(mut h) = harness(setup, vec![room]) else {
         return;
     };
-    // The four reads seat their cells first (a cell's point, and its direct
-    // light, are its first mark's), then the camera's marks join them.
+    // The four reads seat their cells first, then the camera's marks join them.
+    // A cell's direct light is taken where the frame's first mark of it stands:
+    // the camera's leave the four reads' cells to them, or it would be the
+    // light at either's point, as the GPU orders them.
     h.read_cache(b.queries.clone(), true);
-    h.frames(2);
-    h.read_cache(
-        [
-            b.queries.clone(),
-            walls(b.lo, b.hi, 0.125, space_of_slot(0)),
-        ]
-        .concat(),
-        true,
-    );
+    let (_, seated) = until(&mut h, "the four cells are seated", |r| {
+        r.iter().all(|r| r.level.is_some())
+    });
+    let sizes: Vec<f64> = seated
+        .iter()
+        .map(|r| f64::from(cell_size(r.level.unwrap())))
+        .collect();
+    let mut marks = walls(b.lo, b.hi, 0.125, space_of_slot(0));
+    marks.retain(|m| {
+        !b.queries.iter().zip(&sizes).any(|(q, size)| {
+            let across = DVec3::ONE - q.normal.as_dvec3().abs();
+            let cell = |p: DVec3| (p / *size).floor() * across;
+            m.normal == q.normal && cell(m.world) == cell(q.world)
+        })
+    });
+    h.read_cache([b.queries.clone(), marks].concat(), true);
     let (frames, _) = settle_first(&mut h, "the box's cells settle", b.queries.len());
     let reads = mean_reads(&mut h, 128);
     let truth = box_indirect(
@@ -536,6 +545,43 @@ fn a_thin_card_lets_the_sun_through_to_the_floor_under_it() {
             );
         }
     }
+}
+
+/// A pane of coloured glass a metre over a black floor, a sky of radiance 1
+/// and the sun (2) straight down: the floor's cell holds both through the
+/// glass, the sun its shadow ray's tint (2 per channel times it) and the sky
+/// its own rays' (pi times it).
+#[test]
+fn a_pane_tints_the_sky_a_cell_sees_as_it_tints_the_sun() {
+    let tint = Vec3::new(1.0, 0.5, 0.125);
+    let setup = Setup {
+        sun: Some(2.0),
+        sky: 1.0,
+        ..Default::default()
+    };
+    let c = setup.world_eye();
+    let floor = c.y - 1.5;
+    let shapes = vec![Shape::pane(floor + 1.0, tint), Shape::ground(floor, 0.0)];
+    let Some(mut h) = harness(setup, shapes) else {
+        return;
+    };
+    h.read_cache(
+        vec![CacheQuery {
+            world: DVec3::new(c.x + 0.4, floor, c.z - 0.3),
+            normal: Vec3::Y,
+            space: space_of_slot(0),
+        }],
+        true,
+    );
+    settle(&mut h, "the floor under the pane settles");
+    let (direct, indirect) = mean_reads(&mut h, 64)[0];
+    println!("direct {direct}, indirect {indirect}, through {tint}");
+    let near = |got: Vec3, want: Vec3| ((got - want) / want).abs().max_element() < 0.03;
+    assert!(near(direct, 2.0 * tint), "direct {direct}");
+    assert!(
+        near(indirect, std::f32::consts::PI * tint),
+        "indirect {indirect}"
+    );
 }
 
 /// The lit box split by a wall 5 cm thick, the light on one side: the far

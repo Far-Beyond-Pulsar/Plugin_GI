@@ -438,9 +438,12 @@ resolve the probes). Frame contracts only (`gather.rs`, `gi_gather.wgsl`):
    neighbours' within 3 texels, balance-heuristic MIS over their receivers;
    not kept; a neighbour or a previous receiver is taken only where the
    frame's surface stops pass it, `frame_surface_stops`: the denoiser's
-   normal and plane stops and its walk over the depth between the two) and, where the chosen sample was taken by another receiver (the
-   previous frame's, a neighbour's), a visibility ray to it into the stream
-   `gi_pixels_visibility`. The tracers answer. Reservoirs are 48 bytes:
+   normal and plane stops and its walk over the depth between the two) and, where the chosen sample was taken by another receiver (a
+   neighbour's) or the texel's own was found through glass (it is kept
+   without the tint, which each receiver's own way gives), a visibility ray
+   to it into the stream `gi_pixels_visibility`. Glass that comes between a
+   kept sample and its receiver tints it from the sample's next re-trace on
+   (`gather_validate`), as something opaque does. The tracers answer. Reservoirs are 48 bytes:
    the receiver and the sample's point from the eye as the frame holds them
    (three f32 each: a sample's weight is taken at its receiver's exact
    point, and a hit a few ray offsets away changes its geometry term by
@@ -469,8 +472,11 @@ resolve the probes). Frame contracts only (`gather.rs`, `gi_gather.wgsl`):
    (`denoise_irradiance_with_prior`: the two weighted by the samples each
    is worth, the probes the deficit below `denoise::SETTLED_SAMPLES` times
    how much they hold the pixel; a settled pixel is the denoiser's alone),
-   times its near-field factor, into `INDIRECT_DIFFUSE` in its encoding;
-   the probes' where the gather has no light yet or a remap put the pixel
+   times its near-field factor, into `INDIRECT_DIFFUSE` in its encoding.
+   The gather's rays have met the near occluders and the probes have not,
+   so the probes' share takes the near field's whole visibility and the
+   gather's only the part its block's mean leaves. It is
+   the probes' alone where the gather has no light yet or a remap put the pixel
    in another space. View 37 (`GI Near Field`) shows the factor. The prior
    is applied here, after the denoiser, never in its history. Without it a
    pixel whose history a turn, a disocclusion or sub-pixel leaves under the
@@ -533,7 +539,7 @@ next to an occluder that splits a cell (at most 3). CPU work a
 frame: the probes that came in and the update list, four small uploads,
 nothing read back; bind groups are kept while their inputs stay. Memory: 6 x 24^3 probes x 288 bytes (24 MB); the
 cache's slots and queue, entries, lives and lists (about 162 bytes a slot,
-40.5 MiB at 2^18); GI's stream's rows (80 bytes a ray, 16.5 MB), the light
+40.5 MiB at 2^18); GI's stream's rows (84 bytes a ray, 17.3 MB), the light
 batch's (64 bytes a query, 4.2 MB), the shadow stream's (48 bytes a row,
 3.1 MB) and the pending light (16 bytes a ray, and 16 more a cache ray,
 3.3 MB). Measured: `docs/architecture/rendering.md` (Helio), section 5,

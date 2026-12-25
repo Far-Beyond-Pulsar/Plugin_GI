@@ -17,10 +17,17 @@ path = "indoor_cathedral_gi.rs"
 name = "outdoor_gi"
 path = "outdoor_gi.rs"
 
+[[bin]]
+name = "interior_walk"
+path = "interior_walk.rs"
+
 [dependencies]
+# The detailed cathedral and its materials.
+meshes-examples = { workspace = true }
 helio-light-host = { workspace = true }
 helio-light-api = { workspace = true }
 helio-mesh-host = { workspace = true }
+helio-asset-compat = { workspace = true }
 helio-mats = { workspace = true, features = ["host-rows"] }
 env_logger = "0.11"
 glam = { workspace = true }
@@ -35,6 +42,7 @@ helio-pass-debug-overlay = { workspace = true }
 helio-pass-forward-lit = { workspace = true }
 helio-pass-gi = { workspace = true }
 helio-pass-reference = { workspace = true }
+helio-pass-transparent = { workspace = true }
 helio-pass-perf-overlay = { workspace = true }
 helio-vg-stream = { workspace = true }
 helio-pass-sky = { workspace = true, features = ["host-rows"] }

@@ -47,11 +47,12 @@
 // - `gather_validate` (a texel): a re-traced sample's light now; a sample
 //   whose light changed lowers the confidence written for the denoiser.
 // - `gather_temporal` (a texel): this frame's sample combined with the
-//   reservoir where the traced pixel was last frame (`frame_history`).
+//   reservoir where the traced pixel was last frame (`frame_history`), and
+//   limited where it brings far more than its workgroup's do.
 // - `gather_spatial` (a texel): that combined with neighbours' (not kept:
 //   only the temporal reservoirs carry over); a visibility ray from the
 //   receiver to the sample it chose, where that sample came from another
-//   receiver (`gi_pixels_visibility`).
+//   receiver or through glass (`gi_pixels_visibility`).
 // - `gather_signal` (a texel): the chosen sample's estimate where the
 //   receiver sees it (this frame's own sample where it does not), into the
 //   signal.
@@ -124,13 +125,19 @@ struct GatherReservoir {
     geometry: f32,
 }
 
-// `GatherReservoir::m_sky`: M in its low 16 bits (16ths), the sky this bit.
+// `GatherReservoir::m_sky`: M in its low 16 bits (16ths), the sky and the
+// sample's glass (`Res::glass`) these bits.
 const RES_SKY: u32 = 0x10000u;
+const RES_GLASS: u32 = 0x20000u;
 
 // A reservoir unpacked, with the words it keeps (packed again bit for bit).
 struct Res {
     valid: bool,
     sky: bool,
+    // The ray that found the sample passed glass. The radiance is the
+    // sample's own, before it: each receiver sees the sample through the
+    // glass on its own way, which its visibility ray finds.
+    glass: bool,
     receiver: vec3<f32>,
     normal: vec3<f32>,
     // The sample's point, or the sky's direction.
@@ -201,12 +208,16 @@ const NEAR_SLICES: u32 = 4u;
 @group(0) @binding(9) var<storage, read_write> reservoirs: array<GatherReservoir>;
 // A texel's: x this frame's ray's hit distance (GATHER_NO_HIT: none), y the
 // confidence its previous reservoir's re-trace left (1 where none ran), z
-// the confidence of what its temporal reservoir took, w unused.
+// the confidence of what its temporal reservoir took, w the share of its
+// own sample's light it gives back where the neighbour its visibility ray
+// asks for does not see that sample (`gather_spatial`; 0: none asked).
 @group(0) @binding(10) var<storage, read_write> texels: array<vec4<f32>>;
 @group(0) @binding(11) var<storage, read> hits: array<SceneHit>;
 @group(0) @binding(12) var<storage, read> surfaces: array<SceneSurface>;
 @group(0) @binding(13) var near_field: texture_2d<f32>;
 @group(0) @binding(14) var history_pixels: texture_2d<f32>;
+// The drawn face at a pixel (`history::FACE`, `history_face`).
+@group(0) @binding(46) var guide_face: texture_2d<u32>;
 @group(0) @binding(15) var signal0: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(16) var signal1: texture_storage_2d<rgba16float, write>;
 // Whether every tracer answered in full this frame: x the stream
@@ -308,6 +319,11 @@ fn position_at(q: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(h.xyz / h.w, 1.0);
 }
 
+// The drawn face's normal at pixel `q`, which holds a surface.
+fn face_at(q: vec2<i32>) -> vec3<f32> {
+    return history_face(textureLoad(guide_face, q, 0).r);
+}
+
 // A pixel's width at frame point `x` (its view depth times the pixel's
 // angle).
 fn footprint_at(x: vec3<f32>) -> f32 {
@@ -362,6 +378,7 @@ fn res_unpack(r: GatherReservoir, eye: vec3<f32>) -> Res {
     x.normal = reservoir_normal(x.normal_word);
     x.cache_y = half_value(r.receiver_normal_y >> 16u);
     x.sky = (r.m_sky & RES_SKY) != 0u;
+    x.glass = (r.m_sky & RES_GLASS) != 0u;
     x.sample_from_eye = vec3<f32>(r.sample_x, r.sample_y, r.sample_z);
     x.sample = select(eye + x.sample_from_eye, x.sample_from_eye, x.sky);
     x.sample_normal_word = r.sample_normal;
@@ -385,7 +402,7 @@ fn res_pack(x: Res) -> GatherReservoir {
     r.sample_y = x.sample_from_eye.y;
     r.sample_z = x.sample_from_eye.z;
     r.sample_normal = select(x.sample_normal_word, 0u, x.sky);
-    r.m_sky = reservoir_m_bits(x.m) | select(0u, RES_SKY, x.sky);
+    r.m_sky = reservoir_m_bits(x.m) | select(0u, RES_SKY, x.sky) | select(0u, RES_GLASS, x.glass);
     r.radiance = x.radiance;
     r.weight = x.weight;
     r.geometry = x.geometry;
@@ -472,29 +489,6 @@ fn tile_at(q: vec2<i32>) -> vec4<f32> {
     return near_tile[t.y * NEAR_TILE + t.x];
 }
 
-// The surface's geometric normal at pixel `q` (frame point `x`), from its
-// neighbours' points: on each axis the nearer of the two one-sided
-// differences (a depth edge's far side says nothing of this surface),
-// turned toward the eye. A shading normal (normal maps) would count the
-// surface's own plane as an occluder.
-fn geometric_normal(q: vec2<i32>, x: vec3<f32>) -> vec3<f32> {
-    var d: array<vec3<f32>, 2>;
-    for (var axis = 0u; axis < 2u; axis++) {
-        let step = select(vec2<i32>(0, 1), vec2<i32>(1, 0), axis == 0u);
-        let a = tile_at(q + step);
-        let b = tile_at(q - step);
-        let da = select(vec3<f32>(1e30), a.xyz - x, a.w > 0.0);
-        let db = select(vec3<f32>(1e30), x - b.xyz, b.w > 0.0);
-        d[axis] = select(db, da, dot(da, da) < dot(db, db));
-    }
-    var n = cross(d[1], d[0]);
-    if dot(n, n) < 1e-30 || any(abs(n) > vec3<f32>(1e20)) {
-        return vec3<f32>(0.0);
-    }
-    n = normalize(n);
-    return select(-n, n, dot(n, cameras[0].position_near.xyz - x) >= 0.0);
-}
-
 // The share of the cosine-weighted hemisphere about `n` at pixel `p`
 // (frame point `x`) that the depth buffer leaves open within distance `r`:
 // along each of NEAR_SLICES directions across the screen and both their
@@ -560,13 +554,11 @@ fn gather_near(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_
             own = textureLoad(gbuf_orm, p, 0).r;
             v = own;
         } else {
-            let n = geometric_normal(p, at.xyz);
-            if any(n != vec3<f32>(0.0)) {
-                // A block's footprint at the pixel: what one ray a block
-                // misses.
-                let r = f32(side()) * footprint_at(at.xyz);
-                v = horizon(p, at.xyz, n, r, i32(side()));
-            }
+            // About the drawn face: a normal map would count the surface's
+            // own plane as an occluder. Over a block's footprint at the
+            // pixel: what one ray a block misses.
+            let r = f32(side()) * footprint_at(at.xyz);
+            v = horizon(p, at.xyz, face_at(p), r, i32(side()));
         }
     }
     near_v[li] = v;
@@ -717,8 +709,8 @@ fn toward(x: vec3<f32>, r: Res) -> vec3<f32> {
 // Whether a reservoir received at `q` (normal `nq`) serves a receiver at `x`
 // (normal `n`, a pixel `footprint` wide there) whose samples are within
 // `reach`: the frame's surface stops, the denoiser's (`surface_stops_weight`).
-fn same_surface(x: vec3<f32>, n: vec3<f32>, q: vec3<f32>, nq: vec3<f32>, footprint: f32, reach: f32) -> bool {
-    return distance(x, q) <= reach && surface_stops_weight(x, n, q, nq, footprint) > 0.0;
+fn same_surface(x: vec3<f32>, n: vec3<f32>, face: vec3<f32>, q: vec3<f32>, nq: vec3<f32>, footprint: f32, reach: f32) -> bool {
+    return distance(x, q) <= reach && surface_stops_weight(x, n, face, q, nq, footprint) > 0.0;
 }
 
 // The internal pixel frame point `x` projects to this frame.
@@ -789,6 +781,11 @@ fn met(row: u32) -> Met {
     let face = scene_surface_face(surfaces[row]);
     m.normal = select(face, -face, dot(face, ray.dir) > 0.0);
     return m;
+}
+
+// Whether the ray of row `row` passed glass on its way (`Res::glass`).
+fn passed_glass(row: u32) -> bool {
+    return any(scene_way_through(hits[row], surfaces[row]) < vec3<f32>(1.0));
 }
 
 var<workgroup> w_rows: atomic<u32>;
@@ -1064,6 +1061,7 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         r.cache_y = now;
         r.m *= confidence;
+        r.glass = passed_glass(row);
     } else {
         // No sample's worth left; the receiver stays, by which the texels
         // that follow this surface find the confidence (`gather_temporal`).
@@ -1078,17 +1076,42 @@ fn choice(i: u32, k: u32) -> f32 {
     return f32(frame_hash(frame_hash(i ^ (k * 0x85ebca6bu)) ^ gather.info.y * 0x27d4eb2fu) >> 8u) / 16777216.0;
 }
 
+// The light a workgroup's reservoirs bring: x its luminance, y whether any.
+var<workgroup> wg_brings: array<vec2<f32>, 64>;
+
 @compute @workgroup_size(8, 8)
-fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
+fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let traced = traced_size();
-    if any(id.xy >= traced) { return; }
-    let i = id.y * traced.x + id.x;
-    let p = traced_pixel(id.xy);
+    var brings = 0.0;
+    if all(id.xy < traced) { brings = resample_temporal(id.xy); }
+    wg_brings[li] = vec2<f32>(brings, select(0.0, 1.0, brings > 0.0));
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s >>= 1u) {
+        if li < s { wg_brings[li] += wg_brings[li + s]; }
+        workgroupBarrier();
+    }
+    // A reservoir that boils (`frame_reservoir`).
+    let most = reservoir_boil_limit(wg_brings[0].x, wg_brings[0].y);
+    if (gather.info.z & GATHER_REUSE) != 0u && brings > most {
+        let i = id.y * traced.x + id.x;
+        var kept = res_unpack(reservoirs[i], gather.eye.xyz);
+        kept.weight *= most / brings;
+        kept.m = min(kept.m, 1.0);
+        reservoirs[i] = res_pack(kept);
+    }
+}
+
+// Texel `b`'s reservoir this frame, stored: the luminance of the irradiance
+// it brings.
+fn resample_temporal(b: vec2<u32>) -> f32 {
+    let traced = traced_size();
+    let i = b.y * traced.x + b.x;
+    let p = traced_pixel(b);
     let at = position_at(vec2<i32>(p));
     texels[i] = vec4<f32>(GATHER_NO_HIT, texels[i].y, 1.0, 0.0);
     if at.w == 0.0 || remapped(vec2<i32>(p)) {
         reservoirs[i] = res_pack(no_res());
-        return;
+        return 0.0;
     }
     let eye = gather.eye.xyz;
     let here = res_receiver(at.xyz, helio_gbuffer_normal(textureLoad(gbuf_normal, vec2<i32>(p), 0).xyz), eye);
@@ -1105,6 +1128,7 @@ fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         f = res_sample(here, select(m.point, m.normal, sky), m.normal, sky, eye);
         f.radiance = scene_pack_radiance(l);
         f.cache_y = hit_light[i].cache_y;
+        f.glass = passed_glass(i);
         f.m = 1.0;
         f.weight = select(0.0, PI / f.geometry, f.geometry > 0.0);
         texels[i].x = select(GATHER_NO_HIT, m.t, m.t > 0.0);
@@ -1121,9 +1145,9 @@ fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         if taps.weights[best] > 0.0 {
             let q = clamp(history_tap(taps, best), vec2<i32>(0), vec2<i32>(internal_size()) - 1);
-            let b = vec2<u32>(q) / side();
-            if all(b < traced) {
-                let j = b.y * traced.x + b.x;
+            let was = vec2<u32>(q) / side();
+            if all(was < traced) {
+                let j = was.y * traced.x + was.x;
                 let r = res_unpack(previous[j], gather.previous_eye.xyz);
                 let footprint = footprint_at(x);
                 // The history's receiver must be this one's surface point
@@ -1132,7 +1156,7 @@ fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 // (a block across an occluder's foot: the reprojection's
                 // rejection, which leaves a temporal sample traced from the
                 // same surface; its validity over time is the re-trace's).
-                if r.valid && same_surface(x, n, r.receiver, r.normal, footprint, block_reach(footprint))
+                if r.valid && same_surface(x, n, face_at(vec2<i32>(p)), r.receiver, r.normal, footprint, block_reach(footprint))
                     && surface_stops_seen(vec2<i32>(p), screen_pixel(r.receiver), x, n, r.receiver, r.normal) {
                     // The surface's confidence, also where it left the sample
                     // nothing: a light gone out entirely is what the
@@ -1148,9 +1172,11 @@ fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if !f.valid && !prev.valid {
         reservoirs[i] = res_pack(no_res());
-        return;
+        return 0.0;
     }
-    reservoirs[i] = res_pack(temporal_resample(f, prev, here, gather.previous_eye.xyz - eye, eye, choice(i, 0u), gather.reuse.x));
+    let out = temporal_resample(f, prev, here, gather.previous_eye.xyz - eye, eye, choice(i, 0u), gather.reuse.x);
+    reservoirs[i] = res_pack(out);
+    return out.weight * out.geometry * luminance(scene_unpack_radiance(out.radiance));
 }
 
 // Receiver `here`'s reservoir (kept, from eye `eye`) from this frame's
@@ -1229,12 +1255,13 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     domains[0] = own;
     if (gather.info.z & GATHER_REUSE) != 0u {
         let reach = (gather.reuse.w * f32(side()) * 1.41421356 + 1.0) * footprint;
+        let face = face_at(vec2<i32>(traced_pixel(id.xy)));
         for (var k = 0u; k < GATHER_NEIGHBOURS; k++) {
             let q = neighbour(i, id.xy, k);
             if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(traced)) || all(q == b) { continue; }
             let r = res_unpack(reservoirs[u32(q.y) * traced.x + u32(q.x)], gather.eye.xyz);
             if !r.valid || r.m <= 0.0 { continue; }
-            if !same_surface(x, n, r.receiver, r.normal, footprint, reach) { continue; }
+            if !same_surface(x, n, face, r.receiver, r.normal, footprint, reach) { continue; }
             if !surface_stops_seen(vec2<i32>(traced_pixel(id.xy)), vec2<i32>(traced_pixel(vec2<u32>(q))), x, n, r.receiver, r.normal) { continue; }
             domains[count] = r;
             count += 1u;
@@ -1256,12 +1283,21 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let own_luminance = luminance(scene_unpack_radiance(own.radiance));
     var c = reservoir_combine();
     // The canonical sample's weight: a share of each pair's, against that
-    // neighbour's receiver's target at it.
+    // neighbour's receiver's target at it. A neighbour that does not see the
+    // sample could not have found it, and leaves this texel its whole share:
+    // `hidden` is what the pairs keep of theirs between them, `asked` one of
+    // those neighbours, drawn by what it keeps.
     var own_m = select(0.0, 1.0, count == 1u);
+    var hidden = 0.0;
+    var asked = 0u;
     for (var j = 1u; j < count; j++) {
         let share = reservoir_pair_share(own.m, domains[j].m, others, total);
         let g = point_geometry(domains[j].receiver, domains[j].normal, own_y);
-        own_m += reservoir_pairwise(own.m / others, own_luminance * own.geometry, domains[j].m, own_luminance * g, share);
+        let kept = reservoir_pairwise(own.m / others, own_luminance * own.geometry, domains[j].m, own_luminance * g, share);
+        own_m += kept;
+        let lost = share - kept;
+        hidden += lost;
+        if choice(i, 16u + j) * hidden < lost { asked = j; }
     }
     let own_pc = own_luminance * own.geometry;
     c = reservoir_add(c, 0u, own_m * own_pc * own.weight, own_pc, own.m, choice(i, 11u));
@@ -1286,18 +1322,39 @@ fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     // A neighbour's sample is assumed visible by the resampling: a
     // visibility ray from this receiver to it decides (`gather_signal`).
     // The texel's own temporal reservoir was traced from this surface point
-    // (`gather_temporal`'s rejection), as ReSTIR GI takes it.
-    if chosen != 0u {
+    // (`gather_temporal`'s rejection), as ReSTIR GI takes it, unless through
+    // glass, whose tint its ray brings.
+    if chosen != 0u || r.glass {
         let o = x + n * scene_surface_offset(x, footprint);
         var reach = GI_RAY_REACH;
         if !r.sky {
             reach = max(distance(r.sample, o) - 2.0 * scene_surface_offset(r.sample, footprint), 0.0);
         }
-        let cone = scene_cone_in_space(scene_ray_cone(footprint, 0.0, RAY_MASK_ALL), gather.info.w);
+        // The ray that found the texel's own sample passed coarse volumes.
+        let mask = select(RAY_MASK_ALL, RAY_MASK_SURFACES, chosen == 0u);
+        let cone = scene_cone_in_space(scene_ray_cone(footprint, 0.0, mask), gather.info.w);
         visibility_rays[i] = SceneRay(o, max(reach, 1e-4), dir, cone);
         // Mark the origin as a primary-view surface so tracers skip its own
         // slope steps (`STEPS`) instead of self-occluding spatial reuse rays.
         visibility_hits[i] = scene_occlusion_ask(0u, SCENE_ORIGIN_SURFACE);
+    } else if asked != 0u && aim > 0.0 {
+        // Its own sample needs no ray from here: the texel's ray asks the
+        // neighbour drawn whether it sees the sample. Where it does not, the
+        // sample takes back what the pairs kept (`gather_signal`), and the
+        // mean is the one visibility in every weight would give, at no ray
+        // more than one a texel (the discarded samples of hidden neighbours
+        // alone left a surface beside an occluder's edge darker than it is).
+        let other = domains[asked];
+        let mark = footprint_at(other.receiver);
+        let o = other.receiver + other.normal * scene_surface_offset(other.receiver, mark);
+        var reach = GI_RAY_REACH;
+        if !own.sky {
+            reach = max(distance(own.sample, o) - 2.0 * scene_surface_offset(own.sample, mark), 0.0);
+        }
+        let cone = scene_cone_in_space(scene_ray_cone(mark, 0.0, RAY_MASK_ALL), gather.info.w);
+        visibility_rays[i] = SceneRay(o, max(reach, 1e-4), toward(o, own), cone);
+        visibility_hits[i] = scene_occlusion_ask(0u, SCENE_ORIGIN_SURFACE);
+        texels[i].w = hidden / own_m;
     }
 }
 
@@ -1336,6 +1393,9 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         var through = vec3<f32>(1.0);
         if tested {
             through = scene_occlusion_through(visibility_answers[i]);
+            // The ray of a neighbour asked about the texel's own sample: the
+            // share it kept, where it does not see it.
+            if t.w > 0.0 { through = vec3<f32>(1.0 + t.w * (1.0 - max(through.x, max(through.y, through.z)))); }
         }
         e = chosen.xyz * through;
         dir = scene_unpack_unit(bitcast<u32>(chosen.w));
