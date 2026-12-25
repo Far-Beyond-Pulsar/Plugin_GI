@@ -53,12 +53,15 @@ fn until(
     }
 }
 
-/// Every read found with at least the least history and its histories
-/// unchanged over two refresh periods: its cell is settled (its parts hold
-/// the histories their noise asks for, its bounced part's change test sees
-/// the cells it reads no longer move; only refreshes reach it, which keep
-/// them). Renders frames until then, under the wall-clock guard; the frames
-/// it took and the last reads.
+/// Every read found with at least the least history, and none of its
+/// histories longer than before over two refresh periods: its cell is settled
+/// (its parts hold the histories their noise asks for, its bounced part's
+/// change test sees the cells it reads no longer move; only refreshes reach
+/// it, which keep them). A noisy part's history goes up and down by an update
+/// or two for ever, with the noise measured, so it is its longest that stands
+/// still; a part that restarts is under the least history and counts afresh.
+/// Renders frames until then, under the wall-clock guard; the frames it took
+/// and the last reads.
 fn settle(h: &mut Harness, what: &str) -> (usize, Vec<CacheRead>) {
     settle_first(h, what, usize::MAX)
 }
@@ -69,16 +72,23 @@ fn settle_first(h: &mut Harness, what: &str, judged: usize) -> (usize, Vec<Cache
     let start = Instant::now();
     let hold = 2 * refresh_period() as usize;
     let mut frames = 0;
-    let mut last: Vec<[u32; 2]> = Vec::new();
+    let mut longest: Vec<[u32; 2]> = Vec::new();
     let mut still = 0;
     loop {
         let stats = h.frame_stats();
         frames += 1;
         let mut reads = h.cache_reads();
         reads.truncate(judged);
-        let histories: Vec<[u32; 2]> = reads.iter().map(|r| r.history).collect();
-        still = if histories == last { still + 1 } else { 0 };
-        last = histories;
+        still += 1;
+        longest.resize(reads.len(), [0; 2]);
+        for (longest, read) in longest.iter_mut().zip(&reads) {
+            for (longest, now) in longest.iter_mut().zip(read.history) {
+                if now < HISTORY_MIN || now > *longest {
+                    *longest = now;
+                    still = 0;
+                }
+            }
+        }
         let cells = stats.get("radiance_cache.cells").unwrap_or(0);
         let settled = stats.get("radiance_cache.settled").unwrap_or(0);
         let found = reads.iter().all(|r| {
