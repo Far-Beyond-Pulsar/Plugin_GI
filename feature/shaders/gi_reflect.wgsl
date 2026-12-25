@@ -5,6 +5,7 @@
 //!use frame_ray_surface
 //!use frame_surface
 //!use frame_bsdf
+//!use frame_indirect_diffuse
 //!use frame_light_samples
 //!use frame_radiance_cache
 //!use frame_surface_stops
@@ -28,8 +29,8 @@
 // metal, `gi_hit`), what it emits (its own material's), and what its
 // specular lobe reflects (the split sum, as the lighting composites a
 // pixel's): of a further ray's light while the surface is smooth and the
-// path has bounces left, of the probes' along the lobe where it is rough or
-// the path ends.
+// path has bounces left, of the cache's indirect light turned toward the lobe
+// where it is rough or the path ends (`reflect_probes`).
 //
 // - `reflect_rays` (a texel): its traced pixel's ray into the stream
 //   `gi_reflections`: a visible normal of the pixel's GGX lobe (Dupuy and
@@ -44,10 +45,11 @@
 // - `reflect_last` (a ray): what the last stream's ray met, into its path.
 // - `reflect_light` (a texel): the path, as the denoiser's samples.
 // - `reflect_apply` (a pixel): the layer. Smooth surfaces take the filtered
-//   rays; toward the traced limit and past it, the probes' light along the
-//   lobe's dominant direction takes over (a wide lobe sees what a probe
-//   holds; a rough reflection reuses the diffuse gather alike). So a
-//   rough metal is never left with no indirect light.
+//   rays; toward the traced limit and past it, the frame's indirect diffuse
+//   at the pixel takes over, turned from the normal to the lobe's dominant
+//   direction as the probes say (`reflect_probes`; a rough reflection reuses
+//   the diffuse gather alike). So a rough metal is never left with no
+//   indirect light.
 
 struct ReflectFrame {
     // xy the internal size, zw the traced.
@@ -157,6 +159,9 @@ struct ReflectPath {
 @group(0) @binding(40) var<storage, read_write> shadow_header: array<atomic<u32>, 4>;
 @group(0) @binding(41) var<storage, read> shadow_answers: array<SceneHit>;
 @group(0) @binding(42) var<storage, read_write> hit_head: array<atomic<u32>>;
+// The frame's indirect diffuse (`helio_frame_api::lighting::INDIRECT_DIFFUSE`),
+// or one empty element.
+@group(0) @binding(43) var<storage, read> indirect_diffuse: array<vec2<u32>>;
 
 // The share of the screen, from its border, over which a hit goes from its
 // own lighting to the screen's colour, so nothing switches at the edge.
@@ -193,14 +198,31 @@ fn reflect_traced_share(roughness: f32) -> f32 {
     return 1.0 - smoothstep(limit * REFLECT_BLEND_FROM, limit, roughness);
 }
 
-// The probes' light along the dominant direction of the specular lobe of a
-// surface of normal `n` seen from `v`, at eye-relative `at`. The direction
+// The indirect light a wide specular lobe finds along its dominant direction,
+// at a surface of normal `n` seen from `v`, at eye-relative `at`. The direction
 // leans toward the normal as the lobe widens (Lagarde and de Rousiers,
-// "Moving Frostbite to PBR"). A point hidden from the probes does not take the
-// open sky (`gi_irradiance_filled`).
-fn reflect_probes(at: vec3<f32>, v: vec3<f32>, n: vec3<f32>, roughness: f32) -> vec4<f32> {
+// "Moving Frostbite to PBR").
+//
+// `own` is the indirect irradiance / pi found at the surface itself, 1 in w
+// where it is known. A lobe that wide gathers nearly that; the probes say only
+// how the light changes from the normal to the lobe's direction. Taken by
+// themselves they were wrong at the foot of a wall: most of those around it are
+// under the floor, a few centimetres of it hide nothing from them, and the
+// daylight they see outside came in. So where they hold more light than the
+// surface has, their change is scaled down with it; where less, it is added as
+// it is. The result is never over both together.
+//
+// Where the surface's own light is not known, the probes' stands in
+// (`gi_irradiance_filled`: not the open sky for a point they do not see).
+fn reflect_probes(at: vec3<f32>, v: vec3<f32>, n: vec3<f32>, roughness: f32, own: vec4<f32>) -> vec4<f32> {
     let dominant = normalize(mix(reflect(-v, n), n, roughness * roughness));
-    return gi_irradiance_filled(at, dominant);
+    if own.w < 1.0 { return gi_irradiance_filled(at, dominant); }
+    let probes = gi_irradiance_turned(at, n, dominant, true);
+    let here = light_luminance(own.rgb);
+    let theirs = light_luminance(probes.irradiance.rgb);
+    var share = 1.0;
+    if theirs > here { share = here / theirs; }
+    return vec4<f32>(max(own.rgb + share * (probes.turned - probes.irradiance.rgb), vec3<f32>(0.0)), 1.0);
 }
 
 // A reflection ray off surface `s` at frame point `x` seen from `v`, started
@@ -441,7 +463,7 @@ fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegm
         // from a light sample of its own; one that reflects mostly
         // diffusely takes the cell's irradiance for both.
         let highlight = light_luminance(lobe) > light_luminance(bsdf_diffuse_reflectance(s, max(dot(s.normal, v), 0.0)));
-        out.light += lobe * (1.0 - share) * (reflect_probes(at, v, s.normal, s.roughness).rgb + select(lit.direct, vec3<f32>(0.0), highlight));
+        out.light += lobe * (1.0 - share) * (reflect_probes(at, v, s.normal, s.roughness, lit.indirect).rgb + select(lit.direct, vec3<f32>(0.0), highlight));
         if highlight {
             own_sides |= GI_SIDE_LOBE;
         } else if lit.direct_own {
@@ -523,6 +545,8 @@ fn reflect_step(i: u32, texel: u32, more: bool) -> ReflectStep {
     if path.distance >= 0.0 && ray.t_max > 0.0 {
         if answered {
             let segment = reflect_segment(i, texel, ray, more);
+            // All of it comes back through the glass the ray passed.
+            path.throughput *= scene_way_through(hits[i], surfaces[i]);
             path.radiance += path.throughput * segment.light;
             if segment.own != 0u {
                 own = segment.own;
@@ -703,7 +727,10 @@ fn reflect_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     var probes = vec4<f32>(0.0);
     if shown < 1.0 {
         let v = normalize(reflect_frame.eye.xyz - r.x);
-        probes = reflect_probes(r.x - gi_trace.eye.xyz, v, r.n, r.roughness);
+        let word = id.y * reflect_frame.size.x + id.x;
+        var own = vec4<f32>(0.0);
+        if word < arrayLength(&indirect_diffuse) { own = indirect_diffuse_unpack(indirect_diffuse[word]); }
+        probes = reflect_probes(r.x - gi_trace.eye.xyz, v, r.n, r.roughness, own);
     }
     textureStore(layer_out, p, reflect_layer(probes, traced.rgb, shown));
 }

@@ -88,8 +88,6 @@ pub fn spawn_surface_box(
             indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
     }
-    let mesh = world.spawn();
-    world.insert(mesh, MeshComponent { vertices, indices });
     let material = world.spawn();
     let row = MaterialComponent::from(helio_mats::MaterialRow::new(
         [colour[0], colour[1], colour[2], 1.0],
@@ -99,6 +97,59 @@ pub fn spawn_surface_box(
         glow,
     ));
     world.insert(material, row);
+    let mesh = MeshComponent { vertices, indices };
+    spawn_mesh(world, mesh, material, centre, half.length());
+}
+
+/// A horizontal pane of glass about `centre`, `half` metres to each side,
+/// clear to the eye and letting `tint` of the rays' light through.
+pub fn spawn_pane(world: &mut pulsar_scenedb::World, centre: Vec3, half: f32, tint: Vec3) {
+    let vertices = [(-1.0, -1.0), (-1.0, 1.0), (1.0, 1.0), (1.0, -1.0)]
+        .map(|(x, z)| {
+            helio_mesh_api::PackedVertex::from_components(
+                [x * half, 0.0, z * half],
+                [0.0, 1.0, 0.0],
+                [0.0; 2],
+                [1.0, 0.0, 0.0],
+                1.0,
+            )
+        })
+        .to_vec();
+    let mesh = MeshComponent {
+        vertices,
+        indices: vec![0, 1, 2, 0, 2, 3],
+    };
+    let material = world.spawn();
+    let mut row = helio_mats::MaterialRow::new([1.0, 1.0, 1.0, 0.0], 0.5, 0.0, [0.0; 3], 0.0);
+    row.flags |= helio_mats::FLAG_ALPHA_BLEND;
+    world.insert(material, MaterialComponent::from(row));
+    world.insert(
+        material,
+        helio_mesh_host::ray_tracing::RayTransmission(tint.to_array()),
+    );
+    spawn_mesh(
+        world,
+        mesh,
+        material,
+        centre,
+        half * std::f32::consts::SQRT_2,
+    );
+}
+
+/// An object of `mesh` at `centre`, wearing `material`.
+fn spawn_mesh(
+    world: &mut pulsar_scenedb::World,
+    data: MeshComponent,
+    material: pulsar_scenedb::Entity,
+    centre: Vec3,
+    radius: f32,
+) {
+    let mesh = world.spawn();
+    world.insert(mesh, data);
+    let class = world
+        .get::<MaterialComponent>(material)
+        .unwrap()
+        .material_class;
     let store = world.gpu_mirror().cloned().unwrap();
     let vertex_range = MeshComponent::vertices_gpu_handle(store.store(), mesh.index()).unwrap();
     let index_range = MeshComponent::indices_gpu_handle(store.store(), mesh.index()).unwrap();
@@ -109,11 +160,11 @@ pub fn spawn_surface_box(
         material.index(),
         material.generation().wrapping_add(1),
         transform,
-        [centre.x, centre.y, centre.z, half.length()],
+        [centre.x, centre.y, centre.z, radius],
         index_range.count,
         index_range.offset,
         vertex_range.offset as i32,
-        row.material_class,
+        class,
         0,
         0,
     ));

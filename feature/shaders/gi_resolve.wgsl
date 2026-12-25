@@ -13,8 +13,8 @@
 // gather (`gi_gather.wgsl`) as the frame's denoiser filtered it, leaning on
 // the probes' irradiance where it rests on fewer samples than a settled
 // estimate (`denoise_irradiance_with_prior`), times the near field; the
-// probes' where it has no light yet or a remap put the pixel in another
-// space. Its debug views show the probes (GI_PROBES_VIEW)
+// probes' times the near field's occlusion where it has no light yet or a
+// remap put the pixel in another space. Its debug views show the probes (GI_PROBES_VIEW)
 // or the radiance cache (RADIANCE_CACHE_VIEW).
 //
 // A two-sided surface (a leaf) also passes on the light arriving at its back:
@@ -47,7 +47,9 @@
 @group(0) @binding(14) var gathered0: texture_2d<f32>;
 @group(0) @binding(15) var gathered1: texture_2d<f32>;
 // The near field (`gather_near`): y what the gathered irradiance is
-// multiplied by at the pixel.
+// multiplied by at the pixel (its V's share of its block's mean V, x: the
+// gather's rays meet the occluders themselves). The probes' irradiance has
+// met none of them, so it takes V itself, x y.
 @group(0) @binding(16) var near_field: texture_2d<f32>;
 // The G-buffer's surface flags in its alpha (`gbuffer_extra`); a stand-in
 // while `resolve_view.z` is 0.
@@ -207,7 +209,8 @@ fn gi_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
 // surface many times its neighbours' light), as much as the probes hold the
 // pixel.
 // The probes are what the gather starts from where it has no light at all.
-fn gathered_at(id: vec2<u32>, size: vec2<u32>, px: Pixel) -> vec4<f32> {
+// `block_near`: the near field's x, which the caller's y completes.
+fn gathered_at(id: vec2<u32>, size: vec2<u32>, px: Pixel, block_near: f32) -> vec4<f32> {
     let n = px.normal;
     if resolve_gather.z != 0u {
         let o0 = textureLoad(gathered0, vec2<i32>(id), 0);
@@ -217,7 +220,7 @@ fn gathered_at(id: vec2<u32>, size: vec2<u32>, px: Pixel) -> vec4<f32> {
         if denoise_irradiance_samples(o0) < DENOISE_SETTLED_SAMPLES {
             prior = gi_irradiance(px.position - cameras[0].position_near.xyz, n);
         }
-        return vec4<f32>(denoise_irradiance_with_prior(o0, o1, n, prior.rgb * PI, prior.a), 1.0);
+        return vec4<f32>(denoise_irradiance_with_prior(o0, o1, n, prior.rgb * (PI * block_near), prior.a), 1.0);
     }
     // The gather's own signal, a texel a block, at its traced pixel's normal.
     let side = resolve_gather.x;
@@ -240,18 +243,21 @@ fn gi_resolve_pixels(@builtin(global_invocation_id) id: vec3<u32>) {
         out_irradiance[at] = vec2<u32>(0u);
         return;
     }
-    var e = vec4<f32>(-1.0);
-    if !px.remapped && resolve_view.x != GI_PROBES_VIEW && resolve_view.x != RADIANCE_CACHE_VIEW {
-        e = gathered_at(id.xy, size, px);
-    }
-    if e.w < 0.0 {
+    if resolve_view.x == GI_PROBES_VIEW || resolve_view.x == RADIANCE_CACHE_VIEW {
         store(at, probes_at(px));
         return;
     }
-    let near = textureLoad(near_field, vec2<i32>(id.xy), 0).y;
+    let near = textureLoad(near_field, vec2<i32>(id.xy), 0).xy;
     if resolve_view.x == GI_NEAR_FIELD_VIEW {
-        store(at, vec4<f32>(vec3<f32>(near), 1.0));
+        store(at, vec4<f32>(vec3<f32>(near.y), 1.0));
         return;
     }
-    store(at, vec4<f32>(e.rgb * near / PI, 1.0));
+    var e = vec4<f32>(-1.0);
+    if !px.remapped { e = gathered_at(id.xy, size, px, near.x); }
+    if e.w < 0.0 {
+        let probes = probes_at(px);
+        store(at, vec4<f32>(probes.rgb * (near.x * near.y), probes.a));
+        return;
+    }
+    store(at, vec4<f32>(e.rgb * near.y / PI, 1.0));
 }

@@ -173,7 +173,7 @@ const TAGS: u32 = 4;
 const PIXELS_SAMPLED: u32 = 8;
 
 /// The snippets `gi_gather.wgsl` is built with.
-pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 18] = [
+pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 19] = [
     HASH_SNIPPET,
     SKY_SNIPPET,
     SKY_RADIANCE_SNIPPET,
@@ -181,6 +181,7 @@ pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 18] = [
     stream::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::BSDF_SNIPPET,
+    helio_frame_api::lighting::INDIRECT_DIFFUSE_SNIPPET,
     light_samples::SNIPPET,
     radiance_cache::SNIPPET,
     history::SNIPPET,
@@ -217,6 +218,18 @@ pub(crate) fn depth_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
             multisampled: false,
         },
         count: None,
+    }
+}
+
+/// The drawn faces ([`history::FACE`], 46).
+fn face_texture() -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Uint,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        ..texture(46)
     }
 }
 
@@ -331,6 +344,7 @@ const MAX_VIEWS: usize = 8;
 #[derive(Clone, Copy)]
 struct GatherPorts {
     gbuffer: GBufferIn,
+    face: Port<Texture>,
     frame: Port<Buffer>,
     previous: Port<Buffer>,
     reservoirs: Port<Buffer>,
@@ -382,6 +396,7 @@ impl GiGatherPass {
         near.extend([
             texture(5),
             storage_texture(6, wgpu::TextureFormat::Rgba16Float),
+            face_texture(),
         ]);
         let near_layout = layout(device, "GI gather near", &near);
         let mut rays = surface_entries().to_vec();
@@ -417,6 +432,7 @@ impl GiGatherPass {
         );
         let mut io = Io::default();
         let ports = GatherPorts {
+            face: io.read(history::FACE.name, history::FACE),
             gbuffer: GBufferIn::declare(&mut io),
             frame: io.publish("gi_gather_frame", GATHER_FRAME),
             previous: io.publish("gi_gather_previous", GATHER_PREVIOUS),
@@ -620,6 +636,7 @@ impl RenderPass for GiGatherPass {
             let view = texture.create_view(&Default::default());
             self.near = Some((texture, view, size));
         }
+        let face = ctx.view(self.io.face);
         let Some((_, near, _)) = &self.near else {
             return Ok(());
         };
@@ -663,6 +680,7 @@ impl RenderPass for GiGatherPass {
                     s4.clone(),
                     view_entry(5, &g.orm),
                     view_entry(6, near),
+                    view_entry(46, &face),
                 ],
             },
         );
@@ -1405,6 +1423,7 @@ struct ShadePorts {
     texels: Port<Buffer>,
     hit_light: Port<Buffer>,
     pixels: Opt<Texture>,
+    face: Opt<Texture>,
     rays: Port<Buffer>,
     hits: Port<Buffer>,
     surfaces: Port<Buffer>,
@@ -1464,6 +1483,7 @@ impl GiGatherShadePass {
             storage(35, false),
             storage(36, false),
             storage(45, false),
+            face_texture(),
         ]);
         entries.extend(HitLighting::entries());
         let layout = layout(device, "GI gather shade", &entries);
@@ -1480,6 +1500,7 @@ impl GiGatherShadePass {
             texels: io.modify("gi_gather_texels", GATHER_TEXELS, kept),
             hit_light: io.optional("gi_gather_hit_light", GATHER_HIT_LIGHT),
             pixels: io.maybe("history_pixels", history::PIXELS),
+            face: io.maybe(history::FACE.name, history::FACE),
             rays: io.optional(stream.rays, stream.rays_contract()),
             hits: io.optional(stream.hits, stream.hits_contract()),
             surfaces: optional_surfaces(&mut io, &stream),
@@ -1529,6 +1550,7 @@ impl RenderPass for GiGatherShadePass {
             Some(texels),
             Some(hit_light),
             Some(pixels),
+            Some(face),
             Some(rays),
             Some(hits),
             Some(surfaces),
@@ -1541,6 +1563,7 @@ impl RenderPass for GiGatherShadePass {
             written(ctx, self.io.texels),
             written(ctx, self.io.hit_light),
             ctx.try_view(self.io.pixels),
+            ctx.try_view(self.io.face),
             written(ctx, self.io.rays),
             written(ctx, self.io.hits),
             written(ctx, self.io.surfaces),
@@ -1582,6 +1605,7 @@ impl RenderPass for GiGatherShadePass {
             entry(35, picks),
             entry(36, &buffers.rays),
             entry(45, &buffers.hits),
+            view_entry(46, &face),
         ];
         entries.extend(self.lighting.bind(&lit));
         self.cache.end_frame();

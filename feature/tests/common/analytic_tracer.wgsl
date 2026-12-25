@@ -10,7 +10,8 @@
 // a ray from inside it meets its inside at once), 1 a
 // solid box (`a.xyz` to `b.xyz`), 2 a sheet (two-sided, at height `a.y`
 // over `a.xz` to `b.xz`, letting `b.w` of the light through), 3 a room (a
-// box seen from inside: its walls face in). Base colour (and in w the
+// box seen from inside: its walls face in), 4 a pane (a sheet no
+// nearest-hit ray meets, its base colour what it lets through). Base colour (and in w the
 // coordinate space slot it is authored in: a ray sees it if it sees that
 // space) and emission.
 struct Shape {
@@ -61,9 +62,13 @@ fn slabs(o: vec3<f32>, d: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> array<vec4
     return array<vec4<f32>, 2>(vec4<f32>(n_in, enter), vec4<f32>(n_out, exit));
 }
 
+fn is_sheet(kind: u32) -> bool {
+    return kind == 2u || kind == 4u;
+}
+
 fn meet(s: Shape, o: vec3<f32>, d: vec3<f32>) -> Meet {
     let kind = u32(s.a.w);
-    if kind == 0u || kind == 2u {
+    if kind == 0u || is_sheet(kind) {
         // Inside the ground: its inside at once, whichever way.
         if kind == 0u && o.y < s.a.y { return Meet(1e-3, vec3<f32>(0.0, 1.0, 0.0), true); }
         if abs(d.y) < 1e-12 { return none(); }
@@ -101,7 +106,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
             if !scene_ray_sees_space(ray, u32(s.base.w)) { continue; }
             let m = meet(s, ray.origin, ray.dir);
             if m.t < 0.0 || m.t > ray.t_max { continue; }
-            if u32(s.a.w) == 2u {
+            if is_sheet(u32(s.a.w)) {
                 through *= s.b.w * s.base.rgb;
             } else {
                 through = vec3<f32>(0.0);
@@ -116,13 +121,22 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var k = 0u; k < tracer.info.z; k++) {
         if !scene_ray_sees_space(ray, u32(shapes[k].base.w)) { continue; }
         let m = meet(shapes[k], ray.origin, ray.dir);
-        if m.t < 0.0 || m.t >= reach { continue; }
+        if m.t < 0.0 || m.t >= reach || u32(shapes[k].a.w) == 4u { continue; }
         if best.t < 0.0 || m.t < best.t {
             best = m;
             at = k;
         }
     }
-    if best.t < 0.0 { return; }
+    var way = 0u;
+    for (var k = 0u; k < tracer.info.z; k++) {
+        if u32(shapes[k].a.w) != 4u { continue; }
+        let t = meet(shapes[k], ray.origin, ray.dir).t;
+        if t > 0.0 && t < select(reach, best.t, best.t > 0.0) { way = scene_stopped(way, shapes[k].base.rgb); }
+    }
+    if best.t < 0.0 {
+        if hits[row].t <= 0.0 { hits[row].b = way; }
+        return;
+    }
     let s = shapes[at];
     hits[row] = scene_nearest(tracer.info.x, best.t, best.inside, at, 0u, 0u);
     let transmission = select(0.0, s.b.w, u32(s.a.w) == 2u);
@@ -132,4 +146,5 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     var surface = surface_data(s.base.rgb, best.n, 1.0, 0.0, s.emissive.rgb);
     surface.specular_f0 = vec3<f32>(0.0);
     surfaces[row] = scene_surface_pack(surface_with_transmission(surface, s.base.rgb * transmission), best.n);
+    surfaces[row].way = way;
 }

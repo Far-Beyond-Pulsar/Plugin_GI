@@ -70,6 +70,8 @@ const GI_COARSE_MIN_VISIBLE: f32 = 0.1;
 // that all hide it says the point is hidden).
 struct GiLevelSample {
     irradiance: vec4<f32>,
+    // The same probes', as weighted, about another direction.
+    turned: vec3<f32>,
     covered: bool,
 }
 
@@ -82,6 +84,12 @@ fn gi_level_irradiance(level: u32, p: vec3<f32>, n: vec3<f32>) -> GiLevelSample 
 // distance moments) counted or not: without it every active probe around the
 // point holds it by its position and facing alone.
 fn gi_level_irradiance_with(level: u32, p: vec3<f32>, n: vec3<f32>, visibility: bool) -> GiLevelSample {
+    return gi_level_irradiance_turned(level, p, n, n, visibility);
+}
+
+// `gi_level_irradiance_with`, and in `turned` the light the same probes have
+// about unit `d`.
+fn gi_level_irradiance_turned(level: u32, p: vec3<f32>, n: vec3<f32>, d: vec3<f32>, visibility: bool) -> GiLevelSample {
     let grid = frame_gi.levels[level];
     let spacing = grid.origin.w;
     // Off the surface by a fifth of the spacing (along its normal), so the
@@ -91,6 +99,7 @@ fn gi_level_irradiance_with(level: u32, p: vec3<f32>, n: vec3<f32>, visibility: 
     let first = vec3<u32>(clamp(floor(local), vec3<f32>(0.0), vec3<f32>(f32(GI_SIDE) - 2.0)));
     let f = clamp(local - vec3<f32>(first), vec3<f32>(0.0), vec3<f32>(1.0));
     var sum = vec3<f32>(0.0);
+    var turned = vec3<f32>(0.0);
     var weights = 0.0;
     var placed = 0.0;
     for (var c = 0u; c < 8u; c++) {
@@ -118,13 +127,15 @@ fn gi_level_irradiance_with(level: u32, p: vec3<f32>, n: vec3<f32>, visibility: 
             w *= max(chebyshev * chebyshev * chebyshev, 0.0);
         }
         w = max(w, 0.0);
-        sum += gi_probe_irradiance(index, n) * w;
+        let light = gi_probe_light(index);
+        sum += gi_light_irradiance(light, n) * w;
+        turned += gi_light_irradiance(light, d) * w;
         weights += w;
     }
-    if placed <= 1e-5 { return GiLevelSample(vec4<f32>(0.0), false); }
-    if weights <= 1e-5 { return GiLevelSample(vec4<f32>(0.0), true); }
+    if placed <= 1e-5 { return GiLevelSample(vec4<f32>(0.0), vec3<f32>(0.0), false); }
+    if weights <= 1e-5 { return GiLevelSample(vec4<f32>(0.0), vec3<f32>(0.0), true); }
     let held = select(1.0, saturate(weights / (select(GI_LEVEL_MIN_VISIBLE, GI_COARSE_MIN_VISIBLE, level > 0u) * placed)), visibility);
-    return GiLevelSample(vec4<f32>(sum / weights, held), true);
+    return GiLevelSample(vec4<f32>(sum / weights, held), turned / weights, true);
 }
 
 // How much of eye-relative point `p` level `level` answers for: 1 in its grid,
@@ -153,22 +164,36 @@ fn gi_irradiance(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
 // `gi_irradiance` with the probes' visibility counted or not (see
 // `gi_level_irradiance_with`).
 fn gi_irradiance_with(p: vec3<f32>, n: vec3<f32>, visibility: bool) -> vec4<f32> {
+    return gi_irradiance_turned(p, n, n, visibility).irradiance;
+}
+
+// `gi_irradiance_with`, and beside it the irradiance / pi the same probes, at
+// the same weights, have about another direction: what the light around the
+// point is like, whatever the probes' error at the point.
+struct GiTurned {
+    irradiance: vec4<f32>,
+    turned: vec3<f32>,
+}
+
+fn gi_irradiance_turned(p: vec3<f32>, n: vec3<f32>, d: vec3<f32>, visibility: bool) -> GiTurned {
     var sum = vec3<f32>(0.0);
+    var turned = vec3<f32>(0.0);
     var held = 0.0;
     var left = 1.0;
     for (var level = 0u; level < GI_LEVELS && left > 1e-3; level++) {
         let within = gi_level_share(level, p);
         if within <= 0.0 { continue; }
-        let here = gi_level_irradiance_with(level, p, n, visibility);
+        let here = gi_level_irradiance_turned(level, p, n, d, visibility);
         if !here.covered { continue; }
         let share = left * within;
         let take = share * here.irradiance.w;
         sum += here.irradiance.rgb * take;
+        turned += here.turned * take;
         held += take;
         left -= share;
     }
-    if held <= 1e-3 { return vec4<f32>(0.0); }
-    return vec4<f32>(sum / held, held);
+    if held <= 1e-3 { return GiTurned(vec4<f32>(0.0), vec3<f32>(0.0)); }
+    return GiTurned(vec4<f32>(sum / held, held), turned / held);
 }
 
 // `gi_irradiance` for a reader with nothing better than the open sky for what

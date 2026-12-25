@@ -284,6 +284,11 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
         } else {
             rest = gi_sky_radiance(origin * 0.001, dir);
         }
+        // All of it comes back through the glass the ray passed.
+        let way = scene_way_through(hit, ray_surfaces[row]);
+        rest *= way;
+        bounced *= way;
+        probe_emit = scene_pack_radiance(scene_unpack_radiance(probe_emit) * way);
         if !probe {
             // The cell's own direct light: one light sample at the hit that
             // read it last (`radiance_cache_entry_sample`), as wide as the
@@ -399,6 +404,8 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
         if !probe { cell = cell_pending[r]; }
         let ray = gi_rays[row];
         let space = scene_ray_space(ray);
+        // What the glass on its way lets through of what this pass adds.
+        let way = scene_way_through(ray_hits[row], ray_surfaces[row]);
         // A cache ray's cosine density along its direction, at its cell.
         var cell_normal = vec3<f32>(0.0, 1.0, 0.0);
         if probe {
@@ -416,7 +423,7 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
             let rad_ans = radiances[r];
             if drawn > 0.0 {
                 let w = light_mis_balance(max(dot(cell_normal, ray.dir), 0.0) / BSDF_PI, drawn);
-                let emitted = select(scene_unpack_radiance(pending.rest), rad_ans.xyz, rad_ans.w > 0.0);
+                let emitted = select(scene_unpack_radiance(pending.rest), rad_ans.xyz * way, rad_ans.w > 0.0);
                 cell.emitted = scene_pack_radiance(emitted * w);
                 pending.rest = 0u;
             }
@@ -434,7 +441,7 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
                 let footprint = scene_ray_footprint(ray, ray_hits[row].t);
                 first_ray = gi_shadow_ray(p + direct.side * scene_surface_offset(p, footprint), sample, footprint, space);
                 first_ask = scene_occlusion_ask(sample.light, scene_hit_origin(ray_hits[row]));
-                pending.light = scene_pack_radiance(direct.light);
+                pending.light = scene_pack_radiance(direct.light * way);
                 pending.row = waiting;
                 count = 1u;
             }

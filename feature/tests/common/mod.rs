@@ -132,6 +132,7 @@ const GROUND: u32 = 0;
 const BOX: u32 = 1;
 const SHEET: u32 = 2;
 const ROOM: u32 = 3;
+const PANE: u32 = 4;
 
 impl Shape {
     /// Solid ground below height `y`, of base colour `base`.
@@ -185,6 +186,16 @@ impl Shape {
             base: Vec3::splat(base),
             emissive: Vec3::ZERO,
             space: 0,
+        }
+    }
+
+    /// A horizontal pane of glass at height `y`, as wide as anything sees,
+    /// letting `tint` of the light through: no ray meets it.
+    pub fn pane(y: f64, tint: Vec3) -> Self {
+        Self {
+            kind: PANE,
+            base: tint,
+            ..Self::sheet(y, 0.0, 1.0)
         }
     }
 
@@ -441,8 +452,9 @@ pub fn analytic_tracer(shapes: Shapes, origin: Origin) -> Tracer {
             build.graph.add_pass(Box::new(pass));
             Ok(())
         }),
-        // The trace pass writes its hits' surfaces.
+        // The trace pass writes its hits' surfaces and its panes' ways.
         surface: Arc::new(|_, _, _| Ok(())),
+        way: stream::no_way(),
     }
 }
 
@@ -488,6 +500,7 @@ pub fn late_tracer(late: Arc<std::sync::atomic::AtomicBool>) -> Tracer {
             Ok(())
         }),
         surface: Arc::new(|_, _, _| Ok(())),
+        way: stream::no_way(),
     }
 }
 
@@ -881,8 +894,6 @@ pub struct Harness {
     captured: Arc<Mutex<Option<[wgpu::Buffer; 2]>>>,
     cache: Arc<Mutex<Option<[wgpu::Buffer; 3]>>>,
     reader_out: wgpu::Buffer,
-    /// The atmosphere's frame, when the setup has one.
-    atmosphere: Option<wgpu::Buffer>,
 }
 
 fn storage_init(gpu: &Gpu, label: &str, bytes: &[u8]) -> wgpu::Buffer {
@@ -893,6 +904,52 @@ fn storage_init(gpu: &Gpu, label: &str, bytes: &[u8]) -> wgpu::Buffer {
             contents: bytes,
             usage: wgpu::BufferUsages::STORAGE,
         })
+}
+
+/// Publishes an active atmosphere's frame (`SkyFrame.planet.w` 1) with no
+/// suns: no sky (GI binds the radiance table's stand-in).
+struct BlackAtmosphere {
+    decls: Vec<PortDecl>,
+    port: Port<Buffer>,
+    frame: wgpu::Buffer,
+}
+
+impl BlackAtmosphere {
+    fn new(device: &wgpu::Device) -> Self {
+        use helio_frame_api::lighting::sky::{SKY_FRAME, SKY_FRAME_BYTES};
+        use wgpu::util::DeviceExt;
+        let mut frame = vec![0f32; (SKY_FRAME_BYTES / 4) as usize];
+        frame[3] = 1.0;
+        let mut io = Io::default();
+        let port = io.publish("sky_frame", SKY_FRAME);
+        Self {
+            decls: io.into_ports(),
+            port,
+            frame: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("test atmosphere"),
+                contents: bytemuck::cast_slice(&frame),
+                usage: wgpu::BufferUsages::UNIFORM,
+            }),
+        }
+    }
+}
+
+impl RenderPass for BlackAtmosphere {
+    fn name(&self) -> &'static str {
+        "BlackAtmosphere"
+    }
+
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn execute(&mut self, _ctx: &mut PassContext) -> HelioResult<()> {
+        Ok(())
+    }
+
+    fn publish(&self, ports: &mut helio_core::PassIo) {
+        ports.publish_buffer(self.port, &self.frame);
+    }
 }
 
 /// The graph of GI's node `kind` built for `setup`, and the frame's origin
@@ -939,6 +996,9 @@ pub fn build(
     } else {
         RenderGraph::new(&gpu.device, &gpu.queue)
     };
+    if setup.black_atmosphere {
+        graph.add_pass(Box::new(BlackAtmosphere::new(&gpu.device)));
+    }
     let node = registry.get(kind).expect("GI registers the node");
     let params = node.effective_params(&Default::default());
     node.run(&mut NodeBuild {
@@ -1064,23 +1124,8 @@ impl Harness {
                 })
                 .create_view(&Default::default())
         };
-        use helio_frame_api::lighting::sky::SKY_FRAME_BYTES;
-        let atmosphere = setup.black_atmosphere.then(|| {
-            use wgpu::util::DeviceExt;
-            // `SkyFrame.planet.w` 1: an atmosphere is active; no suns, so
-            // no sky (GI binds the radiance table's stand-in).
-            let mut frame = vec![0f32; (SKY_FRAME_BYTES / 4) as usize];
-            frame[3] = 1.0;
-            gpu.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("test atmosphere"),
-                    contents: bytemuck::cast_slice(&frame),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                })
-        });
         Self {
             gpu,
-            atmosphere,
             scene: Scene {
                 gpu,
                 frame: 0,
@@ -1116,12 +1161,6 @@ impl Harness {
                     tlas: None,
                 },
             );
-        }
-        if let Some(frame) = &self.atmosphere {
-            use helio_frame_api::lighting::sky::SKY_FRAME;
-            if let Some(column) = self.graph.host(SKY_FRAME) {
-                self.graph.set_buffer(column, frame);
-            }
         }
         self.graph
             .execute(&self.scene, &self.target, &self.depth)
