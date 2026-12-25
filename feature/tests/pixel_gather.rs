@@ -1049,11 +1049,16 @@ fn a_sun_kept_out_by_the_roof_brings_a_room_no_noise() {
     assert!(spread < 1.2 * even, "{spread} for {even}");
 }
 
-/// A light switched off: the re-traced samples find their light gone and
-/// the confidence the denoiser is given drops, so the indirect diffuse
-/// follows the cache rather than the denoiser's history, and the cache
-/// notices in cells whose light is noisy too: the room is dark within
-/// `DARK` frames (121 measured; 631 while a noisy cell could only forget).
+/// A light switched off: the re-traced rays find their light gone and the
+/// confidence the denoiser is given drops, so the indirect diffuse follows the
+/// cache rather than the denoiser's history, and the cache notices in cells
+/// whose light is noisy too: the room is dark within `DARK` frames (121
+/// measured; 631 while a noisy cell could only forget). A history is cut by each
+/// frame's confidence (`denoise_history_kept`), and the cache's cells lose the
+/// light one by one, over some ten frames: no single frame need say much, so
+/// the test holds what all of them leave of it, their product. By the time the
+/// light is down to a tenth that is under a half in the mean texel; in 32
+/// frames of steady light it stays over nine tenths.
 #[test]
 fn a_light_switched_off_lowers_the_confidence() {
     const DARK: u64 = 240;
@@ -1065,24 +1070,36 @@ fn a_light_switched_off_lowers_the_confidence() {
     };
     let lit = run.settle("lit");
     let light = light.unwrap();
+    // What is left of a history, by the texels that met something.
+    let mut left: Vec<f32> = Vec::new();
+    fn holds(run: &Run, left: &mut Vec<f32>) -> f32 {
+        let [s0, s1] = run.signal().unwrap();
+        left.resize(s0.len() / 4, 1.0);
+        let (mut sum, mut texels) = (0.0, 0.0f32);
+        for ((left, a), b) in left.iter_mut().zip(s0.chunks(4)).zip(s1.chunks(4)) {
+            if a[3] < 60000.0 {
+                *left *= b[3];
+                sum += *left;
+                texels += 1.0;
+            }
+        }
+        sum / texels.max(1.0)
+    }
+    let mut steady = 1.0;
+    for _ in 0..32 {
+        run.frame();
+        steady = holds(&run, &mut left);
+    }
+    eprintln!("lit: {steady:.3} of a history left after 32 frames");
+    assert!(steady > 0.9, "{steady} of a history left in steady light");
     run.scene.world.insert(light, room_light(0.0));
     let start = Instant::now();
     let switched = run.frames;
-    let mut dropped = None;
+    left.clear();
     loop {
-        assert!(start.elapsed() < GUARD, "no confidence dropped");
+        assert!(start.elapsed() < GUARD, "the light stays");
         run.frame();
-        let Some([s0, s1]) = run.signal() else {
-            continue;
-        };
-        let low = s0
-            .chunks(4)
-            .zip(s1.chunks(4))
-            .filter(|(a, b)| a[3] < 60000.0 && b[3] < 0.5)
-            .count();
-        if low > 0 && dropped.is_none() {
-            dropped = Some(run.frames - switched);
-        }
+        let kept = holds(&run, &mut left);
         let Some(image) = run.indirect() else {
             continue;
         };
@@ -1098,11 +1115,11 @@ fn a_light_switched_off_lowers_the_confidence() {
             "{:.3} of the light left after {frames} frames",
             mean / lit
         );
-        if let Some(dropped) = dropped.filter(|_| mean < 0.1 * lit) {
+        if mean < 0.1 * lit {
             eprintln!(
-                "confidence below 1/2 {dropped} frames after the switch; the indirect diffuse under 10% of its light after {}",
-                run.frames - switched
+                "under 10% of the light {frames} frames after the switch, {kept:.3} of a history left"
             );
+            assert!(kept < 0.5, "{kept} of a history left");
             return;
         }
     }

@@ -724,9 +724,7 @@ impl ApplicationHandler for App {
                     PerfOverlayMode::PassOutput => PerfOverlayMode::Disabled,
                 };
                 if let Ok(mut renderer) = state.renderer.try_borrow_mut() {
-                    if let Some(overlay) =
-                        renderer.offered(helio_pass_perf_overlay::PERF_OVERLAY)
-                    {
+                    if let Some(overlay) = renderer.offered(helio_pass_perf_overlay::PERF_OVERLAY) {
                         overlay.0.lock().unwrap().set_mode(state.perf_overlay_mode);
                     }
                 }
@@ -745,8 +743,7 @@ impl ApplicationHandler for App {
             } => {
                 state.debug_overlay_enabled = !state.debug_overlay_enabled;
                 if let Ok(mut renderer) = state.renderer.try_borrow_mut() {
-                    if let Some(overlay) =
-                        renderer.offered(helio_pass_debug_overlay::DEBUG_OVERLAY)
+                    if let Some(overlay) = renderer.offered(helio_pass_debug_overlay::DEBUG_OVERLAY)
                     {
                         overlay.0.lock().unwrap().enabled = state.debug_overlay_enabled;
                     }
@@ -944,9 +941,7 @@ impl AppState {
             // shown), and the reference's sums at the capture.
             let dump = std::env::var("HELIO_REFERENCE_DUMP").ok();
             if dump.is_some() && self.capture.upcoming() + 1 == self.capture.at() {
-                if let Some(display) =
-                    renderer.offered(helio_pass_reference::REFERENCE_HANDLE)
-                {
+                if let Some(display) = renderer.offered(helio_pass_reference::REFERENCE_HANDLE) {
                     display.request_snapshot();
                 }
             }

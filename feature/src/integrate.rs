@@ -20,11 +20,11 @@ use helio_core::{PassContext, RenderPass, Result as HelioResult};
 use helio_frame_api::rays::stream;
 use helio_frame_api::sampling::HASH_SNIPPET;
 
+use crate::written;
 use crate::{
     compute, entry, pipeline_layout, storage, uniform, FRAME_BYTES, GI_ANSWERED, GI_COMMON_SNIPPET,
     GI_FRAME, GI_LISTS, GI_PENDING, GI_PROBES, GI_RAYS_SNIPPET, MAX_UPDATES,
 };
-use crate::written;
 
 /// The snippets `gi_integrate.wgsl` is built with.
 pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
