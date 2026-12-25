@@ -1,6 +1,6 @@
 # Plugin_GI
 
-`pulsar.gi`: world-space diffuse GI: the probe clipmap and the frame's radiance cache (it publishes Helio's `rays::radiance_cache`; the probes' hits are lit from it), traced through the frame's ray streams, and their settings.
+`pulsar.gi`: indirect light: the pixels' gather, the probe clipmap, traced reflections and the frame's radiance cache (it publishes Helio's `rays::radiance_cache`; its rays' hits are lit from it), traced through the frame's ray streams, and their settings.
 Pulsar-Native vendors this repository at `plugins/vendor/gi`; it builds only
 inside a Pulsar-Native checkout (see `README.md`).
 
@@ -26,11 +26,12 @@ rather than copying rules here.
 | [Helio `docs/architecture/layered-rewrite.md`](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/docs/architecture/layered-rewrite.md) | Layers, rules, buffer contracts, extension points |
 | Pulsar-Native `AGENTS.md`, `.agents/PLUGIN_SYSTEM.md`, `.agents/CRATES.md` | Plugin descriptors, the installed set, submodule pins |
 
-## Key commands (from the Pulsar-Native root)
+## Checks
+
+The check and test commands are in `README.md`, "Building and testing". Before a pull request also run, from the
+Pulsar-Native root:
 
 ```
-cargo check -p helio-gi-api -p gi_plugin -p gi-examples -p helio-pass-gi --tests
-cargo test -p helio-gi-api -p gi_plugin -p helio-pass-gi
 cargo test -p one_owner          every concept has one owner (scans this plugin)
 cargo test -p installed_plugins  the installed set and absent plugins
 ```
