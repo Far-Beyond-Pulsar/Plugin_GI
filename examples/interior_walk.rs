@@ -9,7 +9,7 @@
 //! Example switches (as the cathedral's, `common.rs`): `HELIO_GI_<KEY>`,
 //! `HELIO_DIRECT_<KEY>`, `HELIO_CAPTURE` and its kin, `HELIO_DEBUG_MODE`,
 //! `HELIO_REFERENCE_<KEY>`, `HELIO_WINDOW_WIDTH`, `HELIO_WINDOW_HEIGHT`,
-//! `HELIO_TSR` (`native`, `quality`, `balanced`, `performance`, `dynamic`; none
+//! `HELIO_TSR` (a preset of `TsrQuality`, such as `native` or `performance`; none
 //! without it), `HELIO_FPS` (the frame rate `dynamic` holds, 165); and `HELIO_STAND_AT=<frame>`: the camera stands from the first frame
 //! where the walk is on that one, so its settled picture (or the path
 //! tracer's) is what the walk's frame should show.
@@ -266,14 +266,13 @@ fn number(key: &str) -> Option<u32> {
 /// The temporal resolve asked for (`HELIO_TSR`).
 fn tsr() -> Option<helio::TsrQuality> {
     let name = std::env::var("HELIO_TSR").ok()?;
-    Some(match name.as_str() {
-        "native" => helio::TsrQuality::Native,
-        "quality" => helio::TsrQuality::Quality,
-        "balanced" => helio::TsrQuality::Balanced,
-        "performance" => helio::TsrQuality::Performance,
-        "dynamic" => helio::TsrQuality::Dynamic,
-        _ => panic!("HELIO_TSR={name}: not native, quality, balanced, performance or dynamic"),
-    })
+    let known = helio::TsrQuality::from_name(&name);
+    assert!(
+        known.is_some(),
+        "HELIO_TSR={name}: not one of {:?}",
+        helio::TsrQuality::ALL.map(helio::TsrQuality::name)
+    );
+    known
 }
 
 impl ApplicationHandler for App {
