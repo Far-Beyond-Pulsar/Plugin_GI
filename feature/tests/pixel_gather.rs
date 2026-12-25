@@ -530,9 +530,14 @@ fn off_the_ceiling(ceiling: &[(f32, f32, f32)], x: f32, z: f32) -> f32 {
 /// floor's own finds it (a bright dot a hit). The floor's indirect diffuse is
 /// the integral's, over the open floor and behind a screen that hides the
 /// patch from half of it, and its signal is even: one texel's, frame by
-/// frame, spreads by about its mean (0.73 measured for a point's light, 1.07
+/// frame, spreads by about its mean (0.71 measured for a point's light, 0.95
 /// for a glowing bulb's, whose sample on it is one more draw), where the open
-/// floor's own rays alone spread it by 12.5 times.
+/// floor's own rays alone spread it by 12.5 times. The shade behind the screen
+/// holds a hundredth of the open floor's light: what is taken there for
+/// bringing too much goes back in proportion to what each texel kept
+/// (`guide_given`), so where a cell spans the shadow's edge the lit side takes
+/// some of the shade's (0.70 and 0.81 of the integral measured, 0.3 and 0.2
+/// percent of the open floor's), and never the other way.
 #[test]
 fn a_lamp_s_patch_lights_the_floor_as_the_integral_says_and_evenly() {
     let camera = Camera::perspective_look_at(

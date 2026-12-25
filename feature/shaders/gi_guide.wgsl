@@ -23,11 +23,12 @@
 // that just came to be starts from it. A place that brings a cell nothing is
 // gone from it within a few frames.
 //
-// The first finds of a place are still many times too bright. What a ray that
-// went to no place brings over GUIDE_MOST times the cell's mean is taken from
-// it and given to all the cell's rays alike, as a mean over the frames
-// (`rest`): no light is lost, none is a dot, and once the place is known its
-// rays keep theirs.
+// The first finds of a place are still many times too bright. What one sample
+// brings over GUIDE_MOST times what its texel gets (`guide_most`: by its own
+// late frames, so a surface brighter than those round it keeps its light) is
+// taken from it and given to the cell's texels, as a mean over the frames
+// (`rest`), each in proportion to what it kept: no light is lost, none is a
+// dot, and what lies in the shade stays there.
 //
 // The includer declares `guide: array<GuideCell>` (read_write).
 
@@ -71,10 +72,11 @@ const GUIDE_MARGIN: f32 = 1.25;
 const GUIDE_UNIT: f32 = 65536.0;
 // A board's, whose sums are of up to four million rays.
 const GUIDE_BOARD_UNIT: f32 = 1024.0;
-// The most a ray that went to no place brings, over the cell's mean: with the
-// rays a texel new to the view starts from (`gather_more`: 8 with its own),
-// one is at most as much again as all of them.
-const GUIDE_MOST: f32 = 8.0;
+// The most one sample brings, over what its texel gets in the mean: at the end
+// of a full history (GUIDE_FRAMES) an eighth of its light.
+const GUIDE_MOST: f32 = 4.0;
+// The frames the cell's mean counts for beside a texel's own.
+const GUIDE_OWN: f32 = 8.0;
 // The most one ray adds to a frame's sums, in the frame's unit: the brightest
 // of late says little of a first find, and 64 such rays still fit.
 const GUIDE_TALL: f32 = 1024.0;
@@ -132,9 +134,12 @@ struct GuideCell {
     mean: f32,
     rest: array<f32, 3>,
     held: f32,
-    // The two with the board's (GUIDE_PRIOR): what the cell's rays go by.
+    // What the cell's texels go by, with the board's (GUIDE_PRIOR): the mean,
+    // and of what was taken the part that goes back over a texel's own light,
+    // by a unit of its luminance, and the part all get alike.
     even: f32,
-    given: array<f32, 3>,
+    by_own: array<f32, 3>,
+    alike: array<f32, 3>,
     places: array<GuidePlace, GUIDE_PLACES>,
 }
 
@@ -212,10 +217,10 @@ struct Guide {
     shares: array<f32, GUIDE_PLACES>,
     sum: f32,
     part: f32,
-    // The most a ray outside every cone keeps (below 0: no limit), and what
-    // each ray is given of what others brought over theirs.
-    most: f32,
-    rest: vec3<f32>,
+    // `GuideCell`'s (`even` below 0: not known).
+    even: f32,
+    by_own: vec3<f32>,
+    alike: vec3<f32>,
 }
 
 fn guide_rest(cell: u32) -> vec3<f32> {
@@ -230,10 +235,11 @@ fn guide_reach(spread: f32, d: f32) -> f32 {
 // `n`) uses it.
 fn guide_of(cell: u32, middle: vec3<f32>, x: vec3<f32>, n: vec3<f32>) -> Guide {
     var g: Guide;
-    g.most = -1.0;
+    g.even = -1.0;
     if cell == GUIDE_NONE { return g; }
-    if guide[cell].held > 0.0 { g.most = GUIDE_MOST * guide[cell].even; }
-    g.rest = vec3<f32>(guide[cell].given[0], guide[cell].given[1], guide[cell].given[2]);
+    if guide[cell].held > 0.0 { g.even = guide[cell].even; }
+    g.by_own = vec3<f32>(guide[cell].by_own[0], guide[cell].by_own[1], guide[cell].by_own[2]);
+    g.alike = vec3<f32>(guide[cell].alike[0], guide[cell].alike[1], guide[cell].alike[2]);
     for (var k = 0u; k < GUIDE_PLACES; k++) {
         let share = guide[cell].places[k].share;
         if share <= 0.0 { continue; }
@@ -258,17 +264,25 @@ fn guide_in_cone(cone: vec4<f32>, dir: vec3<f32>) -> bool {
     return cone.w > 0.0 && dot(off, off) <= 2.0 * cone.w;
 }
 
-// The share of a ray's light it keeps where cell `cell` is told the rest
-// (`guide_tell`): `brings`, its luminance, `dir` its way. (A ray outside every
-// cone counts 1 / (1 - part) times what it would without a guide.)
-fn guide_keeps(cell: u32, g: Guide, dir: vec3<f32>, brings: f32) -> f32 {
-    let most = g.most / (1.0 - g.part);
-    if g.most < 0.0 || brings <= most || cell == GUIDE_NONE || guide[cell].unit <= 0.0 { return 1.0; }
-    var cones = g.cones;
-    for (var k = 0u; k < GUIDE_PLACES; k++) {
-        if guide_in_cone(cones[k], dir) { return 1.0; }
-    }
+// The most one sample of a texel brings (below 0: no limit), which got `level`
+// a frame in the mean of its last `frames`: GUIDE_MOST times that, the cell's
+// mean counting for GUIDE_OWN frames more. A texel that gets more than its
+// surroundings raises its own limit within a few frames.
+fn guide_most(g: Guide, level: f32, frames: f32) -> f32 {
+    if g.even < 0.0 { return -1.0; }
+    return GUIDE_MOST * mix(g.even, level, frames / (frames + GUIDE_OWN));
+}
+
+// The share of a sample's light it keeps where cell `cell` is told the rest
+// (`guide_tell_over`): `brings`, its luminance, `most` its texel's limit.
+fn guide_keeps(cell: u32, most: f32, brings: f32) -> f32 {
+    if most < 0.0 || brings <= most || cell == GUIDE_NONE || guide[cell].unit <= 0.0 { return 1.0; }
     return most / brings;
+}
+
+// Light a texel kept, with its part of what was taken from the cell's.
+fn guide_given(g: Guide, kept: vec3<f32>) -> vec3<f32> {
+    return kept + g.by_own * luminance(kept);
 }
 
 // The density (a solid angle) with which a ray of a surface of normal `n`
@@ -426,22 +440,43 @@ fn guide_took(cell: u32, one: f32) -> vec3<f32> {
     ));
 }
 
-// What cell `cell`'s rays go by: its means, and board `board`'s (GUIDE_NONE:
-// none) as GUIDE_PRIOR rays more. Of what was taken from the board's rays it
-// has the share of light that is there, not the light: a cell in the shade
-// beside a lit one took the lit one's.
+// How what was taken from cell `cell`'s texels goes back (`GuideCell::by_own`,
+// `alike`): over what each keeps, as much again at most (more would make dots
+// of what little some kept), and the rest to all alike.
+struct GuideBack {
+    by_own: vec3<f32>,
+    alike: vec3<f32>,
+}
+
+fn guide_back(cell: u32) -> GuideBack {
+    let rest = guide_rest(cell);
+    let taken = luminance(rest);
+    if taken <= 0.0 { return GuideBack(vec3<f32>(0.0), vec3<f32>(0.0)); }
+    let kept = max(guide[cell].mean - taken, 0.0);
+    return GuideBack(rest / max(kept, taken), rest * (1.0 - min(kept / taken, 1.0)));
+}
+
+// What cell `cell`'s texels go by: its means, and board `board`'s (GUIDE_NONE:
+// none) as GUIDE_PRIOR rays more. Of what was taken from the board's it has
+// the share of light that is there, not the light: a cell in the shade beside
+// a lit one took the lit one's.
 fn guide_blend(cell: u32, board: u32) {
-    var share = 0.0;
-    var even = 0.0;
-    var rest = vec3<f32>(0.0);
+    var back = guide_back(cell);
+    var even = guide[cell].mean;
     if board != GUIDE_NONE && guide[board].held > 0.0 {
-        share = GUIDE_PRIOR / (guide[cell].held + GUIDE_PRIOR);
-        even = guide[board].mean;
+        let share = GUIDE_PRIOR / (guide[cell].held + GUIDE_PRIOR);
+        even = mix(even, guide[board].mean, share);
+        let all = guide_back(board);
+        back.by_own = mix(back.by_own, all.by_own, share);
+        if guide[board].mean > 0.0 {
+            back.alike = mix(back.alike, all.alike * (even / guide[board].mean), share);
+        }
     }
-    guide[cell].even = mix(guide[cell].mean, even, share);
-    if even > 0.0 { rest = guide_rest(board) * (guide[cell].even / even); }
-    let given = mix(guide_rest(cell), rest, share);
-    for (var k = 0u; k < 3u; k++) { guide[cell].given[k] = given[k]; }
+    guide[cell].even = even;
+    for (var k = 0u; k < 3u; k++) {
+        guide[cell].by_own[k] = back.by_own[k];
+        guide[cell].alike[k] = back.alike[k];
+    }
 }
 
 // Cell `cell`'s means with a frame's rays: `rays` of them, their light and
