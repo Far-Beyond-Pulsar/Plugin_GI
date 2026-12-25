@@ -60,8 +60,8 @@
 // - `gather_signal` (a texel): its rays' light and the lamps', into the
 //   signal; its ray, kept for the next frame's re-trace; and what its rays
 //   brought, told to its cell of the guide.
-// - `gather_guide`, `gather_guide_take` (a cell of the guide): what the frame's
-//   rays taught it (`gi_guide`).
+// - `gather_guide`, `gather_guide_boards`, `gather_guide_take` (a cell of the
+//   guide): what the frame's rays taught it (`gi_guide`).
 
 // The frame (`GatherFrame`, gather.rs).
 struct GatherFrame {
@@ -1480,8 +1480,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         let more = u32(t.z);
         let share = 1.0 / f32(more + 1u);
         var own = texel_guide(i, at.xyz, n);
-        // (A place new to the guide goes by the probes for a frame or two, and
-        // what is taken there is lost.)
+        // (A place new to the guide goes by the probes.)
         if own.guide.even < 0.0 { own.guide.even = luminance(PI * gi_irradiance_on(at.xyz - gi_trace.eye.xyz, n, face_at(p), true).rgb); }
         var cell = own.cell;
         if cell == GUIDE_NONE { cell = guide_claim(own.at.key); }
@@ -1557,6 +1556,12 @@ fn gather_guide(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
+fn gather_guide_boards(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x < GUIDE_CELLS { guide_learn_board(id.x, gather.info.y); }
+}
+
+@compute @workgroup_size(64)
 fn gather_guide_take(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x < GUIDE_CELLS { guide_take(id.x, gather.info.y); }
+    if id.x == 0u { guide_learn_scene(); }
 }

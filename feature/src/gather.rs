@@ -149,9 +149,11 @@ const GATHER_EMISSION: Contract<Buffer> = column("gi_gather_emission", 8);
 /// learned from the texels' rays and kept across frames: the scene's, not a
 /// view's (its cells are keyed by their world place).
 const GATHER_GUIDE: Contract<Buffer> = column("gi_gather_guide", GUIDE_CELL_BYTES);
-/// `GuideCell`'s bytes, and the cells the guide holds (`GUIDE_CELLS`).
+/// `GuideCell`'s bytes, the cells the guide holds (`GUIDE_CELLS`) and its rows:
+/// theirs and the scene's (`GUIDE_SCENE`).
 const GUIDE_CELL_BYTES: u64 = 272;
 const GUIDE_CELLS: u32 = 2048;
+const GUIDE_CELL_ROWS: u64 = GUIDE_CELLS as u64 + 1;
 /// `GuideTold`'s bytes: what a frame's texels tell a cell.
 const GUIDE_TOLD_BYTES: u64 = 136;
 /// `GatherNew`'s bytes before its texels.
@@ -531,7 +533,7 @@ impl GiGatherPass {
             guide: buffer(
                 device,
                 "GI gather guide",
-                u64::from(GUIDE_CELLS) * GUIDE_CELL_BYTES,
+                GUIDE_CELL_ROWS * GUIDE_CELL_BYTES,
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             ),
             no_tree: no_tree(device),
@@ -1622,7 +1624,7 @@ pub struct GiGatherSignalPass {
     layout: wgpu::BindGroupLayout,
     validate: helio_core::shader::DeferredCompute,
     write: helio_core::shader::DeferredCompute,
-    guide: [helio_core::shader::DeferredCompute; 2],
+    guide: [helio_core::shader::DeferredCompute; 3],
     /// What the frame's texels tell the guide's cells (`GuideTold`), this
     /// pass's alone.
     told: wgpu::Buffer,
@@ -1682,11 +1684,11 @@ impl GiGatherSignalPass {
             io: ports,
             validate: pipeline("gather_validate"),
             write: pipeline("gather_signal"),
-            guide: [pipeline("gather_guide"), pipeline("gather_guide_take")],
+            guide: ["gather_guide", "gather_guide_boards", "gather_guide_take"].map(pipeline),
             told: buffer(
                 device,
                 "GI gather guide told",
-                u64::from(GUIDE_CELLS) * GUIDE_TOLD_BYTES,
+                GUIDE_CELL_ROWS * GUIDE_TOLD_BYTES,
                 wgpu::BufferUsages::STORAGE,
             ),
             layout,
@@ -1816,7 +1818,7 @@ impl RenderPass for GiGatherSignalPass {
             ("GI gather: signal", &[(&self.write, groups)]),
             (
                 "GI gather: guide",
-                &[(&self.guide[0], cells), (&self.guide[1], cells)],
+                &self.guide.each_ref().map(|stage| (stage, cells)),
             ),
         ] {
             dispatch(ctx, &mut cmds, scope, &group, stages);
