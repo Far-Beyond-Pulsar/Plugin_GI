@@ -29,8 +29,8 @@
 // metal, `gi_hit`), what it emits (its own material's), and what its
 // specular lobe reflects (the split sum, as the lighting composites a
 // pixel's): of a further ray's light while the surface is smooth and the
-// path has bounces left, of the probes' along the lobe where it is rough or
-// the path ends.
+// path has bounces left, of the cache's indirect light turned toward the lobe
+// where it is rough or the path ends (`reflect_probes`).
 //
 // - `reflect_rays` (a texel): its traced pixel's ray into the stream
 //   `gi_reflections`: a visible normal of the pixel's GGX lobe (Dupuy and
@@ -45,11 +45,11 @@
 // - `reflect_last` (a ray): what the last stream's ray met, into its path.
 // - `reflect_light` (a texel): the path, as the denoiser's samples.
 // - `reflect_apply` (a pixel): the layer. Smooth surfaces take the filtered
-//   rays; toward the traced limit and past it, the probes' light along the
-//   lobe's dominant direction takes over (a wide lobe sees what a probe
-//   holds; a rough reflection reuses the diffuse gather alike), and where
-//   the pixel is hidden from the probes, the frame's indirect diffuse there.
-//   So a rough metal is never left with no indirect light.
+//   rays; toward the traced limit and past it, the frame's indirect diffuse
+//   at the pixel takes over, turned from the normal to the lobe's dominant
+//   direction as the probes say (`reflect_probes`; a rough reflection reuses
+//   the diffuse gather alike). So a rough metal is never left with no
+//   indirect light.
 
 struct ReflectFrame {
     // xy the internal size, zw the traced.
@@ -198,23 +198,31 @@ fn reflect_traced_share(roughness: f32) -> f32 {
     return 1.0 - smoothstep(limit * REFLECT_BLEND_FROM, limit, roughness);
 }
 
-// The probes' light along the dominant direction of the specular lobe of a
-// surface of normal `n` seen from `v`, at eye-relative `at`. The direction
+// The indirect light a wide specular lobe finds along its dominant direction,
+// at a surface of normal `n` seen from `v`, at eye-relative `at`. The direction
 // leans toward the normal as the lobe widens (Lagarde and de Rousiers,
 // "Moving Frostbite to PBR").
 //
-// A point can be hidden from the probes around it (the foot of a wall, a
-// crease). What stands in is `own`, the light found at the surface itself (its
-// indirect irradiance / pi; w is 1 where it is known): a wide lobe gathers
-// nearly that. Only where it is not known does the probes' light without their
-// visibility stand in (`gi_irradiance_filled`): that counts the probes under
-// the floor too, and at the foot of a wall those weigh the most and may see
-// the daylight outside.
+// `own` is the indirect irradiance / pi found at the surface itself, 1 in w
+// where it is known. A lobe that wide gathers nearly that; the probes say only
+// how the light changes from the normal to the lobe's direction. Taken by
+// themselves they were wrong at the foot of a wall: most of those around it are
+// under the floor, a few centimetres of it hide nothing from them, and the
+// daylight they see outside came in. So where they hold more light than the
+// surface has, their change is scaled down with it; where less, it is added as
+// it is. The result is never over both together.
+//
+// Where the surface's own light is not known, the probes' stands in
+// (`gi_irradiance_filled`: not the open sky for a point they do not see).
 fn reflect_probes(at: vec3<f32>, v: vec3<f32>, n: vec3<f32>, roughness: f32, own: vec4<f32>) -> vec4<f32> {
     let dominant = normalize(mix(reflect(-v, n), n, roughness * roughness));
     if own.w < 1.0 { return gi_irradiance_filled(at, dominant); }
-    let seen = gi_irradiance(at, dominant);
-    return vec4<f32>(mix(own.rgb, seen.rgb, seen.w), 1.0);
+    let probes = gi_irradiance_turned(at, n, dominant, true);
+    let here = light_luminance(own.rgb);
+    let theirs = light_luminance(probes.irradiance.rgb);
+    var share = 1.0;
+    if theirs > here { share = here / theirs; }
+    return vec4<f32>(max(own.rgb + share * (probes.turned - probes.irradiance.rgb), vec3<f32>(0.0)), 1.0);
 }
 
 // A reflection ray off surface `s` at frame point `x` seen from `v`, started

@@ -1,10 +1,10 @@
 //! What the probes stand in for on a device (skipped without one). A reflection (`reflect_probes`): a
-//! point hidden from the probes takes the light found at the surface itself, or, where that is not
-//! known, the probes' without the visibility test, and only the outer edge of the grids is left to the
-//! sky. A ray's hit the cache has no light for yet (`gi_hit_probes`): their
+//! surface's own light turned toward the lobe as the probes' light changes, or, where that is not known,
+//! the probes' (without the visibility test for a point hidden from them), and only the outer edge of
+//! the grids is left to the sky. A ray's hit the cache has no light for yet (`gi_hit_probes`): their
 //! light as far as they hold it. Runs on a software adapter only: it never takes the machine's GPU.
 
-const COUNT: u64 = 13;
+const COUNT: u64 = 16;
 
 const KERNEL: &str = r#"
 @group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
@@ -15,6 +15,12 @@ fn gi_irradiance_with(at: vec3<f32>, n: vec3<f32>, visibility: bool) -> vec4<f32
     if visibility { return vec4<f32>(select(vec3<f32>(0.0), vec3<f32>(1.0), at.x > 0.0), at.x); }
     return vec4<f32>(select(vec3<f32>(0.0), vec3<f32>(3.0), at.y > 0.0), at.y);
 }
+// The probes about the normal and about the lobe: `at.x` and `at.y`.
+struct GiTurned { irradiance: vec4<f32>, turned: vec3<f32> }
+fn gi_irradiance_turned(at: vec3<f32>, n: vec3<f32>, d: vec3<f32>, visibility: bool) -> GiTurned {
+    return GiTurned(vec4<f32>(vec3<f32>(at.x), 1.0), vec3<f32>(at.y));
+}
+fn light_luminance(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
 fn gi_irradiance(at: vec3<f32>, n: vec3<f32>) -> vec4<f32> { return gi_irradiance_with(at, n, true); }
 
 @compute @workgroup_size(1)
@@ -33,9 +39,12 @@ fn main() {
     out[7] = vec4<f32>(gi_hit_probes(vec3<f32>(1.0, 1.0, 0.0), z), 0.0);
     out[8] = vec4<f32>(gi_hit_probes(vec3<f32>(0.01, 1.0, 0.0), z), 0.0);
     out[9] = vec4<f32>(gi_hit_probes(vec3<f32>(0.0, 1.0, 0.0), z), 0.0);
-    out[10] = reflect_probes(vec3<f32>(1.0, 1.0, 0.0), z, z, 0.5, own);
-    out[11] = reflect_probes(vec3<f32>(0.0, 1.0, 0.0), z, z, 0.5, own);
-    out[12] = reflect_probes(vec3<f32>(0.25, 0.5, 0.0), z, z, 0.5, own);
+    out[10] = reflect_probes(vec3<f32>(5.0, 5.0, 0.0), z, z, 0.5, own);
+    out[11] = reflect_probes(vec3<f32>(5.0, 8.0, 0.0), z, z, 0.5, own);
+    out[12] = reflect_probes(vec3<f32>(2.0, 3.0, 0.0), z, z, 0.5, own);
+    out[13] = reflect_probes(vec3<f32>(500.0, 600.0, 0.0), z, z, 0.5, own);
+    out[14] = reflect_probes(vec3<f32>(0.0, 0.0, 0.0), z, z, 0.5, own);
+    out[15] = reflect_probes(vec3<f32>(500.0, 600.0, 0.0), z, z, 0.5, vec4<f32>(0.0, 0.0, 0.0, 1.0));
 }
 "#;
 
@@ -155,15 +164,28 @@ fn a_point_hidden_from_the_probes_takes_neither_the_open_sky_nor_the_survivors_l
         "a hit nearly hidden: little of the few survivors' light"
     );
     assert_eq!(v[9], [0.0; 4], "a hidden hit: none");
-    assert_eq!(v[10], [1.0; 4], "held: the probes' light");
-    assert_eq!(
-        v[11],
-        [5.0, 5.0, 5.0, 1.0],
-        "hidden (a wall's foot, over probes under the floor): the light at the surface"
+    let near = |i: usize, light: f32, why: &str| {
+        assert!(
+            v[i][..3]
+                .iter()
+                .all(|c| (c - light).abs() < 1e-3 * light.max(1.0))
+                && v[i][3] == 1.0,
+            "{why}: {:?}",
+            v[i]
+        );
+    };
+    near(10, 5.0, "the same light all round: the surface's own");
+    near(11, 8.0, "more of it toward the lobe: so much more");
+    near(
+        12,
+        6.0,
+        "probes darker than the surface: their change as it is",
     );
-    assert_eq!(
-        v[12],
-        [4.0, 4.0, 4.0, 1.0],
-        "a quarter held: the surface's light for the rest"
+    near(
+        13,
+        6.0,
+        "probes a hundred times too bright (daylight under the floor): their change alone, a fifth",
     );
+    near(14, 5.0, "a point no probe sees: the surface's own");
+    near(15, 0.0, "no light at the surface: none");
 }
