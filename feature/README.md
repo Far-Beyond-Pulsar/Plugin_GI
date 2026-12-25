@@ -28,8 +28,9 @@ changes as the world is dug and built.
 - **A probe** (`gi_probes`, 72 words) holds:
   - its irradiance / pi as L1 spherical harmonics (RGB, half floats);
   - its state (active, updates taken);
-  - its visibility as an 8x8 octahedral map of ray distance moments (mean,
-    mean^2; half floats), as in DDGI.
+  - its visibility as an 8x8 octahedral map of moments (mean, mean^2; half
+    floats), as DDGI's, but of how near its rays' hits are (the spacing over
+    their distance) rather than how far: see "Which probes light a point".
 
   A probe whose rays mostly meet insides (a quarter or more: the tracer's
   `SceneHit` says the ray met a surface from its inside) is inside the
@@ -171,7 +172,7 @@ phase, and holds the whole update:
    plus 2: a ray meeting a surface centimetres from a point light (its
    fitting) would otherwise dominate its probe for many updates
    (fireflies). Projected on L1 harmonics and blended into the probe; its
-   distances into the moments.
+   hits' nearness into the moments.
 9. **`RadianceCacheFold`** (below): the cache rays' light into their cells.
 
 The probes take this frame's rays in this frame: every tracer runs where
@@ -229,15 +230,43 @@ and how much the probes hold it. It reads the finest level whose grid holds
 the point. The 8 probes around the point are weighted by:
 
 - trilinear position;
-- facing;
-- a Chebyshev test of the point's distance against each probe's moments
-  toward it.
+- facing, and none for a probe behind the plane of the point's face;
+- a Chebyshev test of the point's nearness against each probe's moments
+  toward it (`gi_probe_sees`).
 
 Near its grid's edge, the level blends into the next one. Its debug views
 show each pixel's nearest probe (36) and the radiance cache's cell a
 pixel-wide read finds at each pixel's surface (39, `RADIANCE_CACHE_VIEW`:
 its irradiance / pi, dark purple where none holds a value, cell edges
 darker); deferred lighting shows both as it shows `gi_irradiance`.
+
+### Which probes light a point
+
+The finest probes stand 0.5 m apart and walls are thinner than that, so some
+of the 8 around a point near a wall stand on its other side. Two rules keep
+their light there:
+
+- **A probe behind the point's own face gives it nothing.** The surface is
+  between them, however thin it is. The visibility test alone let such a probe
+  through where the wall lies within the spread of its moments, and the facing
+  weight kept a fifth of it: daylight over a ceiling lit the ceiling from below.
+  A probe counts in full from a fifth of a spacing before the face on. A point
+  of the air has no face and takes probes from all sides.
+- **Moments of nearness.** What a probe remembers of a direction is the mean of
+  spacing / distance over the rays mostly within 10 degrees of it, and the mean
+  of its square. Over those rays the distance to a flat wall met at a slant
+  runs to infinity, so its mean lies behind the wall and its spread is as large
+  as the room behind it, and the test passes what the wall hides. The nearness
+  changes linearly across a flat wall: its mean is the wall's own along the
+  middle ray and its spread stays small. A miss is 0, so nothing needs a cap.
+  The rays are weighed by their cosine to the texel's direction to the power 50
+  (DDGI's own choice), and a texel an update brings few rays near moves less.
+
+Measured by `tests/thin_walls.rs` on closed rooms in a world of radiance 1 (a
+face of theirs would take 1 if the wall were not there), the mean light on their
+insides, before and after: 5 cm walls 0.037 and 0.032 to 0.008 and 0.005; 12 cm 0.014 to
+0.0008; 25 cm 0.0003 to none. What is left is within 10 cm of the edges of
+rooms with 5 cm walls. The outsides keep their light.
 
 ## The air
 
