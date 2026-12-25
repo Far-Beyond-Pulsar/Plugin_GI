@@ -80,7 +80,11 @@ fn load_model(
 ) -> Arc<RwLock<TextureStore>> {
     let scene = helio_asset_compat::load_scene_file(path)
         .unwrap_or_else(|e| panic!("HELIO_WALK_SCENE={path}: {e}"));
-    log::info!("{path}: {} meshes, {} lights", scene.meshes.len(), scene.lights.len());
+    log::info!(
+        "{path}: {} meshes, {} lights",
+        scene.meshes.len(),
+        scene.lights.len()
+    );
     for light in &scene.lights {
         spawn_light(world, *light);
     }
@@ -114,12 +118,29 @@ fn load_model(
             entity
         })
         .collect();
-    for mesh in scene.meshes {
-        let radius = mesh
-            .vertices
-            .iter()
-            .map(|v| Vec3::from_array(v.position).length())
-            .fold(0.5, f32::max);
+    for mut mesh in scene.meshes {
+        // An object's bounds are a sphere about its origin, in the mesh's own
+        // units (Bistro's are centimetres, scaled up by its nodes). The origin
+        // moves to the mesh's middle, which makes the sphere tight.
+        let (lo, hi) =
+            mesh.vertices
+                .iter()
+                .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), v| {
+                    let p = Vec3::from_array(v.position);
+                    (lo.min(p), hi.max(p))
+                });
+        let middle = if lo.is_finite() {
+            0.5 * (lo + hi)
+        } else {
+            Vec3::ZERO
+        };
+        let mut radius = 0.0f32;
+        for v in &mut mesh.vertices {
+            let p = Vec3::from_array(v.position) - middle;
+            radius = radius.max(p.length());
+            v.position = p.to_array();
+        }
+        let transform = mesh.node_transform * glam::Mat4::from_translation(middle);
         let material = mesh
             .material_index
             .and_then(|index| materials.get(index).copied())
@@ -133,7 +154,7 @@ fn load_model(
             world,
             id,
             material,
-            mesh.node_transform,
+            transform,
             radius
                 * mesh
                     .node_transform
@@ -191,7 +212,10 @@ fn model_walk(frame: u32) -> (Vec3, Vec3) {
         let Ok(text) = std::env::var("HELIO_WALK_AT") else {
             return glam::Affine3A::IDENTITY;
         };
-        let v: Vec<f32> = text.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        let v: Vec<f32> = text
+            .split(',')
+            .filter_map(|v| v.trim().parse().ok())
+            .collect();
         let [x, y, z, degrees] = v[..] else {
             panic!("HELIO_WALK_AT={text}: not x,y,z,degrees");
         };
