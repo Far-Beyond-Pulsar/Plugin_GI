@@ -1015,14 +1015,15 @@ fn the_near_field_shrinks_with_the_block() {
 const TILTED_FLOOR: f32 = 0.5 * 100.0 / (2.5 * 2.5);
 
 /// A flat grey floor of roughness `roughness` under a lamp in a black room,
-/// seen from above, its normals tilted by `tilt` radians. Nothing else is
-/// lit, so nothing but the lamp lights the floor.
-fn tilted_floor(tilt: f32, roughness: f32) -> Option<Run> {
+/// seen from above through a field of view `view` radians wide, its normals
+/// tilted by `tilt`. Nothing else is lit, so nothing but the lamp lights the
+/// floor.
+fn tilted_floor(tilt: f32, roughness: f32, view: f32) -> Option<Run> {
     let camera = Camera::perspective_look_at(
         Vec3::new(0.0, 1.4, 0.0),
         Vec3::ZERO,
         Vec3::Z,
-        1.0,
+        view,
         1.0,
         0.05,
         100.0,
@@ -1069,7 +1070,7 @@ fn tilted_floor(tilt: f32, roughness: f32) -> Option<Run> {
 /// from inside, a hand's breadth away, and brought its light back.
 #[test]
 fn a_tilted_normal_brings_no_light_out_of_its_own_surface() {
-    let Some(mut run) = tilted_floor(std::f32::consts::FRAC_PI_4, 1.0) else {
+    let Some(mut run) = tilted_floor(std::f32::consts::FRAC_PI_4, 1.0, 1.0) else {
         return;
     };
     run.settle_means("tilted floor");
@@ -1080,12 +1081,13 @@ fn a_tilted_normal_brings_no_light_out_of_its_own_surface() {
 }
 
 /// Nor does a floor show its own light in its gloss: a smooth one, its
-/// normals tilted by 60 degrees. The camera's half angle is 29 degrees, so
-/// every pixel's view is mirrored at least a degree into the floor, and a ray
-/// sent there met the floor it left.
+/// normals tilted by 55 degrees (past 60 the history takes a face for another
+/// surface's). A view up to 20 degrees from the vertical is mirrored into the
+/// floor, and the camera's half angle is 17: a ray sent there met the floor
+/// it left.
 #[test]
 fn a_tilted_normal_reflects_no_light_of_its_own_surface() {
-    let Some(mut run) = tilted_floor(std::f32::consts::FRAC_PI_3, 0.05) else {
+    let Some(mut run) = tilted_floor(55f32.to_radians(), 0.05, 0.6) else {
         return;
     };
     run.settle_means("tilted glossy floor");
