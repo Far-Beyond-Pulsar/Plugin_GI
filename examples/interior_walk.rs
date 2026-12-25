@@ -9,8 +9,8 @@
 //! Example switches (as the cathedral's, `common.rs`): `HELIO_GI_<KEY>`,
 //! `HELIO_DIRECT_<KEY>`, `HELIO_CAPTURE` and its kin, `HELIO_DEBUG_MODE`,
 //! `HELIO_REFERENCE_<KEY>`, `HELIO_WINDOW_WIDTH`, `HELIO_WINDOW_HEIGHT`,
-//! `HELIO_TSR` (`native`, `quality`, `balanced`, `performance`; none without
-//! it); and `HELIO_STAND_AT=<frame>`: the camera stands from the first frame
+//! `HELIO_TSR` (`native`, `quality`, `balanced`, `performance`, `dynamic`; none
+//! without it), `HELIO_FPS` (the frame rate `dynamic` holds, 165); and `HELIO_STAND_AT=<frame>`: the camera stands from the first frame
 //! where the walk is on that one, so its settled picture (or the path
 //! tracer's) is what the walk's frame should show.
 //! `HELIO_WALK_SCENE=<file>`: a model file (Sponza's glTF) to walk through
@@ -214,7 +214,8 @@ fn tsr() -> Option<helio::TsrQuality> {
         "quality" => helio::TsrQuality::Quality,
         "balanced" => helio::TsrQuality::Balanced,
         "performance" => helio::TsrQuality::Performance,
-        _ => panic!("HELIO_TSR={name}: not native, quality, balanced or performance"),
+        "dynamic" => helio::TsrQuality::Dynamic,
+        _ => panic!("HELIO_TSR={name}: not native, quality, balanced, performance or dynamic"),
     })
 }
 
@@ -312,6 +313,8 @@ impl ApplicationHandler for App {
             .expect("Helio renderer");
         architectural_materials::configure_sampler(&mut renderer);
         capture.configure(&mut renderer);
+        let fps = number("HELIO_FPS").unwrap_or(165).max(1);
+        renderer.set_frame_budget(Some(std::time::Duration::from_secs(1) / fps));
         if let Some(mode) = number("HELIO_DEBUG_MODE") {
             renderer.set_debug_mode(mode);
         }
