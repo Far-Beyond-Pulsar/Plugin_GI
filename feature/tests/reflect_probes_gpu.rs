@@ -1,9 +1,10 @@
 //! What the probes stand in for on a device (skipped without one). A reflection (`reflect_probes`): a
-//! point hidden from the probes takes their light without the visibility test, and only the outer edge
-//! of the grids is left to the sky. A ray's hit the cache has no light for yet (`gi_hit_probes`): their
+//! point hidden from the probes takes the light found at the surface itself, or, where that is not
+//! known, the probes' without the visibility test, and only the outer edge of the grids is left to the
+//! sky. A ray's hit the cache has no light for yet (`gi_hit_probes`): their
 //! light as far as they hold it. Runs on a software adapter only: it never takes the machine's GPU.
 
-const COUNT: u64 = 10;
+const COUNT: u64 = 13;
 
 const KERNEL: &str = r#"
 @group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
@@ -19,10 +20,12 @@ fn gi_irradiance(at: vec3<f32>, n: vec3<f32>) -> vec4<f32> { return gi_irradianc
 @compute @workgroup_size(1)
 fn main() {
     let z = vec3<f32>(0.0, 0.0, 1.0);
-    out[0] = reflect_probes(vec3<f32>(1.0, 1.0, 0.0), z, z, 0.5);
-    out[1] = reflect_probes(vec3<f32>(0.0, 1.0, 0.0), z, z, 0.5);
-    out[2] = reflect_probes(vec3<f32>(0.25, 0.5, 0.0), z, z, 0.5);
-    out[3] = reflect_probes(vec3<f32>(0.0, 0.0, 0.0), z, z, 0.5);
+    let none = vec4<f32>(0.0);
+    let own = vec4<f32>(5.0, 5.0, 5.0, 1.0);
+    out[0] = reflect_probes(vec3<f32>(1.0, 1.0, 0.0), z, z, 0.5, none);
+    out[1] = reflect_probes(vec3<f32>(0.0, 1.0, 0.0), z, z, 0.5, none);
+    out[2] = reflect_probes(vec3<f32>(0.25, 0.5, 0.0), z, z, 0.5, none);
+    out[3] = reflect_probes(vec3<f32>(0.0, 0.0, 0.0), z, z, 0.5, none);
     let probes = vec4<f32>(3.0, 2.0, 1.0, 0.5);
     out[4] = reflect_layer(probes, vec3<f32>(9.0), 0.0);
     out[5] = reflect_layer(probes, vec3<f32>(1.0, 4.0, 5.0), 0.5);
@@ -30,6 +33,9 @@ fn main() {
     out[7] = vec4<f32>(gi_hit_probes(vec3<f32>(1.0, 1.0, 0.0), z), 0.0);
     out[8] = vec4<f32>(gi_hit_probes(vec3<f32>(0.01, 1.0, 0.0), z), 0.0);
     out[9] = vec4<f32>(gi_hit_probes(vec3<f32>(0.0, 1.0, 0.0), z), 0.0);
+    out[10] = reflect_probes(vec3<f32>(1.0, 1.0, 0.0), z, z, 0.5, own);
+    out[11] = reflect_probes(vec3<f32>(0.0, 1.0, 0.0), z, z, 0.5, own);
+    out[12] = reflect_probes(vec3<f32>(0.25, 0.5, 0.0), z, z, 0.5, own);
 }
 "#;
 
@@ -127,7 +133,7 @@ fn a_point_hidden_from_the_probes_takes_neither_the_open_sky_nor_the_survivors_l
     assert_eq!(
         v[1],
         [3.0, 3.0, 3.0, 1.0],
-        "hidden: their light without the visibility test"
+        "hidden, with no light known at the surface: theirs without the visibility test"
     );
     assert_eq!(
         v[2],
@@ -149,4 +155,15 @@ fn a_point_hidden_from_the_probes_takes_neither_the_open_sky_nor_the_survivors_l
         "a hit nearly hidden: little of the few survivors' light"
     );
     assert_eq!(v[9], [0.0; 4], "a hidden hit: none");
+    assert_eq!(v[10], [1.0; 4], "held: the probes' light");
+    assert_eq!(
+        v[11],
+        [5.0, 5.0, 5.0, 1.0],
+        "hidden (a wall's foot, over probes under the floor): the light at the surface"
+    );
+    assert_eq!(
+        v[12],
+        [4.0, 4.0, 4.0, 1.0],
+        "a quarter held: the surface's light for the rest"
+    );
 }

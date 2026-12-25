@@ -118,6 +118,8 @@ struct GiHitLight {
     // `direct_own` when direct light must come from the caller's own light sample.
     direct: vec3<f32>,
     direct_own: bool,
+    // The near side's indirect irradiance / pi, 1 in w where the cache lit it.
+    indirect: vec4<f32>,
 }
 
 // The light a hit at eye-relative `at` sends back along its ray's unit
@@ -157,7 +159,7 @@ fn gi_hit_light(at: vec3<f32>, dir: vec3<f32>, footprint: f32, surface: SceneSur
     let front = gi_hit_cell(at, side, s.normal, space, footprint, mark && !(specular_apart && dark), leaf, filtered && !dark);
     let direct_irrad = select(vec3<f32>(0.0), front.direct, !indirect_only && front.found && !front.fine);
     let direct_own = !indirect_only && (!front.found || front.fine);
-    var lit = GiHitLight(vec3<f32>(0.0), s.emissive, front.found || dark, front.waiting && !dark, 0u, front.miss, front.finer, front.claimed, direct_irrad, direct_own);
+    var lit = GiHitLight(vec3<f32>(0.0), s.emissive, front.found || dark, front.waiting && !dark, 0u, front.miss, front.finer, front.claimed, direct_irrad, direct_own, vec4<f32>(front.indirect, select(0.0, 1.0, front.found)));
     if !dark {
         let direct = select(vec3<f32>(0.0), front.direct, !indirect_only && !front.fine);
         lit.reflected = refl * (front.indirect + direct);

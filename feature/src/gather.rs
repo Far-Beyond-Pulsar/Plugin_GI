@@ -160,7 +160,7 @@ const TAGS: u32 = 4;
 const PIXELS_SAMPLED: u32 = 8;
 
 /// The snippets `gi_gather.wgsl` is built with.
-pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 18] = [
+pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 19] = [
     HASH_SNIPPET,
     SKY_SNIPPET,
     SKY_RADIANCE_SNIPPET,
@@ -168,6 +168,7 @@ pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 18] = [
     stream::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::BSDF_SNIPPET,
+    helio_frame_api::lighting::INDIRECT_DIFFUSE_SNIPPET,
     light_samples::SNIPPET,
     radiance_cache::SNIPPET,
     history::SNIPPET,

@@ -38,6 +38,7 @@ use helio_core::graph::{ResourceBuilder, ResourceSize};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 use helio_frame_api::denoise::{self, Filtered, Signal, TraceBlock};
 use helio_frame_api::history::{self, Need};
+use helio_frame_api::lighting::INDIRECT_DIFFUSE;
 use helio_frame_api::rays::light_samples::{self, LightBatch, LightBatchBuffers};
 use helio_frame_api::rays::radiance_cache;
 use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, SurfaceDetail};
@@ -1360,6 +1361,8 @@ pub struct GiReflectApplyPass {
     frame: wgpu::Buffer,
     gpu: GpuReflectFrame,
     lighting: HitLighting,
+    /// Stands in for the frame's indirect diffuse where nothing publishes it.
+    no_diffuse: wgpu::Buffer,
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
@@ -1377,6 +1380,7 @@ impl GiReflectApplyPass {
         entries.extend([
             storage_texture(6, wgpu::TextureFormat::Rgba16Float),
             texture(13),
+            storage(43, true),
         ]);
         entries.extend(HitLighting::entries());
         let (layout, pipeline) = kernel(device, "reflect_apply", &entries, &[]);
@@ -1403,6 +1407,12 @@ impl GiReflectApplyPass {
             ),
             gpu,
             lighting: HitLighting::new(device),
+            no_diffuse: buffer(
+                device,
+                "GI reflect no indirect diffuse",
+                8,
+                wgpu::BufferUsages::STORAGE,
+            ),
             layout,
             pipeline,
             cache: helio_core::gpu_cache::GpuCache::new(),
@@ -1425,6 +1435,7 @@ impl RenderPass for GiReflectApplyPass {
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
         builder.read(helio_frame_api::gbuffer::GROUP);
         builder.read_optional(helio_frame_api::gbuffer::SURFACE);
+        builder.read_optional(INDIRECT_DIFFUSE);
         HitLighting::declare(builder);
         builder.write_color_raw(
             self.layer,
@@ -1485,7 +1496,16 @@ impl RenderPass for GiReflectApplyPass {
         }
         helio_core::upload::write_buffer(ctx.queue, &self.frame, 0, bytemuck::bytes_of(&gpu));
         let mut entries = surface_bindings(&self.frame, ctx.camera, &g).to_vec();
-        entries.extend([view_entry(6, layer), view_entry(13, radiance)]);
+        entries.extend([
+            view_entry(6, layer),
+            view_entry(13, radiance),
+            entry(
+                43,
+                ctx.registry
+                    .buffer_binding(INDIRECT_DIFFUSE)
+                    .unwrap_or(&self.no_diffuse),
+            ),
+        ]);
         entries.extend(lit);
         self.cache.end_frame();
         let group = self.cache.bind_group(
