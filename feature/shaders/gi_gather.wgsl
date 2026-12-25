@@ -1504,8 +1504,9 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
             let y = luminance(brings);
             let keeps = guide_keeps(most, y);
             guide_tell(cell, counter, own.at, own.guide, own.own, dir, y, brings * (1.0 - keeps), share, k == 0u, row, vec2<f32>(choice(i, 80u + 2u * k), choice(i, 81u + 2u * k)), gather.info.y);
-            input = denoise_irradiance_add(input, share * guide_given(own.guide, keeps * brings), dir);
-            got += share * keeps * y;
+            let given = share * guide_given(own.guide, keeps * brings);
+            input = denoise_irradiance_add(input, given, dir);
+            got += luminance(given);
         }
         // What the lamps' rays bring, where its way is free.
         let lamps = hit_light[i];
@@ -1518,13 +1519,15 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
             let y = luminance(brings);
             let keeps = guide_keeps(most, y);
             guide_tell_beside(cell, counter, y, brings * (1.0 - keeps), choice(i, 78u));
-            input = denoise_irradiance_add(input, guide_given(own.guide, keeps * brings), dir);
-            got += keeps * y;
+            let given = guide_given(own.guide, keeps * brings);
+            input = denoise_irradiance_add(input, given, dir);
+            got += luminance(given);
         }
         // Its part of what was cut and no texel's own light could carry, from
         // all round (as a uniformly lit hemisphere's mean way: 2/3 of the
         // normal).
         input = denoise_irradiance_add(input, own.guide.alike, n * (2.0 / 3.0));
+        got += luminance(own.guide.alike);
         // How far its ray went (a lost one: nowhere).
         let went = select(0.0, met(i).t, ray.t_max > 0.0);
         var kept = kept_pack(at.xyz, n, ray.dir, went, lamps.cache, gather.eye.xyz);
