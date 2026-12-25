@@ -150,6 +150,8 @@ struct ReflectPath {
 @group(0) @binding(30) var previous_normal: texture_2d<f32>;
 @group(0) @binding(31) var<uniform> history_reprojection: HistoryReprojection;
 @group(0) @binding(32) var<storage, read_write> ray_origins: array<u32>;
+// The hits of the rays being written: none yet, a row with its ray.
+@group(0) @binding(47) var<storage, read_write> ray_hits: array<SceneHit>;
 @group(0) @binding(33) var<storage, read_write> light_header: array<atomic<u32>, 4>;
 @group(0) @binding(34) var<storage, read_write> light_queries: array<LightQuery>;
 @group(0) @binding(35) var<storage, read> light_samples: array<LightSample>;
@@ -292,6 +294,7 @@ fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
         let row = w_base + slot;
         rays[row] = ray;
         ray_origins[row] = SCENE_ORIGIN_SURFACE;
+        ray_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
         atomicStore(&rows_out[1u + row], i);
     } else {
         paths[i] = ReflectPath(vec3<f32>(0.0), -1.0, vec3<f32>(1.0), scene_pack_unit(ray.dir));
@@ -629,6 +632,7 @@ fn reflect_bounce(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_i
             let row = atomicAdd(&rows_out[0], 1u);
             rays[row] = step.next;
             ray_origins[row] = SCENE_ORIGIN_SURFACE;
+            ray_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
             atomicStore(&rows_out[1u + row], texel);
         }
         want = step.own != 0u;

@@ -1309,7 +1309,6 @@ impl RenderPass for GiGatherHitsPass {
         let mut cmds = ctx.graphics_cmds();
         // The batches' counts, from 0, and no samples/densities yet.
         cmds.clear_buffer(&lights.header, 0, None);
-        lights.clear(&mut cmds);
         cmds.clear_buffer(&pdfs.header, 0, None);
         pdfs.clear(&mut cmds);
         dispatch(

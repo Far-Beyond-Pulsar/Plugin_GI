@@ -382,7 +382,7 @@ impl GiReflectRaysPass {
     ) -> Self {
         let mut entries = surface_entries().to_vec();
         entries.push(face_texture(46));
-        entries.extend([7, 8, 9, 32, 42].map(|binding| storage(binding, false)));
+        entries.extend([7, 8, 9, 32, 42, 47].map(|binding| storage(binding, false)));
         let (layout, pipeline) = kernel(device, "reflect_rays", &entries, &[]);
         let finish = Finish::new(device, &out);
         let mut io = Io::default();
@@ -502,6 +502,7 @@ impl RenderPass for GiReflectRaysPass {
         entries.push(entry(7, &rows.stream.rays));
         entries.push(entry(8, paths));
         entries.push(entry(9, &rows.texels));
+        entries.push(entry(47, &rows.stream.hits));
         entries.push(entry(
             32,
             rows.stream
@@ -521,10 +522,8 @@ impl RenderPass for GiReflectRaysPass {
         );
         let finish = self.finish.bind(ctx.device, &self.out, rows);
         let mut cmds = ctx.graphics_cmds();
-        rows.stream.clear(&mut cmds);
         cmds.clear_buffer(&rows.texels, 0, Some(4));
         cmds.clear_buffer(&lights.header, 0, None);
-        lights.clear(&mut cmds);
         const SCOPE: &str = "GI reflections: rays";
         ctx.begin_gpu_scope(&mut cmds, SCOPE);
         {
@@ -882,6 +881,7 @@ impl GiReflectBouncePass {
                 storage(7, false),
                 storage(9, false),
                 storage(32, false),
+                storage(47, false),
                 storage(33, false),
                 storage(34, false),
                 storage(36, false),
@@ -931,6 +931,7 @@ impl RenderPass for GiReflectBouncePass {
         let outputs = [
             entry(7, &rows.stream.rays),
             entry(9, &rows.texels),
+            entry(47, &rows.stream.hits),
             entry(
                 32,
                 rows.stream
@@ -947,7 +948,6 @@ impl RenderPass for GiReflectBouncePass {
         };
         let finish = self.finish.bind(ctx.device, &self.out, rows);
         let mut cmds = ctx.graphics_cmds();
-        rows.stream.clear(&mut cmds);
         cmds.clear_buffer(&rows.texels, 0, Some(4));
         ctx.begin_gpu_scope(&mut cmds, self.scope);
         {
