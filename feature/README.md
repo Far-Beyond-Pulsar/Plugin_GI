@@ -136,6 +136,13 @@ phase, and holds the whole update:
    sun through the air and the clouds' transmittance,
    `helio-pass-light-sampler`). GI reads no light kind's rows: the sun is one
    more sample; nothing in the cache depends on how the light was chosen.
+   The tree cannot see what is between: each query says how much of the lights'
+   light its cell knows to arrive (`light_query_known`: the cell's `direct` and
+   the updates it is the mean of; the density question about the cell's point
+   says the same), and no sun is held to bring more. Without it a closed room
+   under a strong sun had 1.16 times its light and 1.74 times its noise (now 1.00
+   and 1.13): nearly every sample asked for the hidden sun, and a lamp drawn once
+   in a thousand times counted for as many.
 6. **`GiShadowPass`** (`gi_shadow`, a workgroup a probe, then a lane a cache
    ray): a hit's sample off its surface on the sides that take it
    (`gi_hit_direct`: `base * radiance * cos / pi` on the side its ray met;
@@ -533,6 +540,19 @@ it. So the mean is the integral's whatever the guide holds, wrong or old; a
 place's ray brings at most `S + 1/2` times the mean, and a cosine ray counts
 at most `1 + 2S`, 3 times, what it would alone.
 
+A place is where the rays that find it cross, not where they end
+(`guide_off`): a street through a window lies at many distances, and the mean
+of its hits is a point in the air between its houses, with a spread as wide as
+the street is deep. A new place's width follows from its find: a source of
+radiance `L` that brings the irradiance `E` fills `E / L` of the solid angle
+(`guide_first_spread`; `E` is what no place of the cell brought). So a window
+is one place from its first find on, and a sunlit spot is a narrow one. The
+sky is a place too, all of it at one distance (`GUIDE_SKY`); an open sky is
+not, being even light. With one ray for each of 1024 texels, a dark room with a window
+on a sunlit street has 53% of its light in frames 9 to 16 and all of it from frame
+64 on (before, 39%, and 87% after 192 frames: the places had drifted off the
+window).
+
 What a cell finds goes on a *board* too, the cell of the same table four
 times as wide that all sides share: the cells under it try it the next frame,
 and a new cell starts from all it holds. Without it each cell found each
@@ -587,7 +607,8 @@ an atomic read costs 2.4 times a plain one on Vulkan and 3.5 times on DirectX 12
 Memory: 408 bytes a cell, 816 KiB, whatever the scene. A frame: up to 8 cones
 a density (a texel's ray, and each lamps' hit it weighs), the atomics of what
 a ray tells its cell, and three passes over the 2048 cells. Checked against the
-integral for the sun through a hole 10 cm wide: `tests/pixel_gather.rs`.
+integral for the sun through a hole 10 cm wide, and for a street and the sky
+through a window: `tests/pixel_gather.rs`.
 
 ## Reflections
 

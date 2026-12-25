@@ -493,7 +493,7 @@ fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegm
         out.own_origin = scene_hit_origin(hit);
         out.own_space = space;
         out.own_surface = surfaces[i];
-        out.own_query = light_query_point(point, footprint, s.normal, both, u, seed, space);
+        out.own_query = light_query_known(light_query_point(point, footprint, s.normal, both, u, seed, space), lit.arrives, lit.samples);
     }
     if share > 0.0 {
         out.throughput = lobe * share;

@@ -35,7 +35,8 @@
 // one word (DirectX has no atomic load; naga writes one as an exchange).
 //
 // The includer declares `guide: array<GuideCell>` and
-// `guide_told: array<GuideTold>` (read_write).
+// `guide_told: array<GuideTold>` (read_write), and `guide_met(row) -> GuideMet`:
+// what the ray of row `row` met.
 
 // Cells the guide holds (a power of two), and those a key is looked for in.
 const GUIDE_CELLS: u32 = 2048u;
@@ -66,10 +67,9 @@ const GUIDE_BRIGHT: f32 = 4.0;
 // from there: the cosine's rays serve that without noise.
 const GUIDE_LEAST: f32 = 0.002;
 const GUIDE_EVEN: f32 = 2.0;
-// The reach a new place is given, over its distance: a ray in a thousand's
-// share of the hemisphere (pi / 1000 = pi r^2). Its finds then narrow or
-// widen it.
-const GUIDE_REACH: f32 = 0.0316;
+// How far the sky is, as a place (all of it one distance, or two finds in one
+// window would be two places): far over any cell's width.
+const GUIDE_SKY: f32 = 1e4;
 // The least reach, over its distance, and the most.
 const GUIDE_REACH_LEAST: f32 = 0.002;
 const GUIDE_REACH_MOST: f32 = 0.7;
@@ -94,12 +94,22 @@ const GUIDE_TALL: f32 = 32768.0;
 // would take one find of a thousand times its mean for its light.
 const GUIDE_PRIOR: f32 = 4096.0;
 
+// What a ray met: where it left from, its way, how far it went (0: nothing a
+// place could be; the sky: GUIDE_SKY) and the light it found (a radiance's
+// luminance).
+struct GuideMet {
+    origin: vec3<f32>,
+    way: vec3<f32>,
+    far: f32,
+    radiance: f32,
+}
+
 struct GuidePlace {
     // Its middle, from the cell's.
     x: f32,
     y: f32,
     z: f32,
-    // The mean of its finds' squared distances from its middle.
+    // The mean of its finds' rays' squared distances from its middle.
     spread: f32,
     // The share of the cell's light it brings (0: no place).
     share: f32,
@@ -517,10 +527,20 @@ fn guide_holds(cell: u32, at: vec3<f32>, spread: f32) -> bool {
     return false;
 }
 
-// What a find's hit is worth as a new place's spread: `far` how far it went.
-fn guide_first_spread(far: f32) -> f32 {
-    let reach = GUIDE_REACH * far / GUIDE_MARGIN;
+// A new place's spread: `m` its find, `brings` the light (an irradiance) held to
+// come from it. A source of radiance L that brings E fills E / L of the solid
+// angle (its reach r: pi r^2). Its finds then narrow or widen it.
+fn guide_first_spread(m: GuideMet, brings: f32) -> f32 {
+    let reach = clamp(sqrt(brings / (PI * max(m.radiance, 1e-20))), GUIDE_REACH_LEAST, GUIDE_REACH_MOST) * m.far / GUIDE_MARGIN;
     return 0.5 * reach * reach;
+}
+
+// From point `at` to the nearest point of what `m`'s ray went through: light that
+// comes through a window comes from many distances, and all its rays cross
+// there. (Where they end, a street's near and far houses would make one place of
+// the room between them, wide as the street is deep.)
+fn guide_off(m: GuideMet, at: vec3<f32>) -> vec3<f32> {
+    return m.origin + m.way * clamp(dot(at - m.origin, m.way), 0.0, m.far) - at;
 }
 
 // The light taken from cell `cell`'s rays this frame, in units of `one`: all of
@@ -647,9 +667,8 @@ fn guide_freed(cell: u32, frame: u32) -> bool {
 }
 
 // Cell `cell`'s frame: what its texels' rays brought into its places, from
-// their finds' hits (`guide_met`, the includer's: the point stream row `row`'s
-// ray met and how far it went, 0: none), and its board's part of it; `frame`:
-// this frame. Every cell learns before any board does (`guide_learn_board`): a
+// their finds' rays (`guide_met`), and its board's part of it; `frame`: this
+// frame. Every cell learns before any board does (`guide_learn_board`): a
 // board that learned while a cell told it would count half of that and lose the
 // rest.
 fn guide_learn(cell: u32, frame: u32) {
@@ -698,10 +717,10 @@ fn guide_learn(cell: u32, frame: u32) {
             let reach = guide_reach(guide[cell].places[k].spread, max(length(guide_place_at(cell, k)), 1e-6));
             if share < max(GUIDE_LEAST, GUIDE_EVEN * reach * reach) { share = 0.0; }
             let m = guide_met(one & (GUIDE_ROWS - 1u));
-            if one != 0u && m.w > 0.0 {
+            if one != 0u && m.far > 0.0 {
                 finds = min(finds + 1u, u32(GUIDE_FINDS));
                 let place = guide_place_at(cell, k);
-                let off = m.xyz - origin - place;
+                let off = guide_off(m, origin + place);
                 let by = 1.0 / f32(finds);
                 let moved = place + off * by;
                 let spread = guide[cell].places[k].spread;
@@ -719,8 +738,8 @@ fn guide_learn(cell: u32, frame: u32) {
     let share = bright / light;
     if find == 0u || share < max(guide[cell].places[least].share, GUIDE_LEAST) { return; }
     let m = guide_met(find & (GUIDE_ROWS - 1u));
-    if m.w <= 0.0 { return; }
-    guide_place(cell, least, m.xyz - origin, guide_first_spread(m.w), share, 1u | (1u << 16u));
+    if m.far <= 0.0 { return; }
+    guide_place(cell, least, m.origin + m.way * m.far - origin, guide_first_spread(m, share * guide[cell].mean), share, 1u | (1u << 16u));
 }
 
 // Board `cell`'s frame, once every cell has learned: its cells' means, then
@@ -739,9 +758,10 @@ fn guide_learn_board(cell: u32, frame: u32) {
     let find = atomicExchange(&guide_told[cell].find, 0u);
     if find == 0u { return; }
     let m = guide_met(find & (GUIDE_ROWS - 1u));
-    let at = m.xyz - guide_middle(cell);
-    let spread = guide_first_spread(m.w);
-    if m.w <= 0.0 || guide_holds(cell, at, spread) { return; }
+    let at = m.origin + m.way * m.far - guide_middle(cell);
+    // (Of the board's light, what was taken is what no place of a cell's brought.)
+    let spread = guide_first_spread(m, max(guide[cell].mean - guide[cell].kept, GUIDE_TRY * guide[cell].mean));
+    if m.far <= 0.0 || guide_holds(cell, at, spread) { return; }
     var oldest = 0u;
     for (var k = 0u; k < GUIDE_PLACES; k++) {
         if guide[cell].places[k].share <= 0.0 { oldest = k; break; }

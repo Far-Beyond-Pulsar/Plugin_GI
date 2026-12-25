@@ -15,6 +15,7 @@ use helio::{
     RendererBuilder, RendererConfig,
 };
 use helio_frame_api::denoise::TraceBlock;
+use helio_frame_api::lighting::AmbientLight;
 use helio_light_api::{DirectQuality, DirectSettings};
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_pass_gi::{GiQuality, GiSettings};
@@ -62,6 +63,17 @@ impl Run {
         camera: Camera,
         fill: impl FnOnce(&mut pulsar_scenedb::World),
     ) -> Option<Self> {
+        Self::under_sky(quality, direct, AmbientLight::default(), camera, fill)
+    }
+
+    /// [`Self::with_direct`] under a flat sky of the light `sky`.
+    fn under_sky(
+        quality: GiQuality,
+        direct: DirectSettings,
+        sky: AmbientLight,
+        camera: Camera,
+        fill: impl FnOnce(&mut pulsar_scenedb::World),
+    ) -> Option<Self> {
         let adapter = adapter()?;
         let features = required_wgpu_features(helio::usable_adapter_features(&adapter));
         if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
@@ -83,7 +95,8 @@ impl Run {
                 quality,
                 ..Default::default()
             })
-            .with_feature(direct);
+            .with_feature(direct)
+            .with_feature(sky);
         let renderer =
             RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
                 .with_graph(helio_mesh_host::presets::with(
@@ -804,6 +817,222 @@ fn a_sunlit_spot_lights_the_floor_as_the_integral_says_and_evenly() {
     let most = brightest * truth.len() as f32 / truth.iter().sum::<f32>();
     eprintln!("sunlit spot: a sample brings {most:.0} times the mean at most");
     assert!(most < 256.0, "{most}");
+}
+
+/// The window of [`light_through_a_window_is_found_and_kept`]'s room,
+/// in its wall at x = `CEILING_HALF`: from and to, up and along.
+const WINDOW: [[f32; 2]; 2] = [[1.0, -0.8], [2.2, 0.8]];
+/// The street's houses: how far each front is from the room's middle, and from
+/// and to along z.
+const HOUSES: [[f32; 3]; 4] = [
+    [16.0, -30.0, -6.0],
+    [12.0, -4.0, -0.5],
+    [24.0, -0.5, 5.0],
+    [14.0, 6.0, 30.0],
+];
+const HOUSE_HEIGHT: f32 = 9.0;
+/// The sun's way down on the street, and what it sends (an irradiance).
+const STREET_SUN_WAY: Vec3 = Vec3::new(0.5, -0.75, 0.0);
+const STREET_SUN: f32 = 20.0;
+
+/// What comes through the window to the floor's point (`x`, `z`), an irradiance:
+/// `radiance` of the way out (its slopes up and along, a metre outwards).
+fn through_the_window(x: f32, z: f32, radiance: impl Fn(f32, f32) -> f32) -> f32 {
+    const STEPS: usize = 96;
+    let [[y0, z0], [y1, z1]] = WINDOW;
+    let piece = (y1 - y0) * (z1 - z0) / (STEPS * STEPS) as f32;
+    let across = CEILING_HALF - x;
+    let at = |k: usize| (k as f32 + 0.5) / STEPS as f32;
+    (0..STEPS * STEPS)
+        .map(|i| {
+            let up = y0 + (y1 - y0) * at(i % STEPS);
+            let along = z0 + (z1 - z0) * at(i / STEPS) - z;
+            let far = across * across + up * up + along * along;
+            radiance(up / across, along / across) * up * across / (far * far) * piece
+        })
+        .sum()
+}
+
+/// The street's radiance from the floor's point (`x`, `z`) along a way of these
+/// slopes: that of the nearest front it meets, unless a house's side is in the
+/// way (no sun reaches those), or none.
+fn street_radiance(x: f32, z: f32, up: f32, along: f32) -> f32 {
+    let front = HOUSES
+        .iter()
+        .filter_map(|&[front, from, to]| {
+            let on = |far: f32| (from..to).contains(&(z + along * far));
+            let (here, back) = (on(front - x), on(front + 1.0 - x));
+            (up * (front - x) < HOUSE_HEIGHT && (here || back)).then_some((front, here))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    match front {
+        Some((_, true)) => STREET_SUN * STREET_SUN_WAY.normalize().x / std::f32::consts::PI,
+        _ => 0.0,
+    }
+}
+
+/// All the light a dark room has comes through its window, from a sunlit street
+/// (fronts at several distances) or from the sky: some cosine ray in a hundred
+/// finds it. The floor has half its light within 16 frames, and then the
+/// integral's, however long the guide goes on learning (`gi_guide.wgsl`).
+#[test]
+fn light_through_a_window_is_found_and_kept() {
+    for street in [true, false] {
+        let camera = Camera::perspective_look_at(
+            Vec3::new(0.0, 1.4, 0.0),
+            Vec3::ZERO,
+            Vec3::Z,
+            1.6,
+            1.0,
+            0.05,
+            100.0,
+        );
+        let sky = AmbientLight {
+            color: [1.0; 3],
+            intensity: if street { 0.0 } else { 3.0 },
+        };
+        let (quality, direct) = (
+            GiQuality::Pixels(TraceBlock::One),
+            DirectSettings::default(),
+        );
+        let Some(mut run) = Run::under_sky(quality, direct, sky, camera, |world| {
+            let mut black = |from: Vec3, to: Vec3| {
+                let (centre, half) = (0.5 * (from + to), 0.5 * (to - from));
+                mesh_scene::spawn_surface_box(world, centre, half, [0.0; 3], 0.0, 0.8, 1.0);
+            };
+            let (h, top) = (CEILING_HALF, CEILING);
+            black(Vec3::new(-h, -0.1, -h), Vec3::new(h, 0.0, h));
+            black(Vec3::new(-h, top, -h), Vec3::new(h + 0.05, top + 0.1, h));
+            black(Vec3::new(-h - 0.1, -0.1, -h), Vec3::new(-h, top + 0.1, h));
+            for z in [-h - 0.05, h + 0.05] {
+                black(
+                    Vec3::new(-h - 0.1, -0.1, z - 0.05),
+                    Vec3::new(h + 0.05, top + 0.1, z + 0.05),
+                );
+            }
+            // The wall round the window.
+            let [[y0, z0], [y1, z1]] = WINDOW;
+            for ((ya, za), (yb, zb)) in [
+                ((-0.1, -h), (y0, h)),
+                ((y1, -h), (top, h)),
+                ((y0, -h), (y1, z0)),
+                ((y0, z1), (y1, h)),
+            ] {
+                black(Vec3::new(h, ya, za), Vec3::new(h + 0.05, yb, zb));
+            }
+            if !street {
+                return;
+            }
+            for [front, from, to] in HOUSES {
+                spawn_box(
+                    world,
+                    Vec3::new(front + 0.5, 0.5 * HOUSE_HEIGHT, 0.5 * (from + to)),
+                    Vec3::new(0.5, 0.5 * HOUSE_HEIGHT, 0.5 * (to - from)),
+                    [1.0; 3],
+                );
+            }
+            let mut sun = room_light(STREET_SUN);
+            sun.light_type = 0;
+            sun.color_intensity = [1.0, 1.0, 1.0, STREET_SUN];
+            let way = STREET_SUN_WAY.normalize();
+            sun.direction_outer = [way.x, way.y, way.z, 0.0];
+            let entity = world.spawn();
+            world.insert(entity, sun);
+        }) else {
+            return;
+        };
+        let texels = run.until("a signal", |run| {
+            let [s0, _] = run.signal()?;
+            s0.iter().any(|v| *v > 0.0).then_some(s0.len() / 4)
+        });
+        let width = (texels as f64).sqrt() as usize;
+        // (The camera's right is the scene's -x, its down +z.)
+        let across =
+            |x: usize| (1.0 - (x as f32 + 0.5) / width as f32 * 2.0) * 1.4 * (0.8f32).tan();
+        let truth: f32 = (0..texels)
+            .map(|i| {
+                let (x, z) = (across(i % width), across(i / width));
+                through_the_window(x, z, |up, along| {
+                    if street {
+                        street_radiance(x, z, up, along)
+                    } else {
+                        3.0
+                    }
+                })
+            })
+            .sum();
+        // `frames` frames' light, over the integral's, and the share of their
+        // rays that leave the room.
+        let mut over = |frames: usize| {
+            let (mut light, mut out) = (0.0, 0);
+            for _ in 0..frames {
+                run.frame();
+                let [s0, _] = run.signal().unwrap();
+                light += s0.chunks(4).map(|t| t[0]).sum::<f32>();
+                out += s0.chunks(4).filter(|t| t[3] > 9.5).count();
+            }
+            let got = light / frames as f32 / truth;
+            let out = out as f32 / (frames * texels) as f32;
+            eprintln!("street {street}: {got:.3} of the integral, {out:.3} of the rays go out");
+            got
+        };
+        over(8);
+        let early = over(8);
+        for frames in [16, 32, 64] {
+            over(frames);
+        }
+        let late = over(64);
+        let what = if street { "the street" } else { "the sky" };
+        assert!(early > 0.45, "{what}: {early} of its light by frame 16");
+        assert!((late - 1.0).abs() < 0.05, "{what}: {late} of its light");
+    }
+}
+
+/// The sun over a closed room, a thousand times its lamp's light: the light tree
+/// knows nothing of the roof and would choose the sun for nearly every sample,
+/// and the lamp once in a thousand, a thousand times too bright. What is known to
+/// arrive in the room keeps the choice even (`light_query_known`): the room's
+/// samples are as even as without a sun, and its light the same.
+#[test]
+fn a_sun_kept_out_by_the_roof_brings_a_room_no_noise() {
+    let [without, with] = [false, true].map(|sunny| {
+        let quality = GiQuality::Pixels(TraceBlock::One);
+        let mut run = Run::new(quality, room_camera(), |world| {
+            room(world);
+            if sunny {
+                let mut sun = room_light(3000.0);
+                sun.light_type = 0;
+                sun.direction_outer = [0.3, -0.9, 0.3, 0.0];
+                let entity = world.spawn();
+                world.insert(entity, sun);
+            }
+        })?;
+        run.until("a signal", |run| {
+            let [s0, _] = run.signal()?;
+            s0.iter().any(|v| *v > 0.0).then_some(())
+        });
+        for _ in 0..96 {
+            run.frame();
+        }
+        let samples: Vec<f32> = (0..64)
+            .flat_map(|_| {
+                run.frame();
+                let [s0, _] = run.signal().unwrap();
+                s0.chunks(4).map(|t| t[0]).collect::<Vec<_>>()
+            })
+            .collect();
+        let count = samples.len() as f32;
+        let mean = samples.iter().sum::<f32>() / count;
+        let spread =
+            (samples.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / count).sqrt() / mean;
+        eprintln!("sun {sunny}: mean {mean:.4}, a sample spreads by {spread:.3} of it");
+        Some((mean, spread))
+    });
+    let (Some((dark, even)), Some((mean, spread))) = (without, with) else {
+        return;
+    };
+    assert!((mean / dark - 1.0).abs() < 0.03, "{mean} for {dark}");
+    assert!(spread < 1.2 * even, "{spread} for {even}");
 }
 
 /// A light switched off: the re-traced samples find their light gone and
