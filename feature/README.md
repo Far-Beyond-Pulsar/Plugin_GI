@@ -438,8 +438,9 @@ resolve the probes). Frame contracts only (`gather.rs`, `gi_gather.wgsl`):
    as the denoiser's irradiance signal (`denoise_irradiance_add`), the hit
    distance no nearer than a block's footprint. No sample passes from one
    texel or frame to another: averaging is the denoiser's alone. Then
-   `gather_guide` and `gather_guide_take` (a cell of the guide): what the
-   frame's rays taught it.
+   `gather_guide`, `gather_guide_boards` and `gather_guide_take` (a cell of the
+   guide): what the frame's rays taught it; the cells, then the boards they
+   told, then the cells again, which take what the boards hold.
 6. The frame's denoiser (`denoise::filter`).
 7. **`GiResolvePass`** (`gi_resolve_pixels`): the filtered irradiance at each
    pixel's normal, leaning on the probes' irradiance there where the
@@ -526,17 +527,20 @@ frame gives a 32nd of it back, to each texel in proportion to what it kept
 the account. So it is all there, once, and what lies in a screen's shade stays
 dark. (A running mean of what was taken gives a new cell's first finds back
 three times over: a room too bright for a second after each move.) A cell that
-has seen only the dark finds the sun a million times over the steps it counts
-in: what is taken of it is counted in wider ones (`GUIDE_TALL`), or it would be
-lost. Its board's means count as 4096 rays beside the cell's own, or a cell of
+has seen only the dark finds the sun a billion times over what it has found so
+far: what is taken of it is counted in wider steps (`GUIDE_TALL`), none so small
+that the scene's brightest light does not fit (`guide_steps`), or it would be
+cut and lost. Its board's means count as 4096 rays beside the cell's own, or a cell of
 few rays (a pillar far down a nave) would take one find for its light; the two
 owe what is taken in the same shares.
 
 On the move some places are new to the guide every frame. A texel whose cell has
 nothing to count in yet goes by its board and is counted there
-(`guide_counter`); where the board is new too, for a frame or two, by the
-probes, and what is taken then is lost. (Unlimited, one such find in some
-thousand rays was a big soft dot, seen most right after a move.)
+(`guide_counter`); where the board is new too, by the probes, and the cell keeps
+what is taken until it can give it back. (Unlimited, one such find in some
+thousand rays was a big soft dot, seen most right after a move.) Only what is
+taken before any light at all has been seen, one find in the scene's first
+frame, is lost.
 
 A place that brings less than twice what even light all round would from there
 is dropped: the cosine's rays serve even light without noise.
@@ -553,7 +557,7 @@ an atomic read costs 2.4 times a plain one on Vulkan and 3.5 times on DirectX 12
 
 Memory: 408 bytes a cell, 816 KiB, whatever the scene. A frame: up to 8 cones
 a density (a texel's ray, and each lamps' hit it weighs), the atomics of what
-a ray tells its cell, and two passes over the 2048 cells. Checked against the
+a ray tells its cell, and three passes over the 2048 cells. Checked against the
 integral for the sun through a hole 10 cm wide: `tests/pixel_gather.rs`.
 
 ## Reflections
