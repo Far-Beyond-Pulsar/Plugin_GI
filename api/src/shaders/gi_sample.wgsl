@@ -35,7 +35,10 @@ fn gi_light_irradiance(light: mat3x4<f32>, n: vec3<f32>) -> vec3<f32> {
 // hemisphere's, and ((pi - t) n + sin t f) / pi stands in n's place in the
 // gradient's.
 fn gi_sh_basis_on(n: vec3<f32>, f: vec3<f32>) -> vec4<f32> {
-    let c = clamp(dot(n, f), -1.0, 1.0);
+    // (By how far apart they are, so that no normal at all, a point in the air's,
+    // is not turned.)
+    let apart = n - f;
+    let c = clamp(1.0 - 0.5 * dot(apart, apart), -1.0, 1.0);
     let t = acos(c);
     let basis = gi_sh_basis((1.0 - t / GI_PI) * n + (sin(t) / GI_PI) * f);
     return vec4<f32>(basis.x * (0.5 + 0.5 * c), basis.yzw);
