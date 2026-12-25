@@ -50,7 +50,7 @@ use helio_frame_api::rays::stream::{
 
 use crate::gather::{
     depth_texture, dispatch, gbuffer_views, layout, optional_surfaces, storage_texture,
-    stream_rows, view_entry, AnswerWord, GBuffer, GBufferIn, HitLighting, HitPorts, SNIPPETS,
+    stream_rows, view_entry, AnswerWord, GBuffer, GBufferIn, Groups, HitLighting, HitPorts, SNIPPETS,
 };
 use crate::{buffer, column, compute, entry, storage, texture, uniform, written};
 
@@ -1201,7 +1201,10 @@ impl RenderPass for GiReflectShadowPass {
             &mut cmds,
             "GI reflections: shadow",
             &group,
-            &[(&self.shadow, stream_rows(n)), (&self.header, [1, 1])],
+            &[
+                (&self.shadow, Groups::Of(stream_rows(n))),
+                (&self.header, Groups::Of([1, 1])),
+            ],
         );
         Ok(())
     }
@@ -1367,7 +1370,7 @@ impl RenderPass for GiReflectResolvePass {
             &mut cmds,
             "GI reflections: resolve",
             &group,
-            &[(&self.pipeline, groups(traced))],
+            &[(&self.pipeline, Groups::Of(groups(traced)))],
         );
         Ok(())
     }
@@ -1571,7 +1574,7 @@ impl RenderPass for GiReflectApplyPass {
             &mut cmds,
             "GI reflections: layer",
             &group,
-            &[(&self.pipeline, groups(size))],
+            &[(&self.pipeline, Groups::Of(groups(size)))],
         );
         self.traced = true;
         Ok(())

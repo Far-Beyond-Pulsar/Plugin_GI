@@ -398,7 +398,15 @@ resolve the probes). Frame contracts only (`gather.rs`, `gi_gather.wgsl`):
    (`denoise_traced_pixel`, the denoiser's rotation) sends one ray,
    cosine-distributed about the G-buffer normal (Roberts' R2 over frames,
    shifted by a hash of the texel), into the stream `gi_pixels`; one texel
-   in 4 also re-traces its previous reservoir's sample.
+   in 4 also sends its previous frame's ray again (`GatherKept`: what the
+   ray left from, its direction and length, and the cache's light where it
+   ended). (`gather_more`): a texel on a surface no texel saw last frame has
+   no history, so it sends up to 7 further rays (8 of the 32 the denoiser's
+   history holds: twice a settled texel's noise), as many texels as have
+   rows, the rows as many as the re-traces'. (`gather_lamps`): 128 rays a
+   frame from the scene's lamps, a lamp drawn by its power from the frame's
+   light tree, their directions even over what it lights ("What a lamp
+   lights close by" below).
 2. The tracers answer the stream (`stream::trace`): terrain and meshes alike,
    with or without ray queries (whichever tracers the device runs).
 3. **`GiGatherHitsPass`** (`gather_hits`): each hit's indirect light from
@@ -409,52 +417,27 @@ resolve the probes). Frame contracts only (`gather.rs`, `gi_gather.wgsl`):
    cell's direct light is its point's: near a light it differs across the
    cell far more than its indirect does, and a wide reader's cells are
    wide (the cathedral's indirect read 0.82 and 1.17 of the reference with
-   the cells' direct, 0.98 with the hit's own). The frame's light tree and
+   the cells' direct, 0.98 with the hit's own). A lamp's ray asks for its own
+   lamp's light alone. The frame's light tree and
    the kinds' evaluation answer (`light_samples::sample`).
 4. **`GiGatherShadowPass`** (`gather_shadow`): each sample's light at its
-   hit (`gi_hit_direct`), waiting on a shadow ray from the light's side, the
+   hit (`gi_hit_direct`), waiting on a shadow ray from the light's side, and
+   the way from each texel to the lamps' hit it weighs, the
    rays compacted into the stream `gi_pixels_shadow`, each row asking
    about its sample's light and naming the hit it leaves
    (`scene_occlusion_ask`). The tracers answer.
-5. **`GiGatherShadePass`**: `gather_validate` (a re-traced sample's cache
-   light now against the luminance kept with it: a change beyond the
-   cache's own noise, 1/sqrt(32), lowers the confidence written for the
-   denoiser and the reservoir's M; a ray that now meets something else
-   drops the reservoir), `gather_temporal` (this frame's sample combined by
-   generalised RIS with the reservoir where the pixel was, from the frame's
-   history's taps, M capped at 8), `gather_spatial` (combined with 4
-   neighbours' within 3 texels, balance-heuristic MIS over their receivers;
-   not kept; a neighbour or a previous receiver is taken only where the
-   frame's surface stops pass it, `frame_surface_stops`: the denoiser's
-   normal and plane stops and its walk over the depth between the two) and, where the chosen sample was taken by another receiver (a
-   neighbour's) or the texel's own was found through glass (it is kept
-   without the tint, which each receiver's own way gives), a visibility ray
-   to it into the stream `gi_pixels_visibility`. Glass that comes between a
-   kept sample and its receiver tints it from the sample's next re-trace on
-   (`gather_validate`), as something opaque does. The tracers answer. Reservoirs are 48 bytes:
-   the receiver and the sample's point from the eye as the frame holds them
-   (three f32 each: a sample's weight is taken at its receiver's exact
-   point, and a hit a few ray offsets away changes its geometry term by
-   orders of magnitude for a receiver off by more than a share of the
-   offset, as one packed as a 16:16 direction was from some tens of metres),
-   the receiver's normal in 8:8 octahedral and the sample's in 16:16 (the
-   stream's), M, the kept cache luminance as a half float, the light, W, and
-   the geometry term W was taken against. Every reader weighs a reservoir's
-   own sample with that kept term, and a sample moved to another receiver
-   keeps its point, so the target a W was taken against is the one it is
-   read with: at a grazing hit (a ray skimming a voxel step's face, or the
-   receiver's own plane under a shading normal tilted from it, cosines of
-   1e-4) the geometry term is set by its points' and normals' last bits,
-   and a W read against another rounding than its own was off by orders of
-   magnitude, carried from frame to frame by temporal reuse (glowing discs
-   on voxel ground; Helio's `rendering.md`, section 6, "The editor's discs").
-6. **`GiGatherSignalPass`** (`gather_signal`): the chosen sample's estimate
-   times what its visibility ray lets through (an occluded reuse gives
-   none), the probes' irradiance where the texel has no sample; written
+5. **`GiGatherSignalPass`**: `gather_validate` (the re-traced rays: one that
+   now meets something else, or ends in a cache cell that started over since,
+   carries light that is gone; the confidence written for the denoiser is
+   what the 8x8 texels round about, shifted each frame, keep of their light:
+   one less the changed rays' share of it) and `gather_signal` (each
+   texel's rays' light, their mean where it sent more than one, and what the
+   lamps' rays bring it; the probes' irradiance where it has no ray), written
    as the denoiser's irradiance signal (`denoise_irradiance_add`), the hit
-   distance no nearer than a block's footprint.
-7. The frame's denoiser (`denoise::filter`).
-8. **`GiResolvePass`** (`gi_resolve_pixels`): the filtered irradiance at each
+   distance no nearer than a block's footprint. No sample passes from one
+   texel or frame to another: averaging is the denoiser's alone.
+6. The frame's denoiser (`denoise::filter`).
+7. **`GiResolvePass`** (`gi_resolve_pixels`): the filtered irradiance at each
    pixel's normal, leaning on the probes' irradiance there where the
    denoiser's estimate rests on fewer samples than a settled one
    (`denoise_irradiance_with_prior`: the two weighted by the samples each
@@ -479,6 +462,22 @@ reach, and never darkens twice (the near field keeps each block's mean).
 Constants' derivations: `gather.rs`'s docs and Helio's `rendering.md`,
 section 5, "Indirect diffuse at a pixel" (with the measured cost and error
 of each setting).
+
+**What a lamp lights close by.** A lamp without extent lights a surface at
+distance d by 1/d^2, so the hand's breadth of ceiling over a pendant holds
+much of what the room gets back from it, and one cosine-distributed ray in
+hundreds finds it: each hit was a bright dot (a texel's estimate spread by 12.5
+times its mean). From the lamp that patch is most of what there is, so a few
+rays a frame leave the scene's lamps, and each texel weighs 4 of their hits
+as samples of its own light, one of them drawn by what it brings and its way
+from the texel traced. Both ways to a point (the texel's ray, the lamp's)
+bring the same light, so each is weighed by the balance heuristic over the
+two densities, `cos cos / (pi d^2)` and `P(lamp) cos / (omega d^2)`: the
+mean stays the integral's, and the 1/d^2 cancels (the spread is 0.52 of the
+mean). Lamps without extent only (points and spots, `is_lamp`): a glowing
+surface's light does not grow without bound near it. Checked against the
+integral, with and without a screen in the light's way:
+`tests/pixel_gather.rs`.
 
 ## Reflections
 

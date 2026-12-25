@@ -15,6 +15,8 @@
 //! tracer's) is what the walk's frame should show.
 //! `HELIO_STOP_AT=<frame>`: the camera walks and stands from that frame on,
 //! so the frames after it show how the picture settles.
+//! `HELIO_START_AT=<frame>`: the camera starts on the walk's frame of that
+//! number instead of its first (`HELIO_STOP_AT` counts the walk's).
 //! `HELIO_WALK_SCENE=<file>`: a model file (Sponza's glTF, Bistro's FBX) to
 //! walk through instead of the cathedral, 16 m to and fro along -x, 1.7 m over
 //! its origin, lit by the sun, the sky and the lights the file has.
@@ -64,6 +66,8 @@ struct AppState {
     capture: SurfaceCapture,
     /// `HELIO_STAND_AT`.
     stand_at: Option<u32>,
+    /// `HELIO_START_AT`.
+    start_at: u32,
     /// `HELIO_STOP_AT`.
     stop_at: Option<u32>,
     walk: fn(u32) -> (Vec3, Vec3),
@@ -380,6 +384,7 @@ impl ApplicationHandler for App {
             renderer,
             scene_db,
             stand_at: number("HELIO_STAND_AT"),
+            start_at: number("HELIO_START_AT").unwrap_or(0),
             stop_at: number("HELIO_STOP_AT"),
             walk: if model.is_some() { model_walk } else { walk },
             capture,
@@ -414,7 +419,7 @@ impl AppState {
         };
         let at = self
             .stand_at
-            .unwrap_or(frame.min(self.stop_at.unwrap_or(u32::MAX)));
+            .unwrap_or((self.start_at + frame).min(self.stop_at.unwrap_or(u32::MAX)));
         let (eye, forward) = (self.walk)(at);
         let size = self.window.inner_size();
         let camera = Camera::perspective_look_at(

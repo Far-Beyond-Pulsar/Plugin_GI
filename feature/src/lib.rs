@@ -70,7 +70,7 @@ pub use air::{GiAirPass, GI_AIR};
 pub use cache::{CacheConfig, RadianceCache, RadianceCacheFold};
 pub use feature::GiFeature;
 pub use gather::{
-    GatherConfig, GiGatherHitsPass, GiGatherPass, GiGatherShadePass, GiGatherShadowPass,
+    GatherConfig, GiGatherHitsPass, GiGatherPass, GiGatherShadowPass,
     GiGatherSignalPass,
 };
 pub use integrate::GiIntegratePass;
@@ -1678,6 +1678,15 @@ mod shader_tests {
             include_str!("../shaders/gi_gather.wgsl"),
             &gather::SNIPPETS,
         );
+        let gather_rays_entries = gather::GiGatherPass::rays_entries();
+        for entry in ["gather_rays", "gather_more_header", "gather_more", "gather_lamps"] {
+            helio_core::shader::verify_entry_layout(
+                &gather_src,
+                entry,
+                &[(0, &gather_rays_entries)],
+            )
+            .unwrap_or_else(|e| panic!("gi_gather::{entry}: {e}"));
+        }
         let gather_hits_entries = gather::GiGatherHitsPass::layout_entries();
         for entry in ["gather_hits", "gather_hits_header"] {
             helio_core::shader::verify_entry_layout(

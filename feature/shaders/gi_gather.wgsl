@@ -6,6 +6,8 @@
 //!use frame_surface
 //!use frame_bsdf
 //!use frame_light_samples
+//!use frame_light_records
+//!use frame_light_tree
 //!use frame_radiance_cache
 //!use frame_history
 //!use frame_surface_stops
@@ -18,10 +20,10 @@
 //!use gi_rays
 //!use gi_hit
 // Indirect diffuse at a pixel (README.md, "The pixels' gather"): one ray a
-// block of internal pixels, its hit lit as GI lights a hit (`gi_hit`), kept
-// in a reservoir a traced texel and reused across frames and neighbours
-// (ReSTIR GI, Ouyang et al. 2021), into the frame's denoiser's irradiance
-// signal, demodulated by the near field.
+// block of internal pixels, its hit lit as GI lights a hit (`gi_hit`), and
+// what the frame's lamps light close by, found from the lamps, into the
+// frame's denoiser's irradiance signal. The denoiser alone reuses it across
+// frames and neighbours.
 //
 // - `gather_near` (a pixel): the near field. Occlusion nearer than a block's
 //   footprint is not in one ray a block; a horizon search over that
@@ -33,8 +35,14 @@
 //   terrain's short sky rays, a meadow's) brings its V in its material
 //   occlusion, which the lighting multiplies in itself.
 // - `gather_rays` (a texel): its traced pixel's ray (cosine about the
-//   pixel's normal) into the stream `gi_pixels`, and for one reservoir in
-//   GATHER period, a ray re-tracing its kept sample.
+//   pixel's normal) into the stream `gi_pixels`, for one texel in GATHER
+//   period its previous ray again, and the previous texel that saw the
+//   surface, if any.
+// - `gather_more_header`, `gather_more` (a further row): a texel with no such
+//   texel (its surface has just come into view) has no history to add its
+//   ray to: more rays of its own, within the frame's budget of them.
+// - `gather_lamps` (a lamp ray): what a lamp lights close by, found from the
+//   lamp ("The lamps' side" below).
 // - `gather_hits` (a texel): its ray's hit lit as GI lights a hit
 //   (`gi_hit_light`, read at the ray's footprint there: the cell's
 //   prefiltered indirect light; a side the cache has no cell for, the
@@ -43,19 +51,12 @@
 //   near a light differs across the cell far more than its indirect does.
 //   Its mark claims the cell: the gather is the cache's one claimer.
 // - `gather_shadow` (a query): its light sample's light at the hit, waiting
-//   on a shadow ray (`gi_pixels_shadow`).
-// - `gather_validate` (a texel): a re-traced sample's light now; a sample
-//   whose light changed lowers the confidence written for the denoiser.
-// - `gather_temporal` (a texel): this frame's sample combined with the
-//   reservoir where the traced pixel was last frame (`frame_history`), and
-//   limited where it brings far more than its workgroup's do.
-// - `gather_spatial` (a texel): that combined with neighbours' (not kept:
-//   only the temporal reservoirs carry over); a visibility ray from the
-//   receiver to the sample it chose, where that sample came from another
-//   receiver or through glass (`gi_pixels_visibility`).
-// - `gather_signal` (a texel): the chosen sample's estimate where the
-//   receiver sees it (this frame's own sample where it does not), into the
-//   signal.
+//   on a shadow ray (`gi_pixels_shadow`); and a texel's way to what it takes
+//   of the lamps' rays.
+// - `gather_validate` (a texel): the re-traced rays' light now, a tile of
+//   texels at once; where it changed, a lower confidence for the denoiser.
+// - `gather_signal` (a texel): its rays' light and the lamps', into the
+//   signal; and its ray, kept for the next frame's re-trace.
 
 // The frame (`GatherFrame`, gather.rs).
 struct GatherFrame {
@@ -65,96 +66,66 @@ struct GatherFrame {
     // the denoiser's); z: GATHER_* flags; w: the camera's coordinate space
     // (`SceneRay::space`).
     info: vec4<u32>,
-    // x: the most samples' worth (M) a reservoir keeps; y: one reservoir in
-    // this many is re-traced a frame; z: this frame's re-traced phase; w:
-    // the spatial neighbours' radius in texels.
-    reuse: vec4<f32>,
+    // x: one texel in this many sends its previous ray again a frame; y: this
+    // frame's phase of them.
+    retrace: vec4<u32>,
     // xyz: the camera's forward axis (view depth is along it); w: a pixel's
     // width a metre of view depth.
     forward: vec4<f32>,
-    // xyz: this frame's eye (frame space; reservoirs hold their receivers
-    // from it).
+    // xyz: this frame's eye (frame space; a kept ray starts from it).
     eye: vec4<f32>,
     // xyz: the previous frame's eye in this frame's space (moved by the
     // origin's change).
     previous_eye: vec4<f32>,
+    // The further rays (`gather_more`): x their first row, y how many rows
+    // the frame has for them, z the most a texel gets.
+    more: vec4<u32>,
+    // The lamps' rays (`gather_lamps`): x their first row, y how many, z how
+    // many of them a texel weighs; zero where the frame has no light tree.
+    lamps: vec4<u32>,
+}
+
+// The texels no previous one serves (`gather_rays`), and what each
+// gets of the further rays (`gather_more_header`): `each`, and one more for
+// one texel in `every` (0: none), as `GatherMore` rows in the list's order.
+struct GatherNew {
+    count: atomic<u32>,
+    each: u32,
+    every: u32,
+    rows: u32,
+    texels: array<u32>,
 }
 
 const GATHER_HAS_PREVIOUS: u32 = 1u;
-const GATHER_REUSE: u32 = 2u;
 const GATHER_TAGS: u32 = 4u;
 // The pixels' direct light samples the lights their rays meet.
 const GATHER_PIXELS_SAMPLED: u32 = 8u;
 
-// A traced texel's reservoir, 48 bytes (`RESERVOIR_BYTES`): the receiver
-// (the traced pixel's surface) from the eye at the frame's own precision
-// (zero: none; `res_unpack` says why), its normal (8:8) and the luminance of the
-// cache's light at the sample when it was taken (a half: what a re-trace
-// compares); the kept sample's point from the eye at the frame's precision
-// too (the sky: its direction), its normal (16:16, the side the ray met, as
-// the stream gives it), how many samples' worth the reservoir holds (M, in
-// 16ths) and whether the sample is the sky; the light it sends to the
-// receiver (`scene_pack_radiance`), its unbiased contribution weight W (area
-// measure for a point, solid angle for the sky) and the geometry term at
-// the receiver that W was taken against (its target, with the light's
-// luminance).
-//
-// A reader takes a reservoir's own target from that kept term, never from
-// its points again, and a sample moved to another receiver keeps its point
-// (`moved`): the target its W was taken against is the one every reader
-// weighs it with. A sample's geometry term at a grazing hit (a ray that skims
-// a voxel step's face, or the receiver's own plane under a shading normal
-// tilted from it: cosines of 1e-4 a few millimetres away) is set by the last
-// bits of its points and normals, so a W taken against one rounding and
-// read against another (a 12-bit normal 3e-4 off an axis, a point rebuilt
-// from a 16-bit direction) was off by orders of magnitude, and temporal
-// reuse carried that from frame to frame, by up to M a frame: glowing discs
-// on voxel ground.
-struct GatherReservoir {
-    receiver_x: f32,
-    receiver_y: f32,
-    receiver_z: f32,
-    receiver_normal_y: u32,
-    sample_x: f32,
-    sample_y: f32,
-    sample_z: f32,
-    sample_normal: u32,
-    m_sky: u32,
-    radiance: u32,
-    weight: f32,
-    geometry: f32,
+// A texel's ray kept for the next frame, 28 bytes (`KEPT_BYTES`): its
+// surface's point from the eye at the frame's own precision (zero: none; a
+// ray starts a few of GI's offsets off its surface, `gi_ray_offset`: 2 mm and
+// 4e-6 of the distance, which a direction and distance from the eye do not
+// keep past some tens of metres), its normal (8:8), its direction (16:16),
+// how far it went (0: the sky; below 0: into an inside) and the cache's
+// light there (`cache_light`: what a re-trace compares).
+struct GatherKept {
+    from_x: f32,
+    from_y: f32,
+    from_z: f32,
+    normal: u32,
+    dir: u32,
+    t: f32,
+    cache: u32,
 }
 
-// `GatherReservoir::m_sky`: M in its low 16 bits (16ths), the sky and the
-// sample's glass (`Res::glass`) these bits.
-const RES_SKY: u32 = 0x10000u;
-const RES_GLASS: u32 = 0x20000u;
-
-// A reservoir unpacked, with the words it keeps (packed again bit for bit).
-struct Res {
+// A kept ray unpacked.
+struct Kept {
     valid: bool,
-    sky: bool,
-    // The ray that found the sample passed glass. The radiance is the
-    // sample's own, before it: each receiver sees the sample through the
-    // glass on its own way, which its visibility ray finds.
-    glass: bool,
-    receiver: vec3<f32>,
+    at: vec3<f32>,
     normal: vec3<f32>,
-    // The sample's point, or the sky's direction.
-    sample: vec3<f32>,
-    sample_normal: vec3<f32>,
-    m: f32,
-    cache_y: f32,
-    radiance: u32,
-    weight: f32,
-    // The geometry term at the receiver W was taken against.
-    geometry: f32,
-    // Kept: the receiver and the sample from the eye (the sky: its
-    // direction), the normals' words.
-    receiver_from_eye: vec3<f32>,
-    sample_from_eye: vec3<f32>,
-    normal_word: u32,
-    sample_normal_word: u32,
+    dir: vec3<f32>,
+    t: f32,
+    cache: vec2<f32>,
 }
 
 // A texel's light at its ray's hit (`gather_hits`, `gather_shadow`): the
@@ -162,30 +133,32 @@ struct Res {
 // (`rest`, packed), that direct light waiting on a shadow ray (`light`,
 // packed; `row` the shadow stream's row, GATHER_NONE: none; between the two
 // passes `light` holds the sides that light themselves, `GiHitLight::own`,
-// and `row` the light query's), the luminance of the cache's whole light at
-// the hit (`cache_y`, what a re-trace compares).
+// and `row` the light query's), the cache's whole light at the hit
+// (`cache`, `cache_light` packed: what a re-trace compares), and the density, an area at
+// the hit, with which the lamps' rays a texel weighs find it lit by the light
+// sampled (`lamp`, "The lamps' side"; 0: they do not). A lamp's ray keeps its
+// light query's `row` and its own light's `lamp` alone.
 struct GatherHitLight {
     rest: u32,
     light: u32,
     row: u32,
-    cache_y: f32,
+    cache: u32,
+    lamp: f32,
+    // A texel's own row: what the lamps' rays bring it (`lamps_weighed`,
+    // RGB9E5 irradiance), the way to it (a packed unit vector) and its
+    // shadow ray's row (GATHER_NONE: nothing).
+    lamps: u32,
+    lamps_dir: u32,
+    lamps_row: u32,
 }
 
 const GATHER_NONE: u32 = 0xffffffffu;
 
 // A hit distance the denoiser takes as none (a half float's largest).
 const GATHER_NO_HIT: f32 = 65504.0;
-// Spatial neighbours a texel takes: with the temporal reservoirs' M cap,
-// GATHER_NEIGHBOURS * M covers the texels within the radius (about 28 at 3
-// texels) over the frames one sample stays.
-const GATHER_NEIGHBOURS: u32 = 4u;
-// The relative change a re-traced hit's light may show from the cache's own
-// noise: a settled cell's light is the mean of its last 32 updates (the
-// cache's history), and one update varies by about its own size (one light
-// sample among several, shadowed or not), so the mean by 1 / sqrt(32). A
-// cell that restarted because its light changed has fewer updates and moves
-// more, which is the change this detects. The sky's light is exact (0).
-const CACHE_NOISE: f32 = 0.17677670;
+// The sky's light is exact: any change is one. One update more than a cell
+// can hold.
+const SKY_UPDATES: f32 = 512.0;
 // The horizon search: slices across the pixel (two sides each).
 const NEAR_SLICES: u32 = 4u;
 
@@ -200,17 +173,14 @@ const NEAR_SLICES: u32 = 4u;
 // or V over the material occlusion the lighting multiplies in itself).
 @group(0) @binding(6) var near_out: texture_storage_2d<rgba16float, write>;
 // The stream `gi_pixels`: a texel's ray at its index, then the re-traced
-// samples' rays.
+// samples' rays, then the further rays.
 @group(0) @binding(7) var<storage, read_write> rays: array<SceneRay>;
-// The reservoirs: the previous frame's (re-traced in place) and this
-// frame's temporal ones.
-@group(0) @binding(8) var<storage, read_write> previous: array<GatherReservoir>;
-@group(0) @binding(9) var<storage, read_write> reservoirs: array<GatherReservoir>;
-// A texel's: x this frame's ray's hit distance (GATHER_NO_HIT: none), y the
-// confidence its previous reservoir's re-trace left (1 where none ran), z
-// the confidence of what its temporal reservoir took, w the share of its
-// own sample's light it gives back where the neighbour its visibility ray
-// asks for does not see that sample (`gather_spatial`; 0: none asked).
+// The texels' rays kept: the previous frame's, and this frame's.
+@group(0) @binding(8) var<storage, read> previous: array<GatherKept>;
+@group(0) @binding(9) var<storage, read_write> kept_rays: array<GatherKept>;
+// A texel's: x the first and z the number of its further rays, y the
+// confidence its light still holds (`gather_validate`), w the
+// previous frame's texel that saw its surface, plus 1 (0: none).
 @group(0) @binding(10) var<storage, read_write> texels: array<vec4<f32>>;
 @group(0) @binding(11) var<storage, read> hits: array<SceneHit>;
 @group(0) @binding(12) var<storage, read> surfaces: array<SceneSurface>;
@@ -221,7 +191,7 @@ const NEAR_SLICES: u32 = 4u;
 @group(0) @binding(15) var signal0: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(16) var signal1: texture_storage_2d<rgba16float, write>;
 // Whether every tracer answered in full this frame: x the stream
-// `gi_pixels`, y its shadow rays, z its visibility rays.
+// `gi_pixels`, y its shadow rays.
 @group(0) @binding(17) var<uniform> gather_answer: vec4<u32>;
 @group(0) @binding(18) var<uniform> frame_gi: GiFrame;
 @group(0) @binding(19) var<storage, read> gi_probes: array<u32>;
@@ -245,15 +215,6 @@ const NEAR_SLICES: u32 = 4u;
 @group(0) @binding(32) var<storage, read_write> shadow_hits: array<SceneHit>;
 @group(0) @binding(33) var<storage, read_write> shadow_header: array<atomic<u32>, 4>;
 @group(0) @binding(34) var<storage, read> shadow_answers: array<SceneHit>;
-// A texel's chosen sample (`gather_spatial`): its irradiance estimate (rgb)
-// and its direction (w, a packed unit).
-@group(0) @binding(35) var<storage, read_write> picks: array<vec4<f32>>;
-// The visibility stream `gi_pixels_visibility`: a texel's ray at its index
-// (no ray where its chosen sample is its own), read back after its tracers
-// (37).
-@group(0) @binding(36) var<storage, read_write> visibility_rays: array<SceneRay>;
-@group(0) @binding(37) var<storage, read> visibility_answers: array<SceneHit>;
-@group(0) @binding(45) var<storage, read_write> visibility_hits: array<SceneHit>;
 // The frame's statistics: the shadow stream's count (`rays.gi_pixels_shadow`).
 @group(0) @binding(38) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(40) var<storage, read_write> ray_origins: array<u32>;
@@ -266,6 +227,14 @@ const NEAR_SLICES: u32 = 4u;
 @group(0) @binding(43) var<storage, read> pdf_densities: array<f32>;
 // Per-texel `(packed_emitted, pdf_row)` (GATHER_NONE when no emission).
 @group(0) @binding(44) var<storage, read_write> gather_emission: array<vec2<u32>>;
+@group(0) @binding(47) var<storage, read_write> new_texels: GatherNew;
+// The stream `gi_pixels`'s header, its count with the further rays.
+@group(0) @binding(48) var<storage, read_write> ray_header: array<u32, 4>;
+
+// The frame's light tree (`frame_light_tree`).
+@group(0) @binding(49) var<storage, read> light_tree_nodes: array<LightTreeNode>;
+@group(0) @binding(50) var<storage, read> light_tree_leaves: array<u32>;
+@group(0) @binding(51) var<storage, read> light_tree_info: LightTreeInfo;
 
 override GATHER_LIGHTS_MET: u32 = 0u;
 
@@ -273,6 +242,7 @@ fn hit_samples() -> u32 {
     return max((gather.info.z >> 8u) & 0xffu, 1u);
 }
 override GATHER_SHADOW_STAT: u32 = 0u;
+override GATHER_RAYS_STAT: u32 = 0u;
 // The hits' states (`gi.hits.pixels.*`: GI_HIT_STATES).
 override PIXEL_HIT_STAT_0: u32 = 0u;
 override PIXEL_HIT_STAT_1: u32 = 0u;
@@ -342,133 +312,28 @@ fn traced_pixel(b: vec2<u32>) -> vec2<u32> {
     return denoise_traced_pixel(b, gather.info.y, side(), internal_size());
 }
 
-// ── Reservoirs ──────────────────────────────────────────────────────────────
-// The combine, M, the receiver's precision and its normal's packing are the
-// frame's (`frame_reservoir`); a gather sample (a hit's point or the sky)
-// and its target (luminance times the geometry term) are GI's.
+// ── The rays kept ───────────────────────────────────────────────────────────
 
-fn half_bits(v: f32) -> u32 {
-    return pack2x16float(vec2<f32>(v, 0.0)) & 0xffffu;
-}
-
-fn half_value(b: u32) -> f32 {
-    return unpack2x16float(b & 0xffffu).x;
-}
-
-// `r` unpacked, its receiver held from eye `eye`. The receiver is kept as
-// the frame holds it (f32, from the eye), not as a direction and distance:
-// a sample's weight is taken at its receiver's exact point, and for a hit a
-// few of GI's ray offsets away (`gi_ray_offset`: 2 mm and 4e-6 of the
-// distance; a voxel step's riser, a corner) any receiver off by more than a
-// share of that offset changes the sample's geometry term there by orders
-// of magnitude. A direction at 16 bits an axis is up to 3e-5 of the
-// distance off, past the offset from some tens of metres: the canonical
-// estimate, the history's and a re-trace from the receiver went wrong there
-// (bright discs on voxel ground). The sample's point is kept the same way,
-// for the same reason (reservoir docs).
-fn res_unpack(r: GatherReservoir, eye: vec3<f32>) -> Res {
-    var x: Res;
-    let v = vec3<f32>(r.receiver_x, r.receiver_y, r.receiver_z);
+// `k` unpacked, its point held from eye `eye`.
+fn kept_unpack(k: GatherKept, eye: vec3<f32>) -> Kept {
+    var x: Kept;
+    let v = vec3<f32>(k.from_x, k.from_y, k.from_z);
     // A surface point is never the eye itself (the near plane).
     x.valid = any(v != vec3<f32>(0.0));
     if !x.valid { return x; }
-    x.receiver_from_eye = v;
-    x.receiver = eye + v;
-    x.normal_word = r.receiver_normal_y & 0xffffu;
-    x.normal = reservoir_normal(x.normal_word);
-    x.cache_y = half_value(r.receiver_normal_y >> 16u);
-    x.sky = (r.m_sky & RES_SKY) != 0u;
-    x.glass = (r.m_sky & RES_GLASS) != 0u;
-    x.sample_from_eye = vec3<f32>(r.sample_x, r.sample_y, r.sample_z);
-    x.sample = select(eye + x.sample_from_eye, x.sample_from_eye, x.sky);
-    x.sample_normal_word = r.sample_normal;
-    x.sample_normal = select(scene_unpack_unit(r.sample_normal), vec3<f32>(0.0), x.sky);
-    x.m = reservoir_m_of(r.m_sky);
-    x.radiance = r.radiance;
-    x.weight = r.weight;
-    x.geometry = r.geometry;
+    x.at = eye + v;
+    x.normal = reservoir_normal(k.normal);
+    x.dir = scene_unpack_unit(k.dir);
+    x.t = k.t;
+    x.cache = unpack2x16float(k.cache);
     return x;
 }
 
-// `x` packed: the words it keeps, as they are.
-fn res_pack(x: Res) -> GatherReservoir {
-    var r: GatherReservoir;
-    if !x.valid { return r; }
-    r.receiver_x = x.receiver_from_eye.x;
-    r.receiver_y = x.receiver_from_eye.y;
-    r.receiver_z = x.receiver_from_eye.z;
-    r.receiver_normal_y = x.normal_word | (half_bits(x.cache_y) << 16u);
-    r.sample_x = x.sample_from_eye.x;
-    r.sample_y = x.sample_from_eye.y;
-    r.sample_z = x.sample_from_eye.z;
-    r.sample_normal = select(x.sample_normal_word, 0u, x.sky);
-    r.m_sky = reservoir_m_bits(x.m) | select(0u, RES_SKY, x.sky) | select(0u, RES_GLASS, x.glass);
-    r.radiance = x.radiance;
-    r.weight = x.weight;
-    r.geometry = x.geometry;
-    return r;
-}
-
-// A receiver at frame point `x` (normal `n`) as a reservoir keeps it, from
-// eye `eye`: its words, and its point and normal as they unpack.
-fn res_receiver(x: vec3<f32>, n: vec3<f32>, eye: vec3<f32>) -> Res {
-    var r: Res;
-    r.valid = true;
-    r.receiver_from_eye = reservoir_from_eye(x, eye);
-    r.receiver = eye + r.receiver_from_eye;
-    r.normal_word = reservoir_normal_word(n);
-    r.normal = reservoir_normal(r.normal_word);
-    return r;
-}
-
-// `r`'s sample's geometry term at `r`'s receiver, from what `r` keeps: for
-// a point, the cosines at both ends over the distance squared (area
-// measure); for the sky, the receiver's cosine (solid angle).
-fn res_geometry(r: Res) -> f32 {
-    if r.sky { return max(dot(r.normal, r.sample_from_eye), 0.0); }
-    let v = r.sample_from_eye - r.receiver_from_eye;
-    let d2 = max(dot(v, v), 1e-12);
-    let w = v * inverseSqrt(d2);
-    let cos_x = dot(r.normal, w);
-    let cos_y = -dot(r.sample_normal, w);
-    if cos_x <= 0.0 || cos_y <= 0.0 { return 0.0; }
-    return cos_x * cos_y / d2;
-}
-
-// `r` (its receiver kept, from eye `eye`) holding the sample at frame point
-// `y` (the sky: unit direction `y`) with face normal `sn`, as it keeps it,
-// and that sample's geometry term there.
-fn res_sample(r: Res, y: vec3<f32>, sn: vec3<f32>, sky: bool, eye: vec3<f32>) -> Res {
-    var x = r;
-    x.sky = sky;
-    x.sample_from_eye = select(y - eye, y, sky);
-    x.sample = select(eye + x.sample_from_eye, y, sky);
-    x.sample_normal_word = select(scene_pack_unit(sn), 0u, sky);
-    x.sample_normal = select(scene_unpack_unit(x.sample_normal_word), vec3<f32>(0.0), sky);
-    x.geometry = res_geometry(x);
-    return x;
-}
-
-// `r`'s sample at receiver `to` (kept, from eye `eye`), its point kept as it
-// is (`shift`: from `r`'s eye to `eye`, zero within a frame), its geometry
-// term there.
-fn moved(r: Res, to: Res, shift: vec3<f32>, eye: vec3<f32>) -> Res {
-    var x = r;
-    x.receiver_from_eye = to.receiver_from_eye;
-    x.receiver = to.receiver;
-    x.normal_word = to.normal_word;
-    x.normal = to.normal;
-    if !r.sky {
-        x.sample_from_eye = r.sample_from_eye + shift;
-        x.sample = eye + x.sample_from_eye;
-    }
-    x.geometry = res_geometry(x);
-    return x;
-}
-
-fn no_res() -> Res {
-    var x: Res;
-    return x;
+// The ray that left surface point `at` (normal `n`) along `dir`, went
+// `t` and found the cache's light `cache` (`GatherHitLight::cache`), kept from eye `eye`.
+fn kept_pack(at: vec3<f32>, n: vec3<f32>, dir: vec3<f32>, t: f32, cache: u32, eye: vec3<f32>) -> GatherKept {
+    let v = reservoir_from_eye(at, eye);
+    return GatherKept(v.x, v.y, v.z, reservoir_normal_word(n), scene_pack_unit(dir), t, cache);
 }
 
 // ── The near field ──────────────────────────────────────────────────────────
@@ -619,16 +484,248 @@ fn no_ray() -> SceneRay {
     return SceneRay(vec3<f32>(0.0), 0.0, vec3<f32>(0.0, 1.0, 0.0), 0u);
 }
 
-// Whether texel `i`'s previous reservoir is re-traced this frame, and its
-// row: one texel in GATHER period, rows after every texel's own.
+// Whether texel `i`'s previous ray is sent again this frame, and its row: one
+// texel in GATHER period, rows after every texel's own.
 fn retraced(i: u32) -> bool {
-    let period = u32(gather.reuse.y);
-    return (gather.info.z & GATHER_REUSE) != 0u && period > 0u && i % period == u32(gather.reuse.z);
+    return i % gather.retrace.x == gather.retrace.y;
 }
 
 fn retrace_row(i: u32) -> u32 {
     let traced = traced_size();
-    return traced.x * traced.y + i / u32(gather.reuse.y);
+    return traced.x * traced.y + i / gather.retrace.x;
+}
+
+// ── The lamps' side ─────────────────────────────────────────────────────────
+//
+// What a lamp lights within its own reach (the box it hangs under, the wall
+// it is on) is small, and can be thousands of times brighter than all else:
+// light falls off as 1 / d^2 with the distance d to a lamp without extent. A
+// texel's ray meets that patch once in thousands, and brings back a value as
+// many times too large: a bright dot, which the denoiser spreads and keeps. In a nave lit by chandeliers under their boxes such hits were 26% of
+// the bounced light.
+//
+// From the lamp the patch is most of what there is: a few rays from the
+// frame's lamps, their directions even over what each lights (`gather_lamps`),
+// find such patches with the density per area
+//     q(y) = P(lamp) cos_y / (omega d^2)
+// for a lamp that sends its light into the solid angle omega: the same 1/d^2.
+// A texel weighs `gather.lamps.z` of them as samples of its own light, beside
+// its own ray, whose density at y is p(y) = cos_x cos_y / (pi r^2). Both
+// bring the light that lamp sends y and y sends on, so each is weighed by the
+// balance heuristic (Veach) over the two: where the lamp is near, the lamps'
+// rays stand for it; elsewhere the texel's own. The sum has the mean either
+// alone has, and no sample of it is larger than pi times what y sends, or
+// 1 / q times it. Lamps with an extent light what is near them no brighter
+// than they are themselves, and are left to the rays.
+
+// A lamp drawn by its power with `u` in [0, 1): its leaf in the light tree
+// and the probability; `probability` 0: none, or one the camera's space does
+// not see.
+struct LampChoice {
+    leaf: u32,
+    probability: f32,
+}
+
+// Whether leaf `n` is a lamp the lamps' rays leave from.
+fn is_lamp(n: LightTreeNode) -> bool {
+    let flags = light_record_flags(n.info);
+    return n.power > 0.0 && (flags & LIGHT_RECORD_DELTA) != 0u && (flags & LIGHT_RECORD_INFINITE) == 0u
+        && light_tree_sees_space(gather.info.w, n.spaces);
+}
+
+fn lamp_choose(u: f32) -> LampChoice {
+    if light_tree_info.finite == 0u { return LampChoice(0u, 0.0); }
+    var at = light_tree_info.root;
+    let total = light_tree_nodes[at].power;
+    var left = u * total;
+    // As deep as the choice over the tree goes (`light_tree_probability`).
+    for (var level = 0u; level < 128u; level++) {
+        let n = light_tree_nodes[at];
+        if (n.second & LIGHT_TREE_LEAF) != 0u { break; }
+        let first = light_tree_nodes[n.first].power;
+        if left < first {
+            at = n.first;
+        } else {
+            left -= first;
+            at = n.second;
+        }
+    }
+    let n = light_tree_nodes[at];
+    return LampChoice(at, select(0.0, n.power / total, is_lamp(n) && total > 0.0));
+}
+
+// The cosine of the widest angle from its axis lamp `n` sends light at: the
+// cone its normals span and its emission past them.
+fn lamp_cone(n: LightTreeNode) -> f32 {
+    let cos_o = light_record_cos_o(n.cones);
+    let cos_e = light_record_cos_e(n.cones);
+    if cos_o <= -1.0 { return -1.0; }
+    let angle = acos(clamp(cos_o, -1.0, 1.0)) + acos(clamp(cos_e, -1.0, 1.0));
+    return select(cos(angle), -1.0, angle >= PI);
+}
+
+// The density per area with which the lamps' rays a texel weighs find a
+// point lit by light `light` of the frame, `d` away along unit `towards`
+// (from the point), whose face's normal is `face`.
+fn lamp_density(light: u32, towards: vec3<f32>, d: f32, face: vec3<f32>) -> f32 {
+    if gather.lamps.z == 0u || light_id_sampler(light) == 0u || light_tree_info.finite == 0u { return 0.0; }
+    let record = light_tree_record(light_id_sampler(light), light_id_local(light));
+    if record >= light_tree_info.records { return 0.0; }
+    let leaf = light_tree_leaves[record];
+    if leaf == LIGHT_TREE_NONE { return 0.0; }
+    let n = light_tree_nodes[leaf];
+    let cone = lamp_cone(n);
+    if !is_lamp(n) || dot(scene_unpack_unit(n.axis), -towards) < cone { return 0.0; }
+    let chosen = n.power / light_tree_nodes[light_tree_info.root].power;
+    return f32(gather.lamps.z) * chosen * abs(dot(face, towards)) / (2.0 * PI * (1.0 - cone) * max(d * d, 1e-12));
+}
+
+// Lamp ray `j`'s numbers: the lamp's, even over the frame's rays, and the
+// direction's (`texel_sample`'s lattice), all turned each frame.
+fn lamp_choice(j: u32) -> LampChoice {
+    let shift = f32(frame_hash(gather.info.y ^ 0x5bd1e995u) >> 8u) / 16777216.0;
+    return lamp_choose(min((f32(j) + shift) / f32(gather.lamps.y), 0.99999994));
+}
+
+// A lamp's ray: from the lamp, evenly over the directions it sends light in.
+@compute @workgroup_size(RAY_STREAM_GROUP)
+fn gather_lamps(@builtin(global_invocation_id) id: vec3<u32>) {
+    let j = ray_stream_row(id);
+    if j >= gather.lamps.y { return; }
+    let row = gather.lamps.x + j;
+    ray_origins[row] = 0u;
+    rays[row] = no_ray();
+    let choice = lamp_choice(j);
+    if choice.probability <= 0.0 { return; }
+    let n = light_tree_nodes[choice.leaf];
+    let cone = lamp_cone(n);
+    let u = texel_sample(gather.info.y, j, 0x3c6ef372u);
+    let z = mix(1.0, cone, u.x);
+    let across = sqrt(max(1.0 - z * z, 0.0));
+    let axis = scene_unpack_unit(n.axis);
+    let side = normalize(cross(select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(axis.y) > 0.9), axis));
+    let dir = normalize(side * (across * cos(2.0 * PI * u.y)) + cross(axis, side) * (across * sin(2.0 * PI * u.y)) + axis * z);
+    // As wide as its share of the lamp's directions.
+    let spread = sqrt(2.0 * PI * (1.0 - cone) / f32(gather.lamps.y));
+    rays[row] = SceneRay(
+        0.5 * (n.lo + n.hi),
+        min(n.range, GI_RAY_REACH),
+        dir,
+        scene_cone_in_space(scene_ray_cone(0.0, spread, RAY_MASK_ALL), gather.info.w),
+    );
+}
+
+// The density per area at a point (normal `m`) with which a texel's own ray
+// (cosine about `n`) finds it along unit `dir`, `d2` its distance squared.
+fn ray_density(n: vec3<f32>, m: vec3<f32>, dir: vec3<f32>, d2: f32) -> f32 {
+    return max(dot(n, dir), 0.0) * abs(dot(m, dir)) / (PI * max(d2, 1e-12));
+}
+
+// What the lamps' rays bring a texel: irradiance, the unit way to where it
+// comes from and that point.
+struct LampsLight {
+    light: vec3<f32>,
+    dir: vec3<f32>,
+    sample: vec3<f32>,
+}
+
+// What the lamps' rays bring texel `i`, whose surface is at `x` with normal
+// `n`: of as many of them as `gather.lamps.z`, evenly over the frame's, one
+// drawn by what it brings (`frame_reservoir`), standing for them all, its way
+// from here not traced yet.
+fn lamps_weighed(i: u32, x: vec3<f32>, n: vec3<f32>) -> LampsLight {
+    var kept = LampsLight(vec3<f32>(0.0), n, x);
+    var c = reservoir_combine();
+    for (var k = 0u; k < gather.lamps.z; k++) {
+        let at = (f32(k) + choice(i, 48u + k)) / f32(gather.lamps.z);
+        let row = gather.lamps.x + min(u32(at * f32(gather.lamps.y)), gather.lamps.y - 1u);
+        let l = hit_light[row];
+        if rays_in[row].t_max <= 0.0 || l.row == GATHER_NONE || l.lamp <= 0.0 { continue; }
+        let m = met(row);
+        if m.t <= 0.0 { continue; }
+        let to = m.point - x;
+        let d2 = dot(to, to);
+        if d2 < 1e-12 { continue; }
+        let dir = to / sqrt(d2);
+        let own = ray_density(n, m.normal, dir, d2);
+        let lit = gi_hit_direct(surfaces[row], dir, light_samples[l.row], GI_SIDE_NEAR | GI_SIDE_FAR);
+        if own <= 0.0 || !lit.lit { continue; }
+        // The balance heuristic: this side's share over its density.
+        let brings = lit.light * scene_way_through(hits[row], surfaces[row]) * (PI * own / (own + l.lamp));
+        let y = luminance(brings);
+        c = reservoir_add(c, k, y, y, 1.0, choice(i, 56u + k));
+        if c.chosen == k && y > 0.0 { kept = LampsLight(brings / y, dir, m.point); }
+    }
+    kept.light *= c.sum;
+    return kept;
+}
+
+// Whether stream row `row` is a lamp's ray.
+fn lamp_row(row: u32) -> bool {
+    return row >= gather.lamps.x && row - gather.lamps.x < gather.lamps.y;
+}
+
+// Whether stream row `row` is a ray whose hit is lit as a sample: a texel's
+// own or a further one, not a re-trace's.
+fn sample_row(row: u32) -> bool {
+    let traced = traced_size();
+    return row < traced.x * traced.y || (row >= gather.more.x && row - gather.more.x < gather.more.y);
+}
+
+// What the random numbers at row `row`'s hit are drawn by: the texel of a
+// texel's own ray; a further ray's own direction, since which row it got is
+// not the same from run to run.
+fn row_key(row: u32, ray: SceneRay) -> u32 {
+    let traced = traced_size();
+    if row < traced.x * traced.y { return row; }
+    return frame_hash(bitcast<u32>(ray.dir.x) ^ frame_hash(bitcast<u32>(ray.dir.z)));
+}
+
+// Texel `i`'s ray in frame `frame`'s direction (its traced pixel's surface
+// this frame).
+struct TexelRay {
+    ray: SceneRay,
+    origin: u32,
+    at: vec3<f32>,
+    normal: vec3<f32>,
+}
+
+fn texel_ray(i: u32, p: vec2<i32>, frame: u32) -> TexelRay {
+    let at = position_at(p);
+    if at.w == 0.0 || remapped(p) { return TexelRay(no_ray(), 0u, vec3<f32>(0.0), vec3<f32>(0.0)); }
+    let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0).xyz);
+    let dir = cosine_about(n, texel_sample(i, frame, 0u));
+    return TexelRay(leaving(at.xyz, n, block_width(at.xyz), dir), SCENE_ORIGIN_SURFACE, at.xyz, n);
+}
+
+// The previous frame's texel, plus 1, that saw the surface at traced pixel
+// `p` (0: none): the previous block its surface's footprint held most of,
+// where that block's traced point is this surface point seen from here:
+// within the block's reach on the same surface, and nothing the depth buffer
+// shows between them (a block across an occluder's foot).
+fn previous_texel(p: vec2<i32>, at: vec3<f32>, normal: vec3<f32>) -> u32 {
+    if (gather.info.z & GATHER_HAS_PREVIOUS) == 0u { return 0u; }
+    let traced = traced_size();
+    let hp = history_pixel(textureLoad(history_pixels, p, 0), vec2<u32>(p));
+    let taps = history_taps(hp);
+    var best = 0u;
+    for (var k = 1u; k < 4u; k++) {
+        if taps.weights[k] > taps.weights[best] { best = k; }
+    }
+    if taps.weights[best] <= 0.0 { return 0u; }
+    let q = clamp(history_tap(taps, best), vec2<i32>(0), vec2<i32>(internal_size()) - 1);
+    let was = vec2<u32>(q) / side();
+    if any(was >= traced) { return 0u; }
+    let j = was.y * traced.x + was.x;
+    let was_ray = kept_unpack(previous[j], gather.previous_eye.xyz);
+    if !was_ray.valid { return 0u; }
+    let footprint = footprint_at(at);
+    if distance(at, was_ray.at) > block_reach(footprint)
+        || surface_stops_weight(at, normal, face_at(p), was_ray.at, was_ray.normal, footprint) <= 0.0
+        || !surface_stops_seen(p, screen_pixel(was_ray.at), at, normal, was_ray.at, was_ray.normal) {
+        return 0u;
+    }
+    return j + 1u;
 }
 
 @compute @workgroup_size(8, 8)
@@ -637,26 +734,21 @@ fn gather_rays(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= traced) { return; }
     let i = id.y * traced.x + id.x;
     let p = vec2<i32>(traced_pixel(id.xy));
-    var ray = no_ray();
-    var origin = 0u;
-    let at = position_at(p);
-    if at.w > 0.0 && !remapped(p) {
-        let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0).xyz);
-        let dir = cosine_about(n, texel_sample(i, gather.info.y, 0u));
-        ray = leaving(at.xyz, n, block_width(at.xyz), dir);
-        origin = SCENE_ORIGIN_SURFACE;
+    let own = texel_ray(i, p, gather.info.y);
+    rays[i] = own.ray;
+    ray_origins[i] = own.origin;
+    var served = 0u;
+    if own.ray.t_max > 0.0 {
+        served = previous_texel(p, own.at, own.normal);
+        if served == 0u { new_texels.texels[atomicAdd(&new_texels.count, 1u)] = i; }
     }
-    rays[i] = ray;
-    ray_origins[i] = origin;
+    texels[i] = vec4<f32>(0.0, 1.0, 0.0, f32(served));
     if retraced(i) {
         var check = no_ray();
         var check_origin = 0u;
-        let r = res_unpack(previous[i], gather.previous_eye.xyz);
-        if (gather.info.z & GATHER_HAS_PREVIOUS) != 0u && r.valid {
-            // Along the kept sample again, from where it was taken.
-            let w = block_width(r.receiver);
-            let o = r.receiver + r.normal * scene_surface_offset(r.receiver, w);
-            check = leaving(r.receiver, r.normal, w, toward(o, r));
+        let k = kept_unpack(previous[i], gather.previous_eye.xyz);
+        if (gather.info.z & GATHER_HAS_PREVIOUS) != 0u && k.valid && k.cache.y > 0.0 {
+            check = leaving(k.at, k.normal, block_width(k.at), k.dir);
             check_origin = SCENE_ORIGIN_SURFACE;
         }
         let rr = retrace_row(i);
@@ -665,52 +757,80 @@ fn gather_rays(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
+// The further rays shared out: as many as the new texels take, at most the
+// frame's rows for them, evenly over the texels.
+@compute @workgroup_size(1)
+fn gather_more_header() {
+    let count = atomicLoad(&new_texels.count);
+    let budget = min(gather.more.y, count * gather.more.z);
+    let each = budget / max(count, 1u);
+    let left = budget - each * count;
+    var every = 0u;
+    var rows = each * count;
+    if left > 0u {
+        every = (count + left - 1u) / left;
+        rows += (count + every - 1u) / every;
+    }
+    new_texels.each = each;
+    new_texels.every = every;
+    new_texels.rows = rows;
+    let groups = ray_stream_groups(gather.more.x + rows);
+    ray_header = array<u32, 4>(groups.x, groups.y, groups.z, gather.more.x + rows);
+    atomicAdd(&stats[GATHER_RAYS_STAT], rows);
+}
+
+// A further ray: its texel's place in the list of new ones, which of that
+// texel's it is, and how many that texel has.
+struct GatherMore {
+    place: u32,
+    k: u32,
+    total: u32,
+}
+
+// Row `r` of the further rays: `every` texels in a run, the first with one
+// ray more than the others' `each`.
+fn further(r: u32) -> GatherMore {
+    let each = new_texels.each;
+    let every = new_texels.every;
+    if every == 0u { return GatherMore(r / each, r % each, each); }
+    let run = every * each + 1u;
+    let first = r / run * every;
+    let at = r % run;
+    if at <= each { return GatherMore(first, at, each + 1u); }
+    let after = at - each - 1u;
+    return GatherMore(first + 1u + after / each, after % each, each);
+}
+
+// A further ray, in the direction its texel would have sent one some frames
+// ago had it been in view then: with this frame's, evenly over the
+// hemisphere (`texel_sample`'s lattice).
+@compute @workgroup_size(RAY_STREAM_GROUP)
+fn gather_more(@builtin(global_invocation_id) id: vec3<u32>) {
+    let r = ray_stream_row(id);
+    if r >= gather.more.y { return; }
+    let row = gather.more.x + r;
+    if r >= new_texels.rows {
+        rays[row] = no_ray();
+        ray_origins[row] = 0u;
+        return;
+    }
+    let which = further(r);
+    let i = new_texels.texels[which.place];
+    let traced = traced_size();
+    let p = vec2<i32>(traced_pixel(vec2<u32>(i % traced.x, i / traced.x)));
+    let more = texel_ray(i, p, gather.info.y - 1u - which.k);
+    rays[row] = more.ray;
+    ray_origins[row] = more.origin;
+    if which.k == 0u {
+        texels[i].x = f32(r);
+        texels[i].z = f32(which.total);
+    }
+}
+
 // ── Shading ─────────────────────────────────────────────────────────────────
 
 fn luminance(c: vec3<f32>) -> f32 {
     return bsdf_luminance(c);
-}
-
-// A sample unpacked: its point (or the sky's direction) and normal (zero
-// for the sky).
-struct SamplePoint {
-    at: vec3<f32>,
-    normal: vec3<f32>,
-}
-
-fn sample_point(r: Res) -> SamplePoint {
-    return SamplePoint(r.sample, select(r.sample_normal, vec3<f32>(0.0), r.sky));
-}
-
-// The geometry term of a sample `y` seen from a receiver at `x` with normal
-// `n`: for a point, the cosines at both ends over the distance squared (area
-// measure); for the sky, the receiver's cosine (solid angle).
-fn point_geometry(x: vec3<f32>, n: vec3<f32>, y: SamplePoint) -> f32 {
-    if all(y.normal == vec3<f32>(0.0)) { return max(dot(n, y.at), 0.0); }
-    let v = y.at - x;
-    let d2 = max(dot(v, v), 1e-12);
-    let w = v * inverseSqrt(d2);
-    let cos_x = dot(n, w);
-    let cos_y = -dot(y.normal, w);
-    if cos_x <= 0.0 || cos_y <= 0.0 { return 0.0; }
-    return cos_x * cos_y / d2;
-}
-
-fn geometry(x: vec3<f32>, n: vec3<f32>, r: Res) -> f32 {
-    return point_geometry(x, n, sample_point(r));
-}
-
-// The unit direction from `x` toward `r`'s sample.
-fn toward(x: vec3<f32>, r: Res) -> vec3<f32> {
-    if r.sky { return r.sample; }
-    return normalize(r.sample - x);
-}
-
-// Whether a reservoir received at `q` (normal `nq`) serves a receiver at `x`
-// (normal `n`, a pixel `footprint` wide there) whose samples are within
-// `reach`: the frame's surface stops, the denoiser's (`surface_stops_weight`).
-fn same_surface(x: vec3<f32>, n: vec3<f32>, face: vec3<f32>, q: vec3<f32>, nq: vec3<f32>, footprint: f32, reach: f32) -> bool {
-    return distance(x, q) <= reach && surface_stops_weight(x, n, face, q, nq, footprint) > 0.0;
 }
 
 // The internal pixel frame point `x` projects to this frame.
@@ -722,37 +842,37 @@ fn screen_pixel(x: vec3<f32>) -> vec2<i32> {
 
 // The frame point at internal pixel `q` and a pixel's footprint there (0:
 // the sky), as the surface stops' walk reads the depth buffer
-// (`surface_stops_seen`: a neighbour on the same plane across an occluder, a
-// floor's two sides of a wall, is not taken; its samples are what the
-// occluder hides from this receiver, which the resampling's weights,
-// geometry terms with no visibility, do not see).
+// (`surface_stops_seen`).
 fn surface_stops_point(q: vec2<i32>) -> vec4<f32> {
     let o = position_at(q);
     if o.w == 0.0 { return vec4<f32>(0.0); }
     return vec4<f32>(o.xyz, footprint_at(o.xyz));
 }
 
-// How far from its receiver a reservoir's receiver may be and still be the
-// same place's: a block's diagonal (the traced pixel anywhere in the
-// previous block) and a pixel (the reprojection's rounding).
+// How far from a texel's point a previous one's may be and still be the same
+// place's: a block's diagonal (the traced pixel anywhere in the previous
+// block) and a pixel (the reprojection's rounding).
 fn block_reach(footprint: f32) -> f32 {
     return (1.41421356 * f32(side()) + 1.0) * footprint;
 }
 
-// The luminance of the cache's whole light at a hit (the front side's cell,
-// read without claiming it, as a reader in the air: a light that changed
-// shows wherever the cell holds), what a re-trace compares; 0 where none.
-// The hit's own glow counts where the gather's sample holds it: with the
-// lights sampled at the pixels it does not, and an emitter that brightened
-// would leave its rise in the sample on top of the direct light's.
-fn cache_luminance(point: vec3<f32>, side: vec3<f32>, footprint: f32, surface: SceneSurface, space: u32, dir: vec3<f32>) -> f32 {
+// The cache's whole light at a hit (the front side's cell, read without
+// claiming it, as a reader in the air: a light that changed shows wherever
+// the cell holds), what a re-trace compares: x its luminance, y the updates
+// its direct and its other light are the means of, summed (0: no light
+// held; fewer than before: the cache's own test found that light changed,
+// and the cell started again). The hit's own glow counts where the
+// gather's sample holds it: with the lights sampled at the pixels it does
+// not, and an emitter that brightened would leave its rise in the sample on
+// top of the direct light's.
+fn cache_light(point: vec3<f32>, side: vec3<f32>, footprint: f32, surface: SceneSurface, space: u32, dir: vec3<f32>) -> vec2<f32> {
     let face = scene_surface_face(surface);
     let s = bsdf_facing(scene_surface_unpack(surface), face, -dir);
     let c = radiance_cache_read(point, side, space, footprint, any(surface_transmission(s) > vec3<f32>(0.0)));
-    if !c.found { return 0.0; }
+    if !c.found { return vec2<f32>(0.0); }
     let refl = bsdf_directional_albedo(s, max(dot(s.normal, -dir), 0.0));
     let glow = select(s.emissive, vec3<f32>(0.0), (gather.info.z & GATHER_PIXELS_SAMPLED) != 0u);
-    return luminance(refl * (c.direct + c.indirect) / PI + glow);
+    return vec2<f32>(luminance(refl * (c.direct + c.indirect) / PI + glow), f32(max(c.history.x + c.history.y, 1u)));
 }
 
 // What a ray of row `row` met: the hit's point, the normal of the side the
@@ -783,18 +903,13 @@ fn met(row: u32) -> Met {
     return m;
 }
 
-// Whether the ray of row `row` passed glass on its way (`Res::glass`).
-fn passed_glass(row: u32) -> bool {
-    return any(scene_way_through(hits[row], surfaces[row]) < vec3<f32>(1.0));
-}
-
 var<workgroup> w_rows: atomic<u32>;
 var<workgroup> w_base: u32;
 var<workgroup> w_pdf_rows: atomic<u32>;
 var<workgroup> w_pdf_base: u32;
 var<workgroup> w_states: array<atomic<u32>, GI_HIT_STATES>;
 
-// A workgroup of 64 texels: each one's hit's light (module docs), its light
+// A workgroup of 64 rows: each sample's hit's light (module docs), its light
 // queries in one block of the batch.
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -804,11 +919,14 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
     }
     if li < GI_HIT_STATES { atomicStore(&w_states[li], 0u); }
     workgroupBarrier();
-    let traced = traced_size();
-    let n = traced.x * traced.y;
     let i = ray_stream_row(id);
-    let k = hit_samples();
-    var light = GatherHitLight(0u, 0u, GATHER_NONE, 0.0);
+    let sampled = sample_row(i);
+    let lamp = lamp_row(i);
+    var key = 0u;
+    // A lamp's ray asks for its own lamp's light alone.
+    let k = select(hit_samples(), 1u, lamp);
+    var asked_light = 0u;
+    var light = GatherHitLight(0u, 0u, GATHER_NONE, 0u, 0.0, 0u, 0u, GATHER_NONE);
     var query_pos = vec3<f32>(0.0);
     var query_footprint = 0.0;
     var query_normal = vec3<f32>(0.0, 1.0, 0.0);
@@ -819,14 +937,15 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
     var emit_packed = 0u;
     var pdf_query = LightPdfQuery(vec3<f32>(0.0), 0.0, 0u, 0u, 0u, 0u);
     var want_pdf = false;
-    if i < n && rays_in[i].t_max > 0.0 && gather_answer.x != 0u {
+    if sampled && rays_in[i].t_max > 0.0 && gather_answer.x != 0u {
         let ray = rays_in[i];
+        key = row_key(i, ray);
         let m = met(i);
         let eye = gi_trace.eye.xyz;
         if m.t == 0.0 {
             let sky = gi_sky_radiance((ray.origin - eye) * 0.001, ray.dir);
             light.rest = scene_pack_radiance(sky);
-            light.cache_y = luminance(sky);
+            light.cache = pack2x16float(vec2<f32>(luminance(sky), SKY_UPDATES));
         } else if m.t > 0.0 {
             let surface = surfaces[i];
             let footprint = scene_ray_footprint(ray, m.t);
@@ -844,17 +963,31 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
                 );
                 want_pdf = true;
             }
-            light.cache_y = cache_luminance(m.point, m.normal, footprint, surface, space, ray.dir);
+            light.cache = pack2x16float(cache_light(m.point, m.normal, footprint, surface, space, ray.dir));
             // Its direct light: `k` light-tree candidates evaluated by weighted
             // RIS (1 shadow ray), two-sided where light passes through it.
             let s = bsdf_facing(scene_surface_unpack(surface), scene_surface_face(surface), -ray.dir);
-            query_seed = frame_hash(i ^ gather.info.y * 0x9e3779b9u);
+            query_seed = frame_hash(key ^ gather.info.y * 0x9e3779b9u);
             query_pos = m.point;
             query_footprint = footprint;
             query_normal = s.normal;
             query_both = any(surface_transmission(s) > vec3<f32>(0.0));
             query_space = space;
             light.light = GI_SIDE_NEAR | GI_SIDE_FAR;
+            want = true;
+        }
+    } else if lamp && rays_in[i].t_max > 0.0 && gather_answer.x != 0u {
+        let ray = rays_in[i];
+        let m = met(i);
+        if m.t > 0.0 {
+            let leaf = light_tree_nodes[lamp_choice(i - gather.lamps.x).leaf];
+            asked_light = leaf.first;
+            query_pos = m.point;
+            query_footprint = scene_ray_footprint(ray, m.t);
+            query_normal = m.normal;
+            query_both = true;
+            query_space = scene_ray_space(ray);
+            light.lamp = lamp_density(asked_light, -ray.dir, m.t, m.normal);
             want = true;
         }
     }
@@ -876,13 +1009,18 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
     workgroupBarrier();
     if want {
         light.row = w_base + slot;
-        for (var j = 0u; j < k; j++) {
-            let u = texel_sample(i, gather.info.y, 1u + j);
+        if lamp {
+            // (A lamp without extent has one point.)
+            light_queries[light.row] = light_query_at(query_pos, query_footprint, query_normal, query_both, asked_light, 0u, query_space);
+        }
+        for (var j = 0u; j < k && !lamp; j++) {
+            let u = texel_sample(key, gather.info.y, 1u + j);
             let sj = frame_hash(query_seed ^ (j * 0x9e3779b9u));
             light_queries[light.row + j] = light_query_point(query_pos, query_footprint, query_normal, query_both, u, sj, query_space);
         }
     }
-    if i < n {
+    if lamp { hit_light[i] = light; }
+    if sampled {
         hit_light[i] = light;
         if want_pdf {
             let pdf_at = w_pdf_base + pdf_slot;
@@ -909,22 +1047,51 @@ fn gather_hits_header() {
     atomicStore(&pdf_header[2], pdf_groups.z);
 }
 
-// A workgroup of 64 texels: each one's light sample's light at its hit,
+// A workgroup of 64 rows: each sample's light sample's light at its hit,
 // waiting on a shadow ray from the side the light is on, the shadow rays in
 // one block of the stream.
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     if li == 0u { atomicStore(&w_rows, 0u); }
     workgroupBarrier();
-    let traced = traced_size();
     let i = ray_stream_row(id);
-    var light = GatherHitLight(0u, 0u, GATHER_NONE, 0.0);
+    let lit_row = sample_row(i);
+    var light = GatherHitLight(0u, 0u, GATHER_NONE, 0u, 0.0, 0u, 0u, GATHER_NONE);
     var shadow: SceneRay;
     // The shadow row's question: the light sampled and the hit left.
     var asked = SceneHit(0.0, 0u, 0u, 0u);
     var want = false;
-    if i < traced.x * traced.y {
-        light = hit_light[i];
+    // A texel's own row: the way to what the lamps' rays bring it.
+    var lamps_ray: SceneRay;
+    var want_lamps = false;
+    let traced = traced_size();
+    if i < traced.x * traced.y && gather.lamps.z > 0u && rays_in[i].t_max > 0.0 {
+        let q = vec2<i32>(traced_pixel(vec2<u32>(i % traced.x, i / traced.x)));
+        let x = position_at(q).xyz;
+        let n = helio_gbuffer_normal(textureLoad(gbuf_normal, q, 0).xyz);
+        let lamps = lamps_weighed(i, x, n);
+        if any(lamps.light > vec3<f32>(0.0)) {
+            let footprint = footprint_at(x);
+            let off = scene_surface_offset(x, footprint);
+            let o = x + n * off;
+            let to = lamps.sample - o;
+            lamps_ray = SceneRay(
+                o,
+                max(length(to) - 2.0 * scene_surface_offset(lamps.sample, footprint), 1e-4),
+                normalize(to),
+                scene_cone_in_space(scene_ray_cone(footprint, 0.0, RAY_MASK_ALL), gather.info.w),
+            );
+            light.lamps = scene_pack_radiance(lamps.light);
+            light.lamps_dir = scene_pack_unit(lamps.dir);
+            want_lamps = true;
+        }
+    }
+    if lit_row {
+        let hit = hit_light[i];
+        light.rest = hit.rest;
+        light.light = hit.light;
+        light.row = hit.row;
+        light.cache = hit.cache;
         let em = gather_emission[i];
         let sampled = GATHER_LIGHTS_MET != 0u && (gather.info.z & GATHER_PIXELS_SAMPLED) != 0u;
         if em.y != GATHER_NONE && (!sampled || pdf_densities[em.y] == 0.0) {
@@ -939,6 +1106,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
             light.row = GATHER_NONE;
             light.light = 0u;
             let ray = rays_in[i];
+            let key = row_key(i, ray);
             let surface = surfaces[i];
             var sum_w = 0.0;
             var chosen_w = 0.0;
@@ -950,7 +1118,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
                 let w = select(0.0, luminance(d.light), d.lit);
                 if w > 0.0 {
                     sum_w += w;
-                    let u_ris = frame_unit(frame_hash(i ^ (gather.info.y * 0x9e3779b9u) ^ (j * 0x85ebca6bu)));
+                    let u_ris = frame_unit(frame_hash(key ^ (gather.info.y * 0x9e3779b9u) ^ (j * 0x85ebca6bu)));
                     if sum_w == w || u_ris * sum_w < w {
                         chosen_sample = cand;
                         chosen_direct = d;
@@ -966,24 +1134,32 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
                 shadow = gi_shadow_ray(p + chosen_direct.side * scene_surface_offset(p, footprint), chosen_sample, footprint, scene_ray_space(ray));
                 asked = scene_occlusion_ask(chosen_sample.light, scene_hit_origin(hits[i]));
                 light.light = scene_pack_radiance(ris_light);
+                light.lamp = lamp_density(chosen_sample.light, light_sample_dir(chosen_sample), light_sample_distance(chosen_sample), scene_surface_face(surface));
                 want = true;
             }
         }
     }
     var slot = 0u;
-    if want { slot = atomicAdd(&w_rows, 1u); }
+    let wanted = u32(want) + u32(want_lamps);
+    if wanted > 0u { slot = atomicAdd(&w_rows, wanted); }
     workgroupBarrier();
     if li == 0u {
         let here = atomicLoad(&w_rows);
         w_base = select(0u, atomicAdd(&shadow_header[3], here), here > 0u);
     }
     workgroupBarrier();
+    if want_lamps {
+        light.lamps_row = w_base + slot + u32(want);
+        shadow_rays[light.lamps_row] = lamps_ray;
+        // From a surface of the view.
+        shadow_hits[light.lamps_row] = scene_occlusion_ask(0u, SCENE_ORIGIN_SURFACE);
+    }
     if want {
         light.row = w_base + slot;
         shadow_rays[light.row] = shadow;
         shadow_hits[light.row] = asked;
     }
-    if i < traced.x * traced.y { hit_light[i] = light; }
+    if lit_row { hit_light[i] = light; }
 }
 
 // The shadow stream's dispatch for the tracers, from its count.
@@ -997,365 +1173,97 @@ fn gather_shadow_header() {
     atomicAdd(&stats[GATHER_SHADOW_STAT], count);
 }
 
-// Texel `i`'s ray's light: the rest and its direct light through its shadow
+// Row `i`'s ray's light: the rest and its direct light, of which the ray
+// stands for `share`, through its shadow
 // ray (none on a frame the shadow rays were answered short of: the sample is
 // not taken).
-fn hit_radiance(i: u32) -> vec3<f32> {
+fn hit_radiance(i: u32, share: f32) -> vec3<f32> {
     let l = hit_light[i];
     var c = scene_unpack_radiance(l.rest);
     if l.row != GATHER_NONE {
-        c += scene_unpack_radiance(l.light) * scene_occlusion_through(shadow_answers[l.row]);
+        c += share * scene_unpack_radiance(l.light) * scene_occlusion_through(shadow_answers[l.row]);
     }
     return c;
 }
 
-// Texel `i`'s re-traced sample (one texel in GATHER period, `gather_rays`):
-// a sample whose cache light changed beyond the cache's own noise leaves a
-// confidence below 1 (and fewer samples' worth in its reservoir, its light
-// scaled by the change), one whose ray now meets something else leaves none.
+// What a workgroup's re-traced rays found: x the weight of those whose light
+// changed, times by how much; y the weight of them all.
+var<workgroup> wg_change: array<vec2<f32>, 64>;
+
+// How much of the light that reaches a place changed since the last frame:
+// from the rays of a tile of 8x8 texels sent again (one texel in GATHER
+// period, `gather_rays`), 16 of the same hemisphere. A ray's light changed
+// where it meets something else than it did, or a cell that started again
+// since (the cache tests each cell's light over its own updates: whether two
+// frames' values differ says little, a cell's value moves with every sample
+// it takes, and a denoiser's history cut short for that shows the noise it was
+// there to average). By how much is the difference as a share of the larger.
+// A ray weighs by its light against what its surface gets (the probes'), so a
+// dark surface's count as a bright one's beside it, and no more than one ray
+// however bright. The tiles move each frame.
 @compute @workgroup_size(8, 8)
-fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>) {
+fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let traced = traced_size();
-    if any(id.xy >= traced) { return; }
-    let i = id.y * traced.x + id.x;
-    texels[i].y = 1.0;
-    if !retraced(i) || gather_answer.x == 0u { return; }
-    let row = retrace_row(i);
-    var r = res_unpack(previous[i], gather.previous_eye.xyz);
-    if (gather.info.z & GATHER_HAS_PREVIOUS) == 0u || !r.valid || rays_in[row].t_max <= 0.0 {
-        return;
-    }
-    let ray = rays_in[row];
-    let m = met(row);
-    var same = false;
-    var noise = 0.0;
-    var now = 0.0;
-    if r.sky {
-        same = m.t == 0.0;
-        now = luminance(gi_sky_radiance((ray.origin - gi_trace.eye.xyz) * 0.001, ray.dir));
-    } else if m.t > 0.0 {
-        // The same point: the ray left the same place along the same line,
-        // so a tracer finds it at the same distance but for its own rounding
-        // (2^-8 of the distance) and the start's offset.
-        let expected = distance(r.sample, ray.origin);
-        let footprint = scene_ray_footprint(ray, m.t);
-        same = abs(m.t - expected) <= 2.0 * scene_surface_offset(m.point, footprint) + expected / 256.0;
-        noise = CACHE_NOISE;
-        now = cache_luminance(m.point, m.normal, footprint, surfaces[row], scene_ray_space(ray), ray.dir);
-    }
-    var confidence = 0.0;
-    if same {
-        let before = r.cache_y;
-        let most = max(before, now);
-        let change = select(0.0, abs(now - before) / most, most > 1e-20);
-        confidence = select(1.0 - (change - noise) / (1.0 - noise), 1.0, change <= noise);
-        // The sample's light moves by what the cache's did, not by its
-        // ratio: a cell sampled while it was still nearly dark (a new cell
-        // whose first rays missed every lamp) and lit since would multiply
-        // its sample without bound, a flash. By the difference, the sample
-        // is never brighter than it was plus what the cache holds now.
-        let radiance = scene_unpack_radiance(r.radiance);
-        let own = luminance(radiance);
-        if own > 1e-20 {
-            r.radiance = scene_pack_radiance(radiance * (max(own + now - before, 0.0) / own));
-        }
-        r.cache_y = now;
-        r.m *= confidence;
-        r.glass = passed_glass(row);
-    } else {
-        // No sample's worth left; the receiver stays, by which the texels
-        // that follow this surface find the confidence (`gather_temporal`).
-        r.m = 0.0;
-    }
-    previous[i] = res_pack(r);
-    texels[i].y = saturate(confidence);
-}
-
-// A random number in [0, 1) for texel `i`'s choice `k` this frame.
-fn choice(i: u32, k: u32) -> f32 {
-    return f32(frame_hash(frame_hash(i ^ (k * 0x85ebca6bu)) ^ gather.info.y * 0x27d4eb2fu) >> 8u) / 16777216.0;
-}
-
-// The light a workgroup's reservoirs bring: x its luminance, y whether any.
-var<workgroup> wg_brings: array<vec2<f32>, 64>;
-
-@compute @workgroup_size(8, 8)
-fn gather_temporal(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let traced = traced_size();
-    var brings = 0.0;
-    if all(id.xy < traced) { brings = resample_temporal(id.xy); }
-    wg_brings[li] = vec2<f32>(brings, select(0.0, 1.0, brings > 0.0));
-    workgroupBarrier();
-    for (var s = 32u; s > 0u; s >>= 1u) {
-        if li < s { wg_brings[li] += wg_brings[li + s]; }
-        workgroupBarrier();
-    }
-    // A reservoir that boils (`frame_reservoir`).
-    let most = reservoir_boil_limit(wg_brings[0].x, wg_brings[0].y);
-    if (gather.info.z & GATHER_REUSE) != 0u && brings > most {
-        let i = id.y * traced.x + id.x;
-        var kept = res_unpack(reservoirs[i], gather.eye.xyz);
-        kept.weight *= most / brings;
-        kept.m = min(kept.m, 1.0);
-        reservoirs[i] = res_pack(kept);
-    }
-}
-
-// Texel `b`'s reservoir this frame, stored: the luminance of the irradiance
-// it brings.
-fn resample_temporal(b: vec2<u32>) -> f32 {
-    let traced = traced_size();
-    let i = b.y * traced.x + b.x;
-    let p = traced_pixel(b);
-    let at = position_at(vec2<i32>(p));
-    texels[i] = vec4<f32>(GATHER_NO_HIT, texels[i].y, 1.0, 0.0);
-    if at.w == 0.0 || remapped(vec2<i32>(p)) {
-        reservoirs[i] = res_pack(no_res());
-        return 0.0;
-    }
-    let eye = gather.eye.xyz;
-    let here = res_receiver(at.xyz, helio_gbuffer_normal(textureLoad(gbuf_normal, vec2<i32>(p), 0).xyz), eye);
-    let x = here.receiver;
-    let n = here.normal;
-    let answered = gather_answer.x != 0u && gather_answer.y != 0u && rays_in[i].t_max > 0.0;
-    // This frame's sample (one sample, M 1, W 1 / pdf: with the cosine
-    // density, pi over the geometry term in the sample's measure).
-    var f = no_res();
-    if answered {
-        let m = met(i);
-        let l = hit_radiance(i);
-        let sky = m.t == 0.0;
-        f = res_sample(here, select(m.point, m.normal, sky), m.normal, sky, eye);
-        f.radiance = scene_pack_radiance(l);
-        f.cache_y = hit_light[i].cache_y;
-        f.glass = passed_glass(i);
-        f.m = 1.0;
-        f.weight = select(0.0, PI / f.geometry, f.geometry > 0.0);
-        texels[i].x = select(GATHER_NO_HIT, m.t, m.t > 0.0);
-    }
-    // Where the traced pixel was: the reservoir of the previous block its
-    // surface's footprint held most of.
-    var prev = no_res();
-    if (gather.info.z & GATHER_REUSE) != 0u && (gather.info.z & GATHER_HAS_PREVIOUS) != 0u {
-        let hp = history_pixel(textureLoad(history_pixels, vec2<i32>(p), 0), p);
-        let taps = history_taps(hp);
-        var best = 0u;
-        for (var k = 1u; k < 4u; k++) {
-            if taps.weights[k] > taps.weights[best] { best = k; }
-        }
-        if taps.weights[best] > 0.0 {
-            let q = clamp(history_tap(taps, best), vec2<i32>(0), vec2<i32>(internal_size()) - 1);
-            let was = vec2<u32>(q) / side();
-            if all(was < traced) {
-                let j = was.y * traced.x + was.x;
-                let r = res_unpack(previous[j], gather.previous_eye.xyz);
-                let footprint = footprint_at(x);
-                // The history's receiver must be this one's surface point
-                // seen from here: within the block's reach on the same
-                // surface, and nothing the depth buffer shows between them
-                // (a block across an occluder's foot: the reprojection's
-                // rejection, which leaves a temporal sample traced from the
-                // same surface; its validity over time is the re-trace's).
-                if r.valid && same_surface(x, n, face_at(vec2<i32>(p)), r.receiver, r.normal, footprint, block_reach(footprint))
-                    && surface_stops_seen(vec2<i32>(p), screen_pixel(r.receiver), x, n, r.receiver, r.normal) {
-                    // The surface's confidence, also where it left the sample
-                    // nothing: a light gone out entirely is what the
-                    // denoiser's history must let go of soonest.
-                    texels[i].z = texels[j].y;
-                    if r.m > 0.0 {
-                        prev = r;
-                        prev.m = min(prev.m, gather.reuse.x);
-                    }
-                }
+    let shift = frame_hash(gather.info.y ^ 0x2545f491u);
+    let at = vec2<i32>(id.xy) - vec2<i32>(vec2<u32>(shift & 7u, (shift >> 3u) & 7u));
+    let inside = all(at >= vec2<i32>(0)) && all(at < vec2<i32>(traced));
+    let i = u32(max(at.y, 0)) * traced.x + u32(max(at.x, 0));
+    var found = vec2<f32>(0.0);
+    if inside && retraced(i) && gather_answer.x != 0u {
+        let row = retrace_row(i);
+        let ray = rays_in[row];
+        if ray.t_max > 0.0 {
+            let k = kept_unpack(previous[i], gather.previous_eye.xyz);
+            let m = met(row);
+            var now = vec2<f32>(0.0);
+            var changed = m.t == 0.0 || k.t == 0.0;
+            if m.t == 0.0 {
+                now = vec2<f32>(luminance(gi_sky_radiance((ray.origin - gi_trace.eye.xyz) * 0.001, ray.dir)), SKY_UPDATES);
+            } else if m.t > 0.0 {
+                let footprint = scene_ray_footprint(ray, m.t);
+                now = cache_light(m.point, m.normal, footprint, surfaces[row], scene_ray_space(ray), ray.dir);
+                // The same point: the ray left the same place along the same
+                // line, so a tracer finds it at the same distance but for its
+                // own rounding (2^-8 of the distance) and the start's offset.
+                let same = abs(m.t - k.t) <= 2.0 * scene_surface_offset(m.point, footprint) + k.t / 256.0;
+                changed = !same || now.y < k.cache.y;
+            }
+            let most = max(now.x, k.cache.x);
+            if now.y > 0.0 && most > 0.0 {
+                let gets = luminance(gi_irradiance(k.at - gi_trace.eye.xyz, k.normal).rgb) / PI;
+                let weight = most / (most + max(gets, 0.0));
+                found = vec2<f32>(select(0.0, weight * abs(now.x - k.cache.x) / most, changed), weight);
             }
         }
     }
-    if !f.valid && !prev.valid {
-        reservoirs[i] = res_pack(no_res());
-        return 0.0;
+    wg_change[li] = found;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s >>= 1u) {
+        if li < s { wg_change[li] += wg_change[li + s]; }
+        workgroupBarrier();
     }
-    let out = temporal_resample(f, prev, here, gather.previous_eye.xyz - eye, eye, choice(i, 0u), gather.reuse.x);
-    reservoirs[i] = res_pack(out);
-    return out.weight * out.geometry * luminance(scene_unpack_radiance(out.radiance));
+    let tile = wg_change[0];
+    if inside { texels[i].y = select(1.0, saturate(1.0 - tile.x / tile.y), tile.y > 0.0); }
 }
 
-// Receiver `here`'s reservoir (kept, from eye `eye`) from this frame's
-// sample `f` (at `here`, M 1, or none) and the previous reservoir `prev` (at
-// its own receiver; `shift` from its eye to `eye`; M at most `m_cap`),
-// choosing with `u` in [0, 1): the frame's combine (`frame_reservoir`) over
-// the two domains, this frame's sample the canonical one, so pairwise MIS is
-// the balance heuristic over both receivers' targets (luminance times the
-// geometry term). Each domain's target at its own sample is the one its W
-// was taken against (`Res::geometry`), and the previous sample's at `here`
-// is taken once (`moved`) and kept with the result: a previous sample is
-// then worth at most M times the previous estimate, and a reservoir passed
-// around a block's receivers comes back to the estimate it had. No
-// visibility ray: the previous receiver is this surface point's
-// (`gather_temporal`).
-fn temporal_resample(f: Res, prev: Res, here: Res, shift: vec3<f32>, eye: vec3<f32>, u: f32, m_cap: f32) -> Res {
-    let mf = select(0.0, 1.0, f.valid);
-    let mp = select(0.0, prev.m, prev.valid);
-    // One other domain where the previous reservoir is there.
-    let k = select(0.0, 1.0, prev.valid);
-    let share = select(1.0, reservoir_pair_share(mf, mp, k, mf + mp), prev.valid);
-    var c = reservoir_combine();
-    var shifted = prev;
-    if f.valid {
-        let y = luminance(scene_unpack_radiance(f.radiance));
-        let pc = y * f.geometry;
-        let pp = select(0.0, y * geometry(prev.receiver, prev.normal, f), mp > 0.0);
-        let m = select(1.0, reservoir_pairwise(mf, pc, mp, pp, share), prev.valid);
-        c = reservoir_add(c, 0u, m * pc * f.weight, pc, mf, 0.0);
+// What stream row `row`'s ray, sent from a surface of normal `n`, brings it:
+// irradiance (its light over the cosine density is pi times it).
+fn ray_brings(row: u32, n: vec3<f32>) -> vec3<f32> {
+    let m = met(row);
+    // What the lamps' rays find of the same light is theirs ("The lamps'
+    // side").
+    let lamp = hit_light[row].lamp;
+    var share = 1.0;
+    if lamp > 0.0 {
+        let own = ray_density(n, m.normal, rays_in[row].dir, m.t * m.t);
+        share = own / (own + lamp);
     }
-    if prev.valid {
-        let y = luminance(scene_unpack_radiance(prev.radiance));
-        shifted = moved(prev, here, shift, eye);
-        let pc = y * shifted.geometry;
-        let pp = y * prev.geometry;
-        let m = reservoir_pairwise(mp, pp, mf, pc, share);
-        c = reservoir_add(c, 1u, m * pc * prev.weight, pc, mp, u);
-    }
-    var chosen = f;
-    if c.chosen == 1u { chosen = shifted; }
-    chosen.weight = reservoir_weight(c);
-    chosen.m = reservoir_m(c, m_cap);
-    chosen.valid = f.valid || prev.valid;
-    return chosen;
+    return PI * hit_radiance(row, share) * scene_way_through(hits[row], surfaces[row]);
 }
 
-// The texel `b + offset`'s spatial neighbour `k` this frame: points of a
-// disc of `gather.reuse.w` texels, turned each frame.
-fn neighbour(i: u32, b: vec2<u32>, k: u32) -> vec2<i32> {
-    let turn = choice(i, 7u);
-    let angle = (f32(k) + turn) * (2.0 * PI / f32(GATHER_NEIGHBOURS));
-    let radius = gather.reuse.w * sqrt((f32(k) + choice(i, k + 1u)) / f32(GATHER_NEIGHBOURS));
-    return vec2<i32>(b) + vec2<i32>(round(vec2<f32>(cos(angle), sin(angle)) * max(radius, 1.0)));
-}
-
-@compute @workgroup_size(8, 8)
-fn gather_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
-    let traced = traced_size();
-    if any(id.xy >= traced) { return; }
-    let i = id.y * traced.x + id.x;
-    let b = vec2<i32>(id.xy);
-    let own = res_unpack(reservoirs[i], gather.eye.xyz);
-    visibility_rays[i] = no_ray();
-    visibility_hits[i] = SceneHit(0.0, 0u, 0u, 0u);
-    if !own.valid { return; }
-    // The receiver as its reservoir keeps it: the targets the weights here
-    // are taken against are the ones its W was (`Res::geometry`).
-    let x = own.receiver;
-    let n = own.normal;
-    let footprint = footprint_at(x);
-    // The domains: this texel's temporal reservoir, then its neighbours'
-    // that are the same surface within the radius, with nothing the depth
-    // buffer shows between their receiver and this one.
-    var domains: array<Res, 5>;
-    var count = 1u;
-    domains[0] = own;
-    if (gather.info.z & GATHER_REUSE) != 0u {
-        let reach = (gather.reuse.w * f32(side()) * 1.41421356 + 1.0) * footprint;
-        let face = face_at(vec2<i32>(traced_pixel(id.xy)));
-        for (var k = 0u; k < GATHER_NEIGHBOURS; k++) {
-            let q = neighbour(i, id.xy, k);
-            if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(traced)) || all(q == b) { continue; }
-            let r = res_unpack(reservoirs[u32(q.y) * traced.x + u32(q.x)], gather.eye.xyz);
-            if !r.valid || r.m <= 0.0 { continue; }
-            if !same_surface(x, n, face, r.receiver, r.normal, footprint, reach) { continue; }
-            if !surface_stops_seen(vec2<i32>(traced_pixel(id.xy)), vec2<i32>(traced_pixel(vec2<u32>(q))), x, n, r.receiver, r.normal) { continue; }
-            domains[count] = r;
-            count += 1u;
-        }
-    }
-    // The frame's combine (`frame_reservoir`) over the domains, the texel's
-    // own temporal reservoir the canonical one, weighted by pairwise MIS over
-    // the targets (luminance times the geometry term; a sample's luminance is
-    // the same at every receiver, so it cancels in each pair). A domain's
-    // target at its own sample is the one its W was taken against
-    // (`Res::geometry`), and this receiver's at a neighbour's sample is taken
-    // once (`moved`) and is both that domain's weight here and the
-    // estimate's target: a neighbour's sample is then worth at most its M
-    // over this texel's times the neighbour's estimate.
-    let others = f32(count - 1u);
-    var total = 0.0;
-    for (var j = 0u; j < count; j++) { total += domains[j].m; }
-    let own_y = sample_point(own);
-    let own_luminance = luminance(scene_unpack_radiance(own.radiance));
-    var c = reservoir_combine();
-    // The canonical sample's weight: a share of each pair's, against that
-    // neighbour's receiver's target at it. A neighbour that does not see the
-    // sample could not have found it, and leaves this texel its whole share:
-    // `hidden` is what the pairs keep of theirs between them, `asked` one of
-    // those neighbours, drawn by what it keeps.
-    var own_m = select(0.0, 1.0, count == 1u);
-    var hidden = 0.0;
-    var asked = 0u;
-    for (var j = 1u; j < count; j++) {
-        let share = reservoir_pair_share(own.m, domains[j].m, others, total);
-        let g = point_geometry(domains[j].receiver, domains[j].normal, own_y);
-        let kept = reservoir_pairwise(own.m / others, own_luminance * own.geometry, domains[j].m, own_luminance * g, share);
-        own_m += kept;
-        let lost = share - kept;
-        hidden += lost;
-        if choice(i, 16u + j) * hidden < lost { asked = j; }
-    }
-    let own_pc = own_luminance * own.geometry;
-    c = reservoir_add(c, 0u, own_m * own_pc * own.weight, own_pc, own.m, choice(i, 11u));
-    for (var k = 1u; k < count; k++) {
-        let r = domains[k];
-        let y = luminance(scene_unpack_radiance(r.radiance));
-        let pc = y * moved(r, own, vec3<f32>(0.0), gather.eye.xyz).geometry;
-        let share = reservoir_pair_share(own.m, r.m, others, total);
-        let m = reservoir_pairwise(r.m, y * r.geometry, own.m / others, pc, share);
-        c = reservoir_add(c, k, m * pc * r.weight, pc, r.m, choice(i, 11u + k));
-    }
-    let chosen = c.chosen;
-    let sum = c.sum;
-    let aim = c.target_here;
-    let r = domains[chosen];
-    let dir = toward(x, r);
-    // The estimate: the radiance times the target's geometry term times W
-    // (the sum over the target), which is the radiance times the sum over
-    // its luminance.
-    let radiance = scene_unpack_radiance(r.radiance);
-    picks[i] = vec4<f32>(radiance * select(0.0, sum / max(luminance(radiance), 1e-30), aim > 0.0), bitcast<f32>(scene_pack_unit(dir)));
-    // A neighbour's sample is assumed visible by the resampling: a
-    // visibility ray from this receiver to it decides (`gather_signal`).
-    // The texel's own temporal reservoir was traced from this surface point
-    // (`gather_temporal`'s rejection), as ReSTIR GI takes it, unless through
-    // glass, whose tint its ray brings.
-    if chosen != 0u || r.glass {
-        let o = x + n * scene_surface_offset(x, footprint);
-        var reach = GI_RAY_REACH;
-        if !r.sky {
-            reach = max(distance(r.sample, o) - 2.0 * scene_surface_offset(r.sample, footprint), 0.0);
-        }
-        // The ray that found the texel's own sample passed coarse volumes.
-        let mask = select(RAY_MASK_ALL, RAY_MASK_SURFACES, chosen == 0u);
-        let cone = scene_cone_in_space(scene_ray_cone(footprint, 0.0, mask), gather.info.w);
-        visibility_rays[i] = SceneRay(o, max(reach, 1e-4), dir, cone);
-        // Mark the origin as a primary-view surface so tracers skip its own
-        // slope steps (`STEPS`) instead of self-occluding spatial reuse rays.
-        visibility_hits[i] = scene_occlusion_ask(0u, SCENE_ORIGIN_SURFACE);
-    } else if asked != 0u && aim > 0.0 {
-        // Its own sample needs no ray from here: the texel's ray asks the
-        // neighbour drawn whether it sees the sample. Where it does not, the
-        // sample takes back what the pairs kept (`gather_signal`), and the
-        // mean is the one visibility in every weight would give, at no ray
-        // more than one a texel (the discarded samples of hidden neighbours
-        // alone left a surface beside an occluder's edge darker than it is).
-        let other = domains[asked];
-        let mark = footprint_at(other.receiver);
-        let o = other.receiver + other.normal * scene_surface_offset(other.receiver, mark);
-        var reach = GI_RAY_REACH;
-        if !own.sky {
-            reach = max(distance(own.sample, o) - 2.0 * scene_surface_offset(own.sample, mark), 0.0);
-        }
-        let cone = scene_cone_in_space(scene_ray_cone(mark, 0.0, RAY_MASK_ALL), gather.info.w);
-        visibility_rays[i] = SceneRay(o, max(reach, 1e-4), toward(o, own), cone);
-        visibility_hits[i] = scene_occlusion_ask(0u, SCENE_ORIGIN_SURFACE);
-        texels[i].w = hidden / own_m;
-    }
+// A draw in [0, 1) of texel `i` this frame, `k` telling its draws apart.
+fn choice(i: u32, k: u32) -> f32 {
+    return f32(frame_hash(frame_hash(i ^ (k * 0x85ebca6bu)) ^ gather.info.y * 0x27d4eb2fu) >> 8u) / 16777216.0;
 }
 
 @compute @workgroup_size(8, 8)
@@ -1366,6 +1274,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
     let b = vec2<i32>(id.xy);
     let t = texels[i];
     let p = vec2<i32>(traced_pixel(id.xy));
+    kept_rays[i] = GatherKept(0.0, 0.0, 0.0, 0u, 0u, 0.0, 0u);
     var input = DenoiseIrradianceInput(vec4<f32>(0.0, 0.0, 0.0, GATHER_NO_HIT), vec4<f32>(0.0, 0.0, 0.0, 1.0));
     let at = position_at(p);
     if at.w == 0.0 || remapped(p) {
@@ -1376,44 +1285,41 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let footprint = footprint_at(at.xyz);
-    // The estimate: the chosen sample's times what its visibility ray lets
-    // through (none where the receiver does not see it: the resampling gave
-    // it its share assuming it did, so its share of the light is none, as
-    // ReSTIR GI discards an occluded reuse; this frame's own sample in its
-    // place measured no better behind an occluder). Where the texel has no sample, or the
-    // visibility rays were answered short, the probes' irradiance at the
-    // traced pixel (a sample of no light would be taken as dark), its
-    // history kept.
-    var e = vec3<f32>(0.0);
-    var dir = vec3<f32>(0.0);
-    var have = false;
-    let tested = visibility_rays[i].t_max > 0.0;
-    if res_unpack(reservoirs[i], gather.eye.xyz).valid && (!tested || gather_answer.z != 0u) {
-        let chosen = picks[i];
-        var through = vec3<f32>(1.0);
-        if tested {
-            through = scene_occlusion_through(visibility_answers[i]);
-            // The ray of a neighbour asked about the texel's own sample: the
-            // share it kept, where it does not see it.
-            if t.w > 0.0 { through = vec3<f32>(1.0 + t.w * (1.0 - max(through.x, max(through.y, through.z)))); }
-        }
-        e = chosen.xyz * through;
-        dir = scene_unpack_unit(bitcast<u32>(chosen.w));
-        have = true;
-    }
     let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0).xyz);
-    if !have {
-        e = PI * gi_irradiance(at.xyz - gi_trace.eye.xyz, n).rgb;
-        dir = n;
+    let ray = rays_in[i];
+    if gather_answer.x == 0u || gather_answer.y == 0u || ray.t_max <= 0.0 {
+        // No light sampled this frame: the probes' irradiance at the traced
+        // pixel (a sample of no light would be taken as dark), the
+        // denoiser's history kept.
+        input = denoise_irradiance_add(input, PI * gi_irradiance(at.xyz - gi_trace.eye.xyz, n).rgb, n);
         input.signal0.w = f32(side()) * footprint;
     } else {
+        // Its ray and its further ones, all drawn alike: their mean.
+        let more = u32(t.z);
+        let share = 1.0 / f32(more + 1u);
+        input = denoise_irradiance_add(input, share * ray_brings(i, n), ray.dir);
+        for (var k = 0u; k < more; k++) {
+            let row = gather.more.x + u32(t.x) + k;
+            input = denoise_irradiance_add(input, share * ray_brings(row, n), rays_in[row].dir);
+        }
+        // What the lamps' rays bring, where its way is free.
+        let lamps = hit_light[i];
+        if lamps.lamps_row != GATHER_NONE {
+            input = denoise_irradiance_add(
+                input,
+                scene_unpack_radiance(lamps.lamps) * scene_occlusion_through(shadow_answers[lamps.lamps_row]),
+                scene_unpack_unit(lamps.lamps_dir),
+            );
+        }
+        let m = met(i);
+        kept_rays[i] = kept_pack(at.xyz, n, ray.dir, m.t, lamps.cache, gather.eye.xyz);
         // The hit distance the denoiser holds a record over: this frame's
         // ray's, no nearer than a block's footprint (what is nearer is the
-        // near field's); the confidence the reused reservoir's re-trace left.
-        input.signal0.w = max(t.x, f32(side()) * footprint);
-        input.signal1.w = saturate(t.z);
+        // near field's); the confidence of the texel that saw this surface
+        // last frame (`gather_validate`).
+        input.signal0.w = max(select(GATHER_NO_HIT, m.t, m.t > 0.0), f32(side()) * footprint);
+        if t.w > 0.0 { input.signal1.w = saturate(texels[u32(t.w) - 1u].y); }
     }
-    input = denoise_irradiance_add(input, e, dir);
     textureStore(signal0, b, input.signal0);
     textureStore(signal1, b, input.signal1);
 }
