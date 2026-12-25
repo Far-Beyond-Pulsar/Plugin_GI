@@ -803,6 +803,60 @@ fn a_light_switched_off_leaves_the_cache_within_a_bound() {
     assert!(frames <= bound, "{frames} frames, bound {bound}");
 }
 
+/// The budgets are a rate: at 165 Hz the lit box's cells settle in the time
+/// they take at 60, to the same light, and a frame of a settled box traces its
+/// share of the rays.
+#[test]
+fn a_faster_frame_has_its_share_of_the_budgets() {
+    let measure = |rate: f32| {
+        let (setup, b) = lit_box_setup(DVec3::new(1000.0, 2.0, -500.0));
+        let mut h = harness(setup, vec![Shape::room(b.lo, b.hi, HALF)])?;
+        h.graph.set_delta_time(1.0 / rate);
+        h.read_cache(
+            [
+                b.queries.clone(),
+                walls(b.lo, b.hi, 0.125, space_of_slot(0)),
+            ]
+            .concat(),
+            true,
+        );
+        let (frames, _) = settle_first(&mut h, "the box's cells settle", b.queries.len());
+        let window = 16;
+        let light: Vec<Vec3> = mean_reads(&mut h, window)[..b.queries.len()]
+            .iter()
+            .map(|(d, i)| *d + *i)
+            .collect();
+        let rays = (0..window)
+            .map(|_| h.frame_stats().get("rays.gi").unwrap_or(0))
+            .sum::<u64>() as f32
+            / window as f32;
+        println!("{rate} Hz: settled in {frames} frames, then {rays} rays a frame");
+        Some((frames as f32 / rate, light, rays))
+    };
+    let (Some(slow), Some(fast)) = (measure(60.0), measure(165.0)) else {
+        return;
+    };
+    // Half again: a cell's turn comes with its hash, whatever the rate.
+    assert!(
+        fast.0 < 1.5 * slow.0,
+        "settled in {} s, {} s at 60 Hz",
+        fast.0,
+        slow.0
+    );
+    let share = fast.2 / slow.2;
+    assert!(
+        (share - 60.0 / 165.0).abs() < 0.05,
+        "a frame traces {share} of a 60 Hz frame's rays"
+    );
+    // The indirect light's own bound (the lit box's test).
+    for (f, s) in fast.1.iter().zip(&slow.1) {
+        assert!(
+            (*f - *s).abs().max_element() < 0.1 * s.max_element(),
+            "{f} at 165 Hz, {s} at 60"
+        );
+    }
+}
+
 /// A furnace: a room 100 m across glowing with radiance 1 and reflecting
 /// nothing, so every update of every cell is exactly pi; reads at four of
 /// its walls.

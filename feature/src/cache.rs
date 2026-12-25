@@ -126,6 +126,12 @@
 //!   the cells in use takes `cells / budget` frames, so its period is the
 //!   longer of the two, from the last frame's cells in use (`cache_begin`).
 //!   The budget is the cap.
+//! - Budget and refresh are a rate, not a count a frame: they are given for
+//!   a frame of [`helio_gi_api::BUDGET_RATE`] (60 Hz), and a faster frame has
+//!   its share ([`helio_gi_api::frame_pace`]): fewer cells lit, its refresh
+//!   as many frames longer, and the ages cells go at as many frames later (the
+//!   probes that read them come round that much later). A cell settles, and a change of light is found,
+//!   in the same time at 60 Hz and at 240, for the same rays a second.
 
 use std::sync::Arc;
 
@@ -201,12 +207,14 @@ pub const DEFAULT_CELL_ANGLE: u32 = 0;
 /// of two above.
 pub const DEFAULT_RAYS: u32 = 1 << 15;
 
-/// Frames between two updates of a probe of GI's finest levels.
+/// Frames of [`helio_gi_api::BUDGET_RATE`] between two updates of a probe of
+/// GI's finest levels.
 pub fn probe_period() -> u32 {
     helio_gi_api::LEVEL_PROBES.div_ceil(helio_gi_api::LEVEL_UPDATES[0] as u32)
 }
 
-/// Frames between two updates of a settled cell at least (module docs):
+/// Frames of [`helio_gi_api::BUDGET_RATE`] between two updates of a settled
+/// cell at least (module docs):
 /// the finest probes' period, so a change of light no reader's frame shows
 /// reaches the probes that read the cell within about one of their own
 /// cycles; longer where the cells in use outnumber that many frames'

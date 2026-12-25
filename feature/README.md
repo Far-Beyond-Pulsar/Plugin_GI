@@ -44,7 +44,8 @@ changes as the world is dug and built.
 - **Updates.** Each frame is the turn of `LEVEL_UPDATES` probes per level
   (680 on the two finest, 340 on the coarser, whose far surroundings change
   slowly and whose rays walk farthest): those that came in first, oldest
-  first, then the others in turn. Those awake update. Each
+  first, then the others in turn (of those a frame faster than 60 Hz has only its
+  share: "Costs"). Those awake update. Each
   update traces 64 rays along a spherical Fibonacci set turned by a random
   rotation each frame. Results blend into the probe with hysteresis (1/n
   for its first updates, then 3% for irradiance and 5% for moments).
@@ -522,6 +523,13 @@ and it logs that it is off. The design and what is open: Helio
 `docs/architecture/rendering.md`, section 6.
 
 ## Costs
+
+The budgets below are a 60 Hz frame's (`helio_gi_api::BUDGET_RATE`). A
+faster frame has its share of them (`frame_pace`): the light settles in the
+same time, for the same rays a second, whatever the rate, so at 165 Hz a
+frame has 36% of the probes in turn and of the cache's cells. A slower
+frame has one frame's, no more. The probes that came into the clipmap wait
+for no share.
 
 2720 probe updates a frame at most (174k probe rays; fewer by three in four
 of the probes no surface reads) and the cache's light by need

@@ -67,11 +67,12 @@
 // cell's clear distances).
 @group(0) @binding(16) var<storage, read> ray_surfaces: array<SceneSurface>;
 
-// Cells lit a frame at most (the ray budget over CACHE_RAYS).
+// Cells lit at most (the ray budget over CACHE_RAYS) in a frame of the rate
+// the budgets are given for: a faster frame has its share (`lit_at_most`).
 override CACHE_CELLS: u32 = 8192u;
-// Frames between two updates of a settled cell at least
+// Frames of that rate between two updates of a settled cell at least
 // (`cache::refresh_period`); a full refresh of the cells in use takes
-// cells / CACHE_CELLS frames, so the period is the longer (PLAN_REFRESH).
+// cells / lit_at_most() frames, so the period is the longer (PLAN_REFRESH).
 override CACHE_REFRESH: u32 = 21u;
 // The frame's statistics.
 override CACHE_STAT_CELLS: u32 = 0u;
@@ -229,16 +230,23 @@ fn life_held(life: CacheLife) -> f32 {
 // whose history wobbles by that does not count as converging again.
 const CACHE_SETTLED: f32 = 0.875;
 
+// Cells this frame lights at most: its share of the budget (`frame_pace`).
+fn lit_at_most() -> u32 {
+    return clamp(u32(ceil(f32(CACHE_CELLS) * frame_gi.pace)), 1u, CACHE_CELLS);
+}
+
 // Whether a cell is settled: lit, no part restarting, its histories held.
 fn life_settled(life: CacheLife) -> bool {
     return life.lit != 0u && (life.counts >> 24u) == 0u && life_held(life) >= CACHE_SETTLED;
 }
 
-// The bin of how long cell `s` went unused. One never lit counts as used
+// The bin of how long cell `s` went unused, in frames of the budgets' rate:
+// its readers come back at a rate, whatever the frame's (`frame_pace`). One never lit counts as used
 // now until it goes by age: evicted before its first light, all it cost would
 // be for nothing.
 fn used_bin(s: u32, life: CacheLife) -> u32 {
-    let bin = age_bin(radiance_cache_frame.origin_z.w - atomicLoad(&radiance_cache_slots[s].used));
+    let age = radiance_cache_frame.origin_z.w - atomicLoad(&radiance_cache_slots[s].used);
+    let bin = age_bin(u32(f32(age) * frame_gi.pace));
     let waits = life.lit == 0u && bin < CACHE_EVICT_BIN && radiance_cache_entries[s].point != RADIANCE_CACHE_UNSEATED;
     return select(bin, 0u, waits);
 }
@@ -289,8 +297,12 @@ fn cache_begin() {
     atomicStore(&cache_plan[PLAN_KEPT_BEFORE], kept);
     atomicStore(&cache_plan[PLAN_NEW], queued);
     // The refresh's period: a full refresh of the cells in use within the
-    // budget, never shorter than the finest probes' period.
-    atomicStore(&cache_plan[PLAN_REFRESH], max(CACHE_REFRESH, (kept + CACHE_CELLS - 1u) / CACHE_CELLS));
+    // budget, never shorter than the finest probes' period. Odd, so a cell's
+    // refreshes come on every one of the four turns its low rays take
+    // (`cell_dir`).
+    let lit = lit_at_most();
+    let refresh = u32(round(f32(CACHE_REFRESH) / frame_gi.pace));
+    atomicStore(&cache_plan[PLAN_REFRESH], max(refresh, (kept + lit - 1u) / lit) | 1u);
     cache_args[0] = (items + 63u) / 64u;
     cache_args[1] = 1u;
     cache_args[2] = 1u;
@@ -336,7 +348,7 @@ fn cache_scan(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invoc
 //
 // Room is what the load leaves, and never more than is lit in a frame. With
 // none left it is what keeps cells long enough to settle: `cells` of them
-// share CACHE_CELLS updates a frame, so letting in a
+// share `lit_at_most()` updates a frame, so letting in a
 // CACHE_HISTORY_MIN-th of the smaller gives each its least history. Over the
 // load every cell is in use (`cache_plan_main`): none is let in.
 //
@@ -347,8 +359,8 @@ fn cache_scan(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invoc
 fn claims_plan(kept: u32, stale: u32) {
     let slots = radiance_cache_frame.origin_z.z;
     let load = slots / 2u;
-    let settling = select(0u, max(min(load, CACHE_CELLS) / CACHE_HISTORY_MIN, 1u), kept <= load);
-    let room = f32(min(max(load - min(kept, load) + stale, settling), CACHE_CELLS));
+    let settling = select(0u, max(min(load, lit_at_most()) / CACHE_HISTORY_MIN, 1u), kept <= load);
+    let room = f32(min(max(load - min(kept, load) + stale, settling), lit_at_most()));
     let away = f32(atomicLoad(&radiance_cache_slots[slots].used)) / 4294967296.0;
     let wanted = f32(max(atomicLoad(&cache_plan[PLAN_NEW]), 1u)) / max(1.0 - away, 1e-4);
     let next = clamp(1.0 - room / max(wanted, 1.0), 0.0, 0.9999);
@@ -387,7 +399,7 @@ fn cache_plan_main() {
     atomicStore(&cache_plan[PLAN_EVICT_SHARE], share);
     // What is lit: whole bins from the most in need down, then a share of
     // the bin the budget ends in; bin 0 never.
-    var left = CACHE_CELLS;
+    var left = lit_at_most();
     var take = 0u;
     for (var b = 31u; b > 0u; b--) {
         let here = atomicLoad(&cache_plan[b]);

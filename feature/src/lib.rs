@@ -83,7 +83,7 @@ pub use reflections::{
 pub use settings::{GiQuality, GiSettings, ReflectionQuality, GI};
 
 pub use helio_gi_api::{
-    eye, Clipmap, GpuFrame, GpuLevel, DEFAULT_FINEST_SPACING, FRAME_BYTES, GI_COMMON_SNIPPET,
+    eye, frame_pace, Clipmap, GpuFrame, GpuLevel, DEFAULT_FINEST_SPACING, FRAME_BYTES, GI_COMMON_SNIPPET,
     GI_FRAME, GI_IRRADIANCE, GI_NEAR_FIELD_VIEW, GI_PROBES, GI_PROBES_VIEW, GI_SAMPLE_SNIPPET,
     LEVELS, LEVEL_PROBES, LEVEL_UPDATES, MAX_RAYS, MAX_UPDATES, PROBES, PROBE_WORDS,
     RADIANCE_CACHE_VIEW, RAYS, SIDE,
@@ -219,6 +219,11 @@ pub(crate) const READY_FRAMES: usize = 4;
 /// 2. the probes that came in, oldest first;
 /// 3. the others in turn.
 ///
+/// Those in turn keep a rate, not a count a frame: a frame faster than
+/// [`helio_gi_api::BUDGET_RATE`] takes its share of them
+/// ([`helio_gi_api::frame_pace`]), what is left of one going to the next. The
+/// probes that came in do not wait for it.
+///
 /// The first never outnumber the level's updates (they were one frame's), so
 /// a probe that came in costs two updates and none is put off its first by
 /// another's second for more than [`READY_FRAMES`] frames: while more come in
@@ -232,6 +237,8 @@ struct Schedule {
     /// a level each.
     firsts: [[Vec<u32>; LEVELS]; READY_FRAMES],
     cursor: [u32; LEVELS],
+    /// The part of a turn each level is owed.
+    owed: [f32; LEVELS],
     frame: u64,
 }
 
@@ -243,6 +250,7 @@ impl Schedule {
             first: vec![0; PROBES as usize],
             firsts: Default::default(),
             cursor: [0; LEVELS],
+            owed: [0.0; LEVELS],
             // Past every probe's `first`.
             frame: READY_FRAMES as u64 + 1,
         }
@@ -254,15 +262,17 @@ impl Schedule {
         }
     }
 
-    /// The next frame's updates, each probe at most once.
-    fn next(&mut self, out: &mut Vec<u32>) {
+    /// The next frame's updates, each probe at most once; `pace` is the
+    /// frame's ([`helio_gi_api::frame_pace`]).
+    fn next(&mut self, pace: f32, out: &mut Vec<u32>) {
         out.clear();
         self.frame += 1;
         let frame = self.frame;
         let ready = frame - READY_FRAMES as u64;
         let slot = (frame % READY_FRAMES as u64) as usize;
         for (level, &updates) in LEVEL_UPDATES.iter().enumerate() {
-            let end = out.len() + updates;
+            let start = out.len();
+            let end = start + updates;
             let firsts = &mut self.firsts[slot][level];
             // One that left and came in again since is a new probe: it waits
             // for its own first update, or that one's return.
@@ -278,6 +288,10 @@ impl Schedule {
                 firsts.push(index);
                 out.push(index);
             }
+            // Those in turn, as many as the frame's share leaves room for.
+            let share = updates as f32 * pace + self.owed[level];
+            self.owed[level] = share.fract();
+            let end = end.min(out.len().max(start + share as usize));
             // One waiting for its first update or its return has a place
             // already.
             for _ in 0..LEVEL_PROBES {
@@ -587,6 +601,8 @@ pub struct GiPass {
     counts: [u32; 2],
     list: Vec<u32>,
     entered: Vec<u32>,
+    /// How much of a frame's budget the last frame had.
+    pace: f32,
     /// Whether the view's pixels sample the lights the probes' rays meet.
     pixels_sampled: PixelsSampled,
 }
@@ -646,6 +662,7 @@ impl GiPass {
             counts: [0; 2],
             list: Vec::with_capacity(MAX_UPDATES as usize),
             entered: Vec::new(),
+            pace: 1.0,
             pixels_sampled: PixelsSampled::default(),
         }
     }
@@ -668,6 +685,7 @@ impl GiPass {
         frame_eye: Vec3,
         space: u32,
         frame: u64,
+        delta_time: f32,
         [sky, ground]: [Vec3; 2],
     ) {
         let state = &mut self.state;
@@ -677,7 +695,8 @@ impl GiPass {
             state.schedule.enter(index);
         }
         state.clipmap = Some(clipmap);
-        state.schedule.next(&mut self.list);
+        self.pace = frame_pace(delta_time);
+        state.schedule.next(self.pace, &mut self.list);
         let turns = self.list.len() as u32;
         let gpu = GpuFrame {
             levels: clipmap.levels(eye),
@@ -687,7 +706,7 @@ impl GiPass {
             turns,
             reset: self.entered.len() as u32,
             pixels_sampled: u32::from(self.pixels_sampled.get()),
-            _pad: 0,
+            pace: self.pace,
         };
         let trace = GpuTrace {
             eye: frame_eye.extend(0.0).to_array(),
@@ -782,12 +801,13 @@ impl GiPass {
 /// budget of its cells a frame and holds up to 64 updates a cell, each
 /// refreshed at least every 21 frames or so; ten seconds at 60 Hz bring a new
 /// view's cells most of the way (the rest still refine, unseen once the view
-/// stops drawing).
+/// stops drawing). Frames of [`helio_gi_api::BUDGET_RATE`]: faster ones have
+/// less to spend each and are more.
 const GI_SETTLING_FRAMES: u32 = 600;
 
 impl RenderPass for GiPass {
     fn settling_frames(&self) -> u32 {
-        GI_SETTLING_FRAMES
+        (GI_SETTLING_FRAMES as f32 / self.pace).ceil() as u32
     }
 
     fn name(&self) -> &'static str {
@@ -823,6 +843,7 @@ impl RenderPass for GiPass {
             frame_eye,
             ctx.camera_data.view_info[3],
             ctx.frame_num,
+            ctx.delta_time,
             [sky, sky * 0.15],
         );
         Ok(())
@@ -1455,7 +1476,7 @@ mod tests {
         s.enter(5);
         s.enter(LEVEL_PROBES + 7);
         let mut out = Vec::new();
-        s.next(&mut out);
+        s.next(1.0, &mut out);
         assert_eq!(out.len(), MAX_UPDATES as usize);
         assert_eq!(out[0], 5);
         assert_eq!(out[1], 0);
@@ -1463,12 +1484,47 @@ mod tests {
         // Every probe of every level comes round.
         let mut seen = vec![false; PROBES as usize];
         for _ in 0..(LEVEL_PROBES as usize).div_ceil(LEVEL_UPDATES[LEVELS - 1]) + 1 {
-            s.next(&mut out);
+            s.next(1.0, &mut out);
             for &i in &out {
                 seen[i as usize] = true;
             }
         }
         assert!(seen.iter().all(|&s| s));
+    }
+
+    /// At any frame rate a level's probes in turn come round in the same
+    /// time, and those that came in are updated as soon as at the slowest.
+    #[test]
+    fn a_faster_frame_updates_its_share() {
+        for rate in [60.0f32, 144.0, 165.0, 240.0] {
+            let pace = frame_pace(1.0 / rate);
+            let mut s = Schedule::new();
+            let mut out = Vec::new();
+            let mut updates = [0usize; LEVELS];
+            for _ in 0..rate as usize {
+                s.next(pace, &mut out);
+                for &i in &out {
+                    updates[(i / LEVEL_PROBES) as usize] += 1;
+                }
+            }
+            for (level, &count) in updates.iter().enumerate() {
+                let second = LEVEL_UPDATES[level] * helio_gi_api::BUDGET_RATE as usize;
+                assert!(
+                    count.abs_diff(second) <= LEVEL_UPDATES[level].div_ceil(100),
+                    "{rate} Hz, level {level}: {count} updates a second, not {second}"
+                );
+            }
+            for probe in 0..LEVEL_UPDATES[0] as u32 {
+                s.enter(probe);
+            }
+            s.next(pace, &mut out);
+            let came_in = out.iter().filter(|&&i| i < LEVEL_PROBES).count();
+            assert_eq!(came_in, LEVEL_UPDATES[0], "{rate} Hz");
+        }
+        // A slow frame has a frame's budget, no more, and so has a host that
+        // tells no time.
+        assert_eq!(frame_pace(1.0 / 20.0), 1.0);
+        assert_eq!(frame_pace(0.0), 1.0);
     }
 
     /// A camera that brings in half as many probes again as a level updates,
@@ -1488,7 +1544,7 @@ mod tests {
                     s.enter(frame * (updates as u32 * 3 / 2) + i);
                 }
             }
-            s.next(&mut out);
+            s.next(1.0, &mut out);
             assert_eq!(
                 out.iter().collect::<std::collections::HashSet<_>>().len(),
                 out.len(),
@@ -1520,13 +1576,13 @@ mod tests {
         let mut s = Schedule::new();
         let mut out = Vec::new();
         s.enter(9);
-        s.next(&mut out);
+        s.next(1.0, &mut out);
         assert_eq!(out[0], 9);
         s.enter(9);
-        s.next(&mut out);
+        s.next(1.0, &mut out);
         assert_eq!(out[0], 9);
         for frame in 2..=READY_FRAMES + 1 {
-            s.next(&mut out);
+            s.next(1.0, &mut out);
             assert_eq!(out.contains(&9), frame == READY_FRAMES + 1, "frame {frame}");
         }
     }

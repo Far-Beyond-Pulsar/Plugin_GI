@@ -62,7 +62,8 @@ struct GiFrame {
     // light holds them (the frame's `PixelsSampled`); 0: nothing else brings
     // an emitter's light to a pixel, so what the probes' rays meet keeps it.
     pixels_sampled: u32,
-    _pad: u32,
+    // How much of a frame's budget this frame has (`frame_pace`), at most 1.
+    pace: f32,
 }
 
 // Probe `index`'s level, and its logical coordinates in its grid.
