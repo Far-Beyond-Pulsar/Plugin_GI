@@ -262,16 +262,16 @@ fn life_doubted(life: CacheLife) -> bool {
 // first): never lit; a part restarts (its light changed); its means look
 // apart (a few more updates say whether it did, and a noisy cell needs a
 // dozen: at its refreshes they took hundreds of frames); its refresh
-// (every PLAN_REFRESH frames, spread over the frames by its slot, settled
+// (every `refresh` frames, PLAN_REFRESH, spread over the frames by its slot, settled
 // or not: a change no reader's frame shows is found, and a cell the
 // converging ones crowd out still takes an update); a cell still
 // converging, by the share of its history it holds (least first); 0: none.
-fn need_bin(s: u32, life: CacheLife) -> u32 {
+fn need_bin(s: u32, life: CacheLife, refresh: u32) -> u32 {
     // A cell never lit, unless it waits for a mark to seat it
     // (`RADIANCE_CACHE_UNSEATED`: its rays have nowhere to start from).
     if life.lit == 0u { return select(NEED_NEW, 0u, radiance_cache_entries[s].point == RADIANCE_CACHE_UNSEATED); }
     if (life.counts >> 24u) != 0u { return NEED_RESTART; }
-    let turn = (radiance_cache_frame.origin_z.w + radiance_cache_mix(s)) % atomicLoad(&cache_plan[PLAN_REFRESH]);
+    let turn = (radiance_cache_frame.origin_z.w + radiance_cache_mix(s)) % refresh;
     if turn == 0u { return NEED_REFRESH; }
     if life_doubted(life) { return NEED_CONVERGING; }
     let held = life_held(life);
@@ -279,9 +279,57 @@ fn need_bin(s: u32, life: CacheLife) -> u32 {
     return NEED_CONVERGING - u32(clamp(held / CACHE_SETTLED * 8.0, 0.0, 7.0));
 }
 
-// The walk's cells: the current half's, then the queue's.
-fn cache_cell(i: u32) -> u32 {
-    let kept = atomicLoad(&cache_plan[PLAN_KEPT_BEFORE]);
+// The plan's words that a walk's threads read, loaded by one thread a
+// workgroup: a naga `atomicLoad` is an `InterlockedOr` on DirectX 12, and one
+// a thread on the same word serialises the walk.
+struct WalkPlan {
+    items: u32,
+    kept_before: u32,
+    refresh: u32,
+    evict: u32,
+    evict_part: u32,
+    evict_share: u32,
+    take: u32,
+    left: u32,
+}
+var<workgroup> w_walk: WalkPlan;
+
+// The scan's words, and with `decided` (constant) those `cache_plan_main`
+// wrote after it.
+fn walk_plan(li: u32, decided: bool) -> WalkPlan {
+    if li == 0u {
+        var plan = WalkPlan();
+        plan.items = atomicLoad(&cache_plan[PLAN_ITEMS]);
+        plan.kept_before = atomicLoad(&cache_plan[PLAN_KEPT_BEFORE]);
+        plan.refresh = atomicLoad(&cache_plan[PLAN_REFRESH]);
+        if decided {
+            plan.evict = atomicLoad(&cache_plan[PLAN_EVICT]);
+            plan.evict_part = atomicLoad(&cache_plan[PLAN_EVICT_PART]);
+            plan.evict_share = atomicLoad(&cache_plan[PLAN_EVICT_SHARE]);
+            plan.take = atomicLoad(&cache_plan[PLAN_TAKE]);
+            plan.left = atomicLoad(&cache_plan[PLAN_LEFT]);
+        }
+        w_walk = plan;
+    }
+    return workgroupUniformLoad(&w_walk);
+}
+
+// The same for the lit cells' passes: how many cells are lit, and their
+// rays' first row.
+var<workgroup> w_lit: vec2<u32>;
+
+fn lit_plan(li: u32) -> vec2<u32> {
+    if li == 0u {
+        w_lit = vec2<u32>(
+            min(atomicLoad(&cache_plan[CACHE_PLAN_CELLS]), CACHE_CELLS),
+            atomicLoad(&cache_plan[CACHE_PLAN_ROW]),
+        );
+    }
+    return workgroupUniformLoad(&w_lit);
+}
+
+// The walk's cells: the current half's (`kept` of them), then the queue's.
+fn cache_cell(i: u32, kept: u32) -> u32 {
     if i < kept { return cache_cells[2u + cache_cells[0] * radiance_cache_frame.origin_z.z + i]; }
     return atomicLoad(&radiance_cache_slots[radiance_cache_frame.origin_z.z + 1u + (i - kept)].state);
 }
@@ -319,15 +367,15 @@ var<workgroup> w_base: array<u32, 3>;
 fn cache_scan(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     atomicStore(&w_bins[li], 0u);
     if li == 0u { atomicStore(&w_count[0], 0u); }
-    workgroupBarrier();
+    let plan = walk_plan(li, false);
     var s = RADIANCE_CACHE_NONE;
-    if id.x < atomicLoad(&cache_plan[PLAN_ITEMS]) { s = cache_cell(id.x); }
+    if id.x < plan.items { s = cache_cell(id.x, plan.kept_before); }
     if s != RADIANCE_CACHE_NONE {
         let used = used_bin(s, cache_life[s]);
         atomicAdd(&w_bins[32u + used], 1u);
         // A cell that goes by age is not lit.
         if used < CACHE_EVICT_BIN {
-            let need = need_bin(s, cache_life[s]);
+            let need = need_bin(s, cache_life[s], plan.refresh);
             atomicAdd(&w_bins[need], 1u);
             if need == 0u || (need == NEED_REFRESH && life_settled(cache_life[s])) { atomicAdd(&w_count[0], 1u); }
         }
@@ -422,27 +470,26 @@ fn cache_plan_main() {
 @compute @workgroup_size(64)
 fn cache_select(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     if li < 3u { atomicStore(&w_count[li], 0u); }
-    workgroupBarrier();
-    let take = atomicLoad(&cache_plan[PLAN_TAKE]);
+    let plan = walk_plan(li, true);
     var s = RADIANCE_CACHE_NONE;
-    if id.x < atomicLoad(&cache_plan[PLAN_ITEMS]) { s = cache_cell(id.x); }
+    if id.x < plan.items { s = cache_cell(id.x, plan.kept_before); }
     // What this cell is: 0 nothing (evicted, or not lit), 1 lit, 2 lit if
     // the budget's share of the bin it ends in reaches it; and whether kept.
     var kind = 0u;
     var keep = false;
     if s != RADIANCE_CACHE_NONE {
         let used = used_bin(s, cache_life[s]);
-        var goes = used >= atomicLoad(&cache_plan[PLAN_EVICT]);
-        if !goes && used == atomicLoad(&cache_plan[PLAN_EVICT_PART]) {
-            goes = atomicAdd(&cache_plan[PLAN_EVICT_TAKEN], 1u) < atomicLoad(&cache_plan[PLAN_EVICT_SHARE]);
+        var goes = used >= plan.evict;
+        if !goes && used == plan.evict_part {
+            goes = atomicAdd(&cache_plan[PLAN_EVICT_TAKEN], 1u) < plan.evict_share;
         }
         if goes {
             atomicStore(&radiance_cache_slots[s].state, 0u);
             cache_life[s] = LIFE_NONE;
         } else {
             keep = true;
-            let bin = need_bin(s, cache_life[s]);
-            if bin > 0u { kind = select(select(0u, 2u, bin == take), 1u, bin > take); }
+            let bin = need_bin(s, cache_life[s], plan.refresh);
+            if bin > 0u { kind = select(select(0u, 2u, bin == plan.take), 1u, bin > plan.take); }
         }
     }
     // The kept cells, in a workgroup's block of the other half.
@@ -459,7 +506,7 @@ fn cache_select(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
         w_base[2] = select(0u, atomicAdd(&cache_plan[PLAN_KEPT], k), k > 0u);
     }
     workgroupBarrier();
-    if kind == 2u && w_base[0] + rank >= atomicLoad(&cache_plan[PLAN_LEFT]) { kind = 0u; }
+    if kind == 2u && w_base[0] + rank >= plan.left { kind = 0u; }
     if keep {
         let other = 1u - cache_cells[0];
         cache_cells[2u + other * radiance_cache_frame.origin_z.z + w_base[2] + at_kept] = s;
@@ -531,10 +578,10 @@ fn cell_dir(slot: u32, k: u32, n: vec3<f32>) -> vec3<f32> {
 }
 
 @compute @workgroup_size(64)
-fn cache_rays(@builtin(global_invocation_id) id: vec3<u32>) {
+fn cache_rays(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let r = id.x;
-    let cells = min(atomicLoad(&cache_plan[CACHE_PLAN_CELLS]), CACHE_CELLS);
-    if r >= cells * CACHE_RAYS { return; }
+    let lit = lit_plan(li);
+    if r >= lit.x * CACHE_RAYS { return; }
     let slot = cache_list[r / CACHE_RAYS];
     let e = radiance_cache_entries[slot];
     let n = radiance_cache_entry_normal(e);
@@ -547,7 +594,7 @@ fn cache_rays(@builtin(global_invocation_id) id: vec3<u32>) {
     // which would key its hits' cells as coarse as itself and mix a
     // surface's parallel layers within them.
     let cone = scene_cone_in_space(scene_ray_cone(0.0, CACHE_SPREAD, RAY_MASK_ALL), space);
-    let row = atomicLoad(&cache_plan[CACHE_PLAN_ROW]) + r;
+    let row = lit.y + r;
     // Off its surface by f32's rounding at the point and by the point's own
     // precision (a 32768th of the cell an axis: up to sqrt(3) / 65536 of the
     // cell from where the hit was), so no ray starts behind it.
@@ -605,11 +652,12 @@ fn fold(p: Part, s: vec3<f32>, history: u32) -> Part {
 }
 
 @compute @workgroup_size(64)
-fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
+fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let i = id.x;
+    let lit = lit_plan(li);
     // Nothing answered (a scene loading): the cells keep what they hold.
     if gi_answered[0] == 0u { return; }
-    if i >= min(atomicLoad(&cache_plan[CACHE_PLAN_CELLS]), CACHE_CELLS) { return; }
+    if i >= lit.x { return; }
     let slot = cache_list[i];
     let e = radiance_cache_entries[slot];
     let life = cache_life[slot];
@@ -634,7 +682,7 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
     let behind = 4.0 * (scene_surface_offset(p0, 0.0) + radiance_cache_size(e.key.tag & 31u) * 2.65e-5);
     var rays = 0u;
     var bounced_rays = 0u;
-    let first_row = atomicLoad(&cache_plan[CACHE_PLAN_ROW]);
+    let first_row = lit.y;
     for (var k = 0u; k < CACHE_RAYS; k++) {
         let r = i * CACHE_RAYS + k;
         let pending = gi_pending[first_row + r];
