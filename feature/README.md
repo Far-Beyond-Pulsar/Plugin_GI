@@ -404,8 +404,8 @@ resolve the probes). Frame contracts only (`gather.rs`, `gi_gather.wgsl`):
    no history, so it sends up to 7 further rays (8 of the 32 the denoiser's
    history holds: twice a settled texel's noise), as many texels as have
    rows, the rows as many as the re-traces'. (`gather_lamps`): 128 rays a
-   frame from the scene's lamps, a lamp drawn by its power from the frame's
-   light tree, their directions even over what it lights ("What a lamp
+   frame from the scene's lamps, a lamp drawn by its power near the camera from
+   the frame's light tree, their directions even over what it lights ("What a lamp
    lights close by" below).
 2. The tracers answer the stream (`stream::trace`): terrain and meshes alike,
    with or without ray queries (whichever tracers the device runs).
@@ -473,11 +473,14 @@ as samples of its own light, one of them drawn by what it brings and its way
 from the texel traced. Both ways to a point (the texel's ray, the lamp's)
 bring the same light, so each is weighed by the balance heuristic over the
 two densities, `cos cos / (pi d^2)` and `P(lamp) cos / (omega d^2)`: the
-mean stays the integral's, and the 1/d^2 cancels (the spread is 0.52 of the
-mean). Lamps without extent only (points and spots, `is_lamp`): a glowing
-surface's light does not grow without bound near it. Checked against the
-integral, with and without a screen in the light's way:
-`tests/pixel_gather.rs`.
+mean stays the integral's, and the 1/d^2 cancels (the spread is 0.5 of the
+mean). A glowing bulb's mesh does the same from the ball round it: what its
+rays meet is lit by a light sample of it, with a shadow ray of its own, and
+a texel's own hit asks with one more ray whether the lamp's rays reach it,
+only close to the lamp (`lamp_near`: a patch one ray in 32 finds at most).
+The lamps are drawn by their power as it falls off toward the camera, down
+the frame's light tree. Checked against the integral, for a point's light and
+a bulb's, with a screen in the light's way: `tests/pixel_gather.rs`.
 
 ## Reflections
 

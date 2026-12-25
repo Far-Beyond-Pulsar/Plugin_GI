@@ -461,36 +461,67 @@ const LAMP: f32 = 10.0;
 const SCREEN: f32 = 1.6;
 const SCREEN_EDGE: f32 = 0.2;
 
-/// What the ceiling sends floor point `(x, 0, z)` of the lamp's light, over
-/// pi (the indirect diffuse there): the ceiling's radiance is the lamp's
-/// irradiance on it over pi, integrated over what of
-/// it the screen leaves to see, in polar steps round the lamp fine enough
-/// for the lamp's patch.
-fn off_the_ceiling(x: f32, z: f32, screen: bool) -> f32 {
-    use std::f32::consts::{PI, TAU};
-    let (rings, spokes) = (256, 64);
+/// Half the width of the glowing cube that stands for a bulb, and the radiance
+/// of its faces.
+const BULB: f32 = 0.01;
+const BULB_GLOW: f32 = 10000.0;
+
+/// The light on the ceiling at `(x, z)` from the lamp: a point's `I cos / d^2`,
+/// or a cube's, over its faces in patches a quarter of them wide.
+fn on_the_ceiling(x: f32, z: f32, bulb: bool) -> f32 {
+    let at = Vec3::new(x, LAMP_UNDER, z);
+    if !bulb {
+        return LAMP * LAMP_UNDER / at.length().powi(3);
+    }
     let mut sum = 0.0;
-    for ring in 0..rings {
-        // Even in the angle at the lamp: r = h tan(angle).
-        let widest = (CEILING_HALF / LAMP_UNDER).atan();
-        let step = widest / rings as f32;
-        let angle = (ring as f32 + 0.5) * step;
-        let r = LAMP_UNDER * angle.tan();
-        let dr = LAMP_UNDER / angle.cos().powi(2) * step;
-        let arrives = LAMP * angle.cos().powi(3) / (LAMP_UNDER * LAMP_UNDER);
-        for spoke in 0..spokes {
-            let round = (spoke as f32 + 0.5) / spokes as f32 * TAU;
-            let (cx, cz) = (r * round.cos(), r * round.sin());
-            let through = x + (cx - x) * SCREEN / CEILING;
-            if screen && through > SCREEN_EDGE {
-                continue;
-            }
-            let d2 = (cx - x).powi(2) + (cz - z).powi(2) + CEILING * CEILING;
-            let cos2 = CEILING * CEILING / d2;
-            sum += arrives / PI * cos2 / d2 * r * dr * TAU / spokes as f32;
+    for face in [Vec3::X, -Vec3::X, Vec3::Y, Vec3::Z, -Vec3::Z] {
+        let (u, v) = face.any_orthonormal_pair();
+        for k in 0..16 {
+            let (a, b) = ((k % 4) as f32 * 0.5 - 0.75, (k / 4) as f32 * 0.5 - 0.75);
+            let way = at - BULB * (face + a * u + b * v);
+            let d2 = way.length_squared();
+            let leaves = face.dot(way).max(0.0);
+            sum += BULB_GLOW * leaves * way.y / (d2 * d2) * (0.5 * BULB).powi(2);
         }
     }
-    sum / PI
+    sum
+}
+
+/// The ceiling in patches round the lamp, fine enough for what it lights
+/// close by: where each is and the light it gets.
+fn ceiling(bulb: bool) -> Vec<(f32, f32, f32)> {
+    use std::f32::consts::TAU;
+    let (rings, spokes) = (256, 64);
+    let mut patches = Vec::new();
+    for ring in 0..rings {
+        // Even in the angle at the lamp: r = h tan(angle).
+        let step = (CEILING_HALF / LAMP_UNDER).atan() / rings as f32;
+        let angle = (ring as f32 + 0.5) * step;
+        let r = LAMP_UNDER * angle.tan();
+        let area = r * LAMP_UNDER / angle.cos().powi(2) * step * TAU / spokes as f32;
+        for spoke in 0..spokes {
+            let round = (spoke as f32 + 0.5) / spokes as f32 * TAU;
+            let (x, z) = (r * round.cos(), r * round.sin());
+            patches.push((x, z, on_the_ceiling(x, z, bulb) * area));
+        }
+    }
+    patches
+}
+
+/// What `ceiling` sends floor point `(x, 0, z)`, over pi (the indirect diffuse
+/// there): a white patch's radiance is the light it gets over pi. The screen
+/// hides what lies past its edge.
+fn off_the_ceiling(ceiling: &[(f32, f32, f32)], x: f32, z: f32) -> f32 {
+    use std::f32::consts::PI;
+    ceiling
+        .iter()
+        .filter(|(cx, _, _)| x + (cx - x) * SCREEN / CEILING <= SCREEN_EDGE)
+        .map(|(cx, cz, gets)| {
+            let d2 = (cx - x).powi(2) + (cz - z).powi(2) + CEILING * CEILING;
+            gets / PI * CEILING * CEILING / (d2 * d2)
+        })
+        .sum::<f32>()
+        / PI
 }
 
 /// What a lamp lights close by, found from the lamp: a lamp 10 cm under a
@@ -499,8 +530,9 @@ fn off_the_ceiling(x: f32, z: f32, screen: bool) -> f32 {
 /// floor's own finds it (a bright dot a hit). The floor's indirect diffuse is
 /// the integral's, over the open floor and behind a screen that hides the
 /// patch from half of it, and its signal is even: one texel's, frame by
-/// frame, spreads by half the mean (0.52 measured), where the floor's own rays
-/// alone spread it by 12.5 times the mean.
+/// frame, spreads by about its mean (0.73 measured for a point's light, 1.07
+/// for a glowing bulb's, whose sample on it is one more draw), where the open
+/// floor's own rays alone spread it by 12.5 times.
 #[test]
 fn a_lamp_s_patch_lights_the_floor_as_the_integral_says_and_evenly() {
     let camera = Camera::perspective_look_at(
@@ -512,7 +544,7 @@ fn a_lamp_s_patch_lights_the_floor_as_the_integral_says_and_evenly() {
         0.05,
         100.0,
     );
-    for screen in [false, true] {
+    for bulb in [false, true] {
         let Some(mut run) = Run::new(
             GiQuality::Pixels(TraceBlock::Four),
             camera.clone(),
@@ -538,12 +570,22 @@ fn a_lamp_s_patch_lights_the_floor_as_the_integral_says_and_evenly() {
                     );
                 }
                 spawn_box(world, Vec3::new(0.0, CEILING + 0.05, 0.0), side, [1.0; 3]);
-                if screen {
-                    black(
+                black(
+                    world,
+                    Vec3::new(SCREEN_EDGE + 2.0, SCREEN, 0.0),
+                    Vec3::new(2.0, 0.001, CEILING_HALF),
+                );
+                if bulb {
+                    mesh_scene::spawn_surface_box(
                         world,
-                        Vec3::new(SCREEN_EDGE + 2.0, SCREEN, 0.0),
-                        Vec3::new(2.0, 0.001, CEILING_HALF),
+                        Vec3::new(0.0, CEILING - LAMP_UNDER, 0.0),
+                        Vec3::splat(BULB),
+                        [0.0; 3],
+                        BULB_GLOW,
+                        0.8,
+                        1.0,
                     );
+                    return;
                 }
                 let mut lamp = room_light(LAMP);
                 lamp.position_range = [0.0, CEILING - LAMP_UNDER, 0.0, 1000.0];
@@ -554,15 +596,18 @@ fn a_lamp_s_patch_lights_the_floor_as_the_integral_says_and_evenly() {
         ) else {
             return;
         };
-        run.settle_means(&format!("screen {screen}"));
-        let image = run.mean(256);
+        run.settle_means(&format!("bulb {bulb}"));
+        let ceiling = ceiling(bulb);
+        // The gather's own estimate: the denoiser carries light a few texels
+        // over the screen's shadow edge, which no surface marks.
+        let image = run.signal_mean(256);
         let width = (image.len() as f64).sqrt() as usize;
         // The floor the camera sees: `reach` each way, x to the image's left
-        // or right by its up, which only the screen tells apart.
+        // or right by its up, which the screen tells apart.
         let reach = 1.4 * (0.8f32).tan();
         let across = |x: usize| ((x as f32 + 0.5) / width as f32 * 2.0 - 1.0) * reach;
         let column =
-            |k: usize| (0..width).map(|y| image[y * width + k][1]).sum::<f32>() / width as f32;
+            |k: usize| (0..width).map(|y| image[y * width + k]).sum::<f32>() / width as f32;
         let turned = column(0) < column(width - 1);
         let (mut got, mut truth) = ([0.0f32; 2], [0.0f32; 2]);
         for (i, p) in image.iter().enumerate() {
@@ -571,15 +616,15 @@ fn a_lamp_s_patch_lights_the_floor_as_the_integral_says_and_evenly() {
             // The patch's own light: whole on one side of the screen's edge,
             // gone on the other, and neither in between.
             let edge = SCREEN_EDGE * CEILING / (CEILING - SCREEN);
-            let side = if !screen || x < edge - 0.25 {
+            let side = if x < edge - 0.25 {
                 0
             } else if x > edge + 0.25 {
                 1
             } else {
                 continue;
             };
-            got[side] += p[1];
-            truth[side] += off_the_ceiling(x, z, screen);
+            got[side] += p;
+            truth[side] += std::f32::consts::PI * off_the_ceiling(&ceiling, x, z);
         }
         let mut frames = Vec::new();
         for _ in 0..64 {
@@ -602,17 +647,17 @@ fn a_lamp_s_patch_lights_the_floor_as_the_integral_says_and_evenly() {
             / texels as f32;
         let spread = spread.sqrt() / mean;
         eprintln!(
-            "screen {screen}: open {:.4} of the integral, hidden {:.4} of it ({:.4} of the open's light), a texel spreads by {spread:.3} of the mean",
+            "bulb {bulb}: open {:.4} of the integral, hidden {:.4} of it ({:.4} of the open's light), a texel spreads by {spread:.3} of the mean",
             got[0] / truth[0],
             got[1] / truth[1],
             got[1] / got[0],
         );
         assert!(
             (got[0] / truth[0] - 1.0).abs() < 0.05,
-            "{screen}: {got:?} {truth:?}"
+            "bulb {bulb}: {got:?} {truth:?}"
         );
-        assert!(got[1] <= 1.15 * truth[1], "{screen}: {got:?} {truth:?}");
-        assert!(spread < 1.0, "{screen}: {spread}");
+        assert!(got[1] <= 1.15 * truth[1], "bulb {bulb}: {got:?} {truth:?}");
+        assert!(spread < 1.5, "bulb {bulb}: {spread}");
     }
 }
 

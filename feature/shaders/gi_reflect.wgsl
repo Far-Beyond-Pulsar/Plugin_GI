@@ -325,7 +325,7 @@ fn reflect_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_i
         if direct.lit {
             let p = oh.point_footprint.xyz;
             let footprint = oh.point_footprint.w;
-            shadow = gi_shadow_ray(p + direct.side * scene_surface_offset(p, footprint), sample, footprint, space);
+            shadow = gi_shadow_ray(p, direct.side, sample, footprint, space);
             asked = scene_occlusion_ask(sample.light, bitcast<u32>(oh.dir_origin.w));
             oh.direct = vec4<f32>(oh.direct.rgb * direct.light, 0.0);
             want = true;

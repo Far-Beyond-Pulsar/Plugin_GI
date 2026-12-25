@@ -94,7 +94,7 @@ pub const OCCLUSION_START: f32 = 0.002;
 /// A kept ray's bytes (`GatherKept`).
 const KEPT_BYTES: u64 = 28;
 /// A texel's hit light's bytes (`GatherHitLight`).
-const HIT_LIGHT_BYTES: u64 = 32;
+const HIT_LIGHT_BYTES: u64 = 40;
 
 /// The stream of the pixels' rays: a traced texel's ray at its index, then
 /// the re-traced ones (one texel in [`RETRACE_PERIOD`]), then the lamps',
@@ -1768,11 +1768,14 @@ impl RenderPass for GiGatherSignalPass {
 
 /// The shadow rays of the pixels' hits' light samples.
 fn shadow_stream(traced: [u32; 2]) -> Stream {
-    // A hit's light sample a row, and a texel's way to what a lamp lights.
+    // A hit's light sample a row, a texel's way to what a lamp lights, and
+    // the way from a lamp to a hit close to it (`lamp_near`: a hit in 32 a
+    // lamp at most, so a quarter of them holds what several lamps round one
+    // place ask for).
     Stream::new(
         "gi_pixels_shadow",
         RayClass::Occlusion,
-        rows(traced) + traced[0] * traced[1],
+        rows(traced) + rows(traced).div_ceil(4) + traced[0] * traced[1],
     )
 }
 
