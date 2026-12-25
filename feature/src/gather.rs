@@ -151,8 +151,8 @@ const GATHER_EMISSION: Contract<Buffer> = column("gi_gather_emission", 8);
 const GATHER_GUIDE: Contract<Buffer> = column("gi_gather_guide", GUIDE_CELL_BYTES);
 /// `GuideCell`'s bytes, the cells the guide holds (`GUIDE_CELLS`) and its rows:
 /// theirs and the scene's (`GUIDE_SCENE`).
-const GUIDE_CELL_BYTES: u64 = 280;
-const GUIDE_CELLS: u32 = 2048;
+const GUIDE_CELL_BYTES: u64 = 276;
+const GUIDE_CELLS: u32 = 8192;
 const GUIDE_CELL_ROWS: u64 = GUIDE_CELLS as u64 + 1;
 /// `GuideTold`'s bytes: what a frame's texels tell a cell.
 const GUIDE_TOLD_BYTES: u64 = 140;

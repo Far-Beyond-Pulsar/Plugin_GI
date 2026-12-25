@@ -524,21 +524,22 @@ The lamps are drawn by their power as it falls off toward the camera, down
 the frame's light tree. Checked against the integral, for a point's light and
 a bulb's, with a screen in the light's way: `tests/pixel_gather.rs`.
 
-**The guide** (`gi_guide.wgsl`). A small place much brighter than the rest
-(the spot the sun leaves on a room's wall, a glowing mesh's near wall) is
-found by one cosine ray in thousands, each as many times too bright: a dot,
-which the denoiser spreads into a disc and keeps. The rays that leave one
-part of a room see much the same places, so between them they find each
-soon. The guide is a hash table of 2048 cells (a cell of the world on one of
-its six sides, half a radian wide from the eye); each keeps up to 8 places:
-where, how wide, and the share of the cell's light it brings, learned from
-the cell's own rays each frame as a mean over 32. A texel sends its ray into
-the cone of one of them with probability `S / (S + 1/2)` (`S` their shares'
-sum as far as they lie before its surface), and by the cosine otherwise, and
-divides by the density of the whole mixture along the ray, whichever drew
-it. So the mean is the integral's whatever the guide holds, wrong or old; a
-place's ray brings at most `S + 1/2` times the mean, and a cosine ray counts
-at most `1 + 2S`, 3 times, what it would alone.
+**The guide** (`gi_guide.wgsl`). A small place much brighter than the rest (the
+spot the sun leaves on a room's wall, a glowing mesh's near wall) is found by
+one cosine ray in thousands, each as many times too bright: a dot, which the
+denoiser spreads into a disc and keeps. The rays that leave one part of a room
+see much the same places, so between them they find each soon. The guide is a
+hash table of 8192 cells (a cell of the world on one of its six sides, a
+sixteenth of a radian wide from the eye and no less than 24 texels, so some
+hundred of them share it at any resolution); each keeps up to 8 places: where,
+how wide, and the share of the cell's light it brings, learned from the cell's
+own rays each frame as a mean over 32. A texel sends its ray into the cone of
+one of them with probability `S / (S + 1/2)` (`S` their shares' sum as far as
+they lie before its surface), and by the cosine otherwise, and divides by the
+density of the whole mixture along the ray, whichever drew it. So the mean is
+the integral's whatever the guide holds, wrong or old; a place's ray brings at
+most `S + 1/2` times the mean, and a cosine ray counts at most `1 + 2S`, 3
+times, what it would alone.
 
 A place is where the rays that find it cross, not where they end
 (`guide_off`): a street through a window lies at many distances, and the mean
@@ -553,51 +554,55 @@ not, being even light. With one ray for each of
 frames 9 to 16 and one under an open sky 86% (53% and 27% with places where rays
 end and no place for the sky).
 
-What a cell finds goes on a *board* too, the cell of the same table four
-times as wide that all sides share: the cells under it try it the next frame,
-and a new cell starts from all it holds. Without it each cell found each
-place for itself, a dot a find, and the cells' edges, which move by a hash
-each frame so none shows, brought new ones all the time. A cell's own places
-serve its rays from the frame after its first (`TexelGuide::own`): in the
-frame another texel makes the cell, this one's ray has already left by the
-board's.
+What a cell finds goes on a *board* too, the cell of the same table and side
+four times as wide: the cells under it try it the next frame, and a new cell
+starts from all it holds. Without it each cell found each place for itself, a
+dot a find, and the cells' edges, which move by a hash each frame so none
+shows, brought new ones all the time. A cell's own places serve its rays from
+the frame after its first (`TexelGuide::own`): in the frame another texel makes
+the cell, this one's ray has already left by the board's.
 
-The first finds of a place come before any cone. What one sample of a texel
-(a ray, or what the lamps' rays bring it) brings over its limit is taken from it
-(`guide_most`, `guide_keeps`). The limit is 4 times what the texel gets: at the
-end of a history of 32 frames an eighth of its light, which no eye finds on a
-wall. What it gets is the mean of its own late frames, the cell's mean counting
-for 8 more, so a wall in the sun beside a dark room raises its own limit in a
-few frames and keeps its light, and one in the shade has a low one.
+The first finds of a place come before any cone. What one sample of a texel (a
+ray, or what the lamps' rays bring it) brings over 4 times what the texel gets
+is taken from it (`guide_keeps`): at the end of a history of 32 frames an
+eighth of its light, which no eye finds on a wall. What it gets (`guide_gets`)
+is the mean of its own late frames, the cell's mean counting for 8 more, so a
+wall in the sun beside a dark room raises its own limit in a few frames and
+keeps its light, and one in the shade has a low one.
 
-Only what is rare is a dot, though. A sunlit street under an awning brings half
-of its light in one ray of twenty, all of them over 4 times the mean: each texel
-finds it within its history. Cut and spread, that light went to the shade
-beside, and the awning was a quarter too dark for a second after each stop, till
-the guide had learned the street. So a cell whose rays go over the limit more
-often than one in 32 raises it (`guide_loosen`: twofold a frame at most, up to 32
-times the mean, over which no 32nd of the rays can be), and lowers it again
-over some 32 frames.
+The light taken is owed to the cell's texels. An account holds it and gives it
+back the next frame, to each texel by what it gets (`guide_given`), as much
+again at most and the rest evenly; what they had is what leaves the account. So
+it is all there, once, and what lies in a screen's shade stays dark. (A running
+mean of what was taken gives a new cell's first finds back three times over: a
+room too bright for a second after each move.) What a texel gets counts what it
+is given back: by what it kept alone, a texel often cut would lower its own
+limit until little but the cut light was left.
 
-The light taken is owed to the cell's texels. An account holds it, and each
-frame gives a part of it back, to each texel in proportion to what it kept
-(`guide_given`; what is over twice that, evenly); what they had is what leaves
-the account. The part is one over the cell's age in frames, down to a 32nd, as
-the denoiser weighs a frame: at a 32nd from the start, a place just seen was 8%
-too dark for some ten frames and too bright once the first finds came back. It
-is no more than the texels' own light doubled can carry, down to a 32nd too. A
-texel's own level, which its limit goes by, counts what it is given back: of
-what it kept alone, a texel often cut would lower its own limit until little
-but the cut light was left. So it is all there, once, and what lies in a
-screen's shade stays dark. (A running mean of what was taken gives a new cell's
-first finds back three times over: a room too bright for a second after each
-move.) A cell that has seen only the dark finds the sun a billion times over
-what it has found so far: what is taken of it is counted in wider steps
-(`GUIDE_TALL`), none so small that the scene's brightest light does not fit
-(`guide_steps`), or it would be cut and lost. Its board's means count as 4096
-rays beside the cell's own, or a cell of few rays (a pillar far down a nave)
-would take one find for its light; the two owe what is taken in the same
-shares.
+Three things decide whether that light is seen where it belongs, all three
+found under Bistro's awning, where half of it comes from the sunlit street in
+one ray of twenty:
+
+- *Soon.* Given back over 32 frames, half of it was still owed when a texel's
+  history was full, and missing on the screen.
+- *Near.* In cells of half a radian the awning's light went to the tables and
+  the ground: 0.8 of its light for a second after each stop, and 1.1 to 1.3 of
+  theirs.
+- *By a mean.* Given back by what each ray had kept, the light was as uneven as
+  the rays.
+
+A cell of few rays would take one find for its light. So its board owes what is
+taken from it with it: all, less as the cell has had more finds
+(`guide_shared`; 64 as bright as the brightest: half). A find in a thousand
+rays goes back over the board's width, four times the cell's, of the same side
+(one for all sides gave the awning's light to the ground under it: 1.5 times
+its own), and the street's within the cell. The board's mean counts as 4096
+rays beside the cell's own, too.
+
+A cell that has seen only the dark finds the sun a billion times over what it
+has found so far: what is taken of it is counted in wider steps (`GUIDE_TALL`),
+none so small that the scene's brightest light does not fit (`guide_steps`), or
+it would be cut and lost.
 
 On the move some places are new to the guide every frame. A texel whose cell has
 nothing to count in yet goes by its board and is counted there
@@ -622,7 +627,7 @@ an atomic read costs 2.4 times a plain one on Vulkan and 3.5 times on DirectX 12
 
 Memory: 408 bytes a cell, 816 KiB, whatever the scene. A frame: up to 8 cones
 a density (a texel's ray, and each lamps' hit it weighs), the atomics of what
-a ray tells its cell, and three passes over the 2048 cells. Checked against the
+a ray tells its cell, and three passes over the 8192 cells. Checked against the
 integral for the sun through a hole 10 cm wide, and for a street and the sky
 through a window: `tests/pixel_gather.rs`.
 
