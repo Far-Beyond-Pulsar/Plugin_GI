@@ -67,8 +67,8 @@
 
 // Cells lit a frame at most (the ray budget over CACHE_RAYS).
 override CACHE_CELLS: u32 = 8192u;
-// Frames between two updates of a settled cell at least
-// (`cache::refresh_period`); a full refresh of the cells in use takes
+// Frames between two updates of a settled cell at least, in light that holds
+// still (`cache::refresh_period`); a full refresh of the cells in use takes
 // cells / CACHE_CELLS frames, so the period is the longer (PLAN_REFRESH).
 override CACHE_REFRESH: u32 = 21u;
 // The frame's statistics.
@@ -116,6 +116,15 @@ const CACHE_LAG_MIDDLE: f32 = 0.61;
 const CACHE_DOUBT: f32 = 0.625;
 const CACHE_FLOOR: f32 = 0.01;
 const CACHE_DETECT: u32 = 8u;
+// The cells' drift (`cache::DRIFT`): the bounced light of the cells together
+// still moves while the mean of their bounced parts' drifts (`bounced_drift`)
+// is over this, or over 1 / sqrt(the cells it is the mean of) where those are
+// fewer: more than their noise.
+const CACHE_DRIFT: f32 = 0.005;
+// The correction that takes the noise out of a drift's denominator
+// (`cache::DRIFT_NOISE`), and a drift's fixed-point one.
+const CACHE_DRIFT_NOISE: f32 = 0.29;
+const CACHE_DRIFT_ONE: f32 = 4096.0;
 // The spread of a cell's ray (`cache::SPREAD`).
 const CACHE_SPREAD: f32 = 0.2216;
 // How much a cell's clear distance grows an update whose ray along that way
@@ -144,6 +153,12 @@ const PLAN_EVICT_SHARE: u32 = 78u;
 const PLAN_EVICT_TAKEN: u32 = 79u;
 // The new cells this frame's marks asked for (`claims_plan`).
 const PLAN_WANTED: u32 = 80u;
+// Kept across frames (`cache::PLAN_FRAME_WORDS` before them are not): the sum
+// of the drifts since the last verdict and how many, and the verdict, whether
+// the bounced light holds still (0 at first: it does not).
+const PLAN_DRIFT: u32 = 81u;
+const PLAN_DRIFT_CELLS: u32 = 82u;
+const PLAN_STILL: u32 = 83u;
 
 // The need bins (`need_bin`).
 const NEED_NEW: u32 = 31u;
@@ -276,6 +291,32 @@ fn cache_cell(i: u32) -> u32 {
     return atomicLoad(&radiance_cache_slots[radiance_cache_frame.origin_z.z + 1u + (i - kept)].state);
 }
 
+// The frames between two updates of each of `kept` cells: a full refresh of
+// them within the budget, never shorter than the finest probes' period. While
+// their bounced light still moves (a level just loaded, a lamp switched on in
+// a closed room: each cell waits for those its rays read, and one mean of
+// CACHE_BOUNCED updates 21 frames apart takes 336 frames), a refresh within
+// half the budget: the other half is left to the cells that converge.
+//
+// Judges the drift on the way: `CACHE_DRIFT` of the mean, or what so few
+// cells' noise could be, and it moves; that few of enough cells, and it holds
+// still. Either starts the count again.
+fn refresh_period(kept: u32) -> u32 {
+    let count = atomicLoad(&cache_plan[PLAN_DRIFT_CELLS]);
+    if count > 0u {
+        let mean = f32(bitcast<i32>(atomicLoad(&cache_plan[PLAN_DRIFT]))) / CACHE_DRIFT_ONE / f32(count);
+        let noise = 1.0 / sqrt(f32(count));
+        let moves = abs(mean) > max(CACHE_DRIFT, noise);
+        if moves || noise <= CACHE_DRIFT {
+            atomicStore(&cache_plan[PLAN_STILL], select(1u, 0u, moves));
+            atomicStore(&cache_plan[PLAN_DRIFT], 0u);
+            atomicStore(&cache_plan[PLAN_DRIFT_CELLS], 0u);
+        }
+    }
+    if atomicLoad(&cache_plan[PLAN_STILL]) == 0u { return max((2u * kept + CACHE_CELLS - 1u) / CACHE_CELLS, 1u); }
+    return max(CACHE_REFRESH, (kept + CACHE_CELLS - 1u) / CACHE_CELLS);
+}
+
 @compute @workgroup_size(1)
 fn cache_begin() {
     let slots = radiance_cache_frame.origin_z.z;
@@ -285,9 +326,7 @@ fn cache_begin() {
     atomicStore(&cache_plan[PLAN_ITEMS], items);
     atomicStore(&cache_plan[PLAN_KEPT_BEFORE], kept);
     atomicStore(&cache_plan[PLAN_NEW], queued);
-    // The refresh's period: a full refresh of the cells in use within the
-    // budget, never shorter than the finest probes' period.
-    atomicStore(&cache_plan[PLAN_REFRESH], max(CACHE_REFRESH, (kept + CACHE_CELLS - 1u) / CACHE_CELLS));
+    atomicStore(&cache_plan[PLAN_REFRESH], refresh_period(kept));
     cache_args[0] = (items + 63u) / 64u;
     cache_args[1] = 1u;
     cache_args[2] = 1u;
@@ -589,12 +628,37 @@ fn fold(p: Part, s: vec3<f32>, history: u32) -> Part {
     return Part(p.v + (s - p.v) / f32(n), n, test, moved);
 }
 
+// Which way a bounced part whose history is full moves, a share of its light:
+// its fast mean less its slow one. Both are means of the same updates, so over
+// the cells of a room that holds still they sum to nothing, however noisy a
+// cell is. The share is of the slow mean less CACHE_DRIFT_NOISE of the
+// difference, whose noise is not the difference's own.
+fn bounced_drift(t: vec4<f32>) -> f32 {
+    let moved = t.x - t.y;
+    let level = t.y - CACHE_DRIFT_NOISE * moved;
+    return select(0.0, clamp(moved / level, -1.0, 1.0), level > 0.0);
+}
+
+// A workgroup's drifts, added to the plan's once a workgroup.
+var<workgroup> w_drift: atomic<i32>;
+var<workgroup> w_drifting: atomic<u32>;
+
 @compute @workgroup_size(64)
-fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
+fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    if li == 0u { atomicStore(&w_drift, 0); atomicStore(&w_drifting, 0u); }
+    workgroupBarrier();
     // Nothing answered (a scene loading): the cells keep what they hold.
-    if gi_answered[0] == 0u { return; }
-    if i >= min(atomicLoad(&cache_plan[CACHE_PLAN_CELLS]), CACHE_CELLS) { return; }
+    if gi_answered[0] != 0u && id.x < min(atomicLoad(&cache_plan[CACHE_PLAN_CELLS]), CACHE_CELLS) { fold_cell(id.x); }
+    workgroupBarrier();
+    if li != 0u { return; }
+    let cells = atomicLoad(&w_drifting);
+    if cells == 0u { return; }
+    atomicAdd(&cache_plan[PLAN_DRIFT], bitcast<u32>(atomicLoad(&w_drift)));
+    atomicAdd(&cache_plan[PLAN_DRIFT_CELLS], cells);
+}
+
+// Folds the rays of the frame's lit cell `i` into it.
+fn fold_cell(i: u32) {
     let slot = cache_list[i];
     let e = radiance_cache_entries[slot];
     let life = cache_life[slot];
@@ -715,7 +779,13 @@ fn cache_fold(@builtin(global_invocation_id) id: vec3<u32>) {
     // changed) or with its own change test (those cells still converging:
     // a part whose level moves is not settled).
     var bp = Part(vec3<f32>(e.bounced[0], e.bounced[1], e.bounced[2]), select((counts >> 16u) & 0xffu, 0u, restart), life_test(life.bounced, 1.0), ((counts >> 26u) & 1u) != 0u);
-    if bounced_rays > 0u { bp = fold(bp, bounced, CACHE_BOUNCED); }
+    if bounced_rays > 0u {
+        bp = fold(bp, bounced, CACHE_BOUNCED);
+        if bp.n == CACHE_BOUNCED && !bp.restart {
+            atomicAdd(&w_drift, i32(round(bounced_drift(bp.test) * CACHE_DRIFT_ONE)));
+            atomicAdd(&w_drifting, 1u);
+        }
+    }
     let nb = bp.n;
     let b = bp.v;
     // The clear distances. A way explored this update takes the nearer of

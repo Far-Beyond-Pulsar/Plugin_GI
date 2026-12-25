@@ -338,9 +338,10 @@ and marked by the readers whose hits make the working set. GI publishes it
   (a working set larger than the slots holds its most hit cells); lit by need, `rays / 4` cells at most: never lit, a part
   restarting, the refresh (each cell once in `max(21, cells / (rays / 4))`
   frames: the finest probes' period, longer where the cells in use
-  outnumber that many frames' budget), then those still
-  converging, the least of their history first. A settled static scene
-  spends the refresh alone. 4 rays a lit cell, cosine-distributed about its
+  outnumber that many frames' budget; while the cells' bounced light together
+  still moves, `cache_fold`'s drift, as fast as half the budget goes), then
+  those still converging, the least of their history first. A settled static
+  scene spends the refresh alone. 4 rays a lit cell, cosine-distributed about its
   normal in a 2x2 set of jittered strata, from no width spreading by
   `sqrt(2 pi / 128)`.
 - **Their light** (`GiLightPass`, `GiShadowPass`): a hit's emission (the

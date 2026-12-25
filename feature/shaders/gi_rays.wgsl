@@ -28,7 +28,7 @@ const GI_ROW_WAITING: u32 = 0x40000000u;
 // words) holds in CACHE_PLAN_CELLS the cells listed this frame
 // (`cache_list`), of which the pipelines' CACHE_CELLS are lit.
 const CACHE_RAYS: u32 = 4u;
-const CACHE_PLAN_WORDS: u32 = 81u;
+const CACHE_PLAN_WORDS: u32 = 84u;
 const CACHE_PLAN_CELLS: u32 = 68u;
 
 // The frame's rays (`GiTrace`, `helio-pass-gi`): the eye in the frame's space
