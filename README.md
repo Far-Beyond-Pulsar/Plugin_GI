@@ -1,6 +1,8 @@
 # Plugin_GI
 
-World-space diffuse GI: the probe clipmap, traced through the frame's ray streams, and its settings.
+Indirect light: diffuse light from rays at the pixels (the default) or from a world-space probe clipmap, traced reflections, and the radiance cache every ray's hit is lit from; all traced through the frame's ray streams.
+
+`feature/README.md` describes how each part works and what it costs.
 
 `pulsar.gi` ("Global Illumination") is a plugin of
 [Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native), the engine and editor that renders with
@@ -22,7 +24,7 @@ draw phases and api crates.
 | `helio-gi-api` | `api/` | The GI plugin's public contract: the probe clipmap's layout, the probes and irradiance it publishes, and the WGSL that reads them. |
 | `gi_plugin` | `./` (`src/`) | The plugin's root crate: the one place it registers everything it contributes (`src/runtime.rs`: the feature set, its configuration from the project's GI settings, and the settings group). GI has no SceneDB component and no editor UI, so it has no component or editor crate. |
 | `gi-examples` | `examples/` | The GI plugin's standalone hosts on Helio: the indoor cathedral lit by the probes |
-| `helio-pass-gi` | `feature/` | Helio world-space diffuse global illumination: a probe clipmap and the frame's radiance cache (the publisher of `rays::radiance_cache`), traced through the frame's ray streams |
+| `helio-pass-gi` | `feature/` | Helio passes: the probe clipmap, the pixels' gather (ReSTIR GI), traced reflections and the frame's radiance cache (the publisher of `rays::radiance_cache`), traced through the frame's ray streams. Without ray queries it builds nothing |
 
 - **Root crate** `gi_plugin`: the only crate that registers anything (the
   Helio feature and its settings group; GI registers nothing for the
