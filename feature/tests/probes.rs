@@ -270,6 +270,45 @@ fn probes_no_surface_reads_sleep_until_one_does() {
     assert!(woken > 10 && opened == buried);
 }
 
+/// Over open ground most of the turns of a walk go to probes no surface reads,
+/// and they are slept through as they are where the camera stands: a probe
+/// falls asleep long before the walk leaves it behind.
+#[test]
+fn probes_no_surface_reads_sleep_under_a_walking_camera() {
+    const RATE: f32 = 60.0;
+    // The share of the turns slept through over the last of `seconds` at
+    // `speed` m/s.
+    let slept = |speed: f32, seconds: usize| {
+        let setup = Setup {
+            sky: 1.0,
+            ..Default::default()
+        };
+        let mut h = harness(setup, vec![Shape::ground(0.0, HALF)])?;
+        h.frames(1);
+        let mut slept = 0;
+        for frame in 0..seconds * RATE as usize {
+            h.move_eye(Vec3::X * speed / RATE);
+            if frame < (seconds - 1) * RATE as usize {
+                h.frames(1);
+            } else {
+                slept += h.frame_stats().get("gi.probes.asleep").unwrap_or(0);
+            }
+        }
+        let share = slept as f32 / (RATE * MAX_UPDATES as f32);
+        println!("{speed} m/s: {share:.3} of the turns slept through");
+        Some(share)
+    };
+    // Six seconds: the finest level's 12 m are left behind twice over.
+    let (Some(still), Some(running)) = (slept(0.0, 6), slept(5.0, 6)) else {
+        return;
+    };
+    assert!(still > 0.5, "{still} of the turns slept through standing");
+    assert!(
+        running > 0.7 * still,
+        "{running} of the turns slept through at 5 m/s, {still} standing"
+    );
+}
+
 /// A sky of radiance 1 over black ground: a probe over it sees the sky above
 /// and nothing below (irradiance / pi 1 facing up, half of it sideways, none
 /// facing down: L1 harmonics give a hemisphere's step exactly facing along

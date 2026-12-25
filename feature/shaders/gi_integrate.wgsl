@@ -37,6 +37,7 @@ var<workgroup> w_t: array<f32, 64>;
 var<workgroup> w_inside: atomic<u32>;
 var<workgroup> w_hits: atomic<u32>;
 var<workgroup> w_waiting: atomic<u32>;
+// Bit 0: a ray met something within a reader's reach; bit 1: within twice it.
 var<workgroup> w_near: atomic<u32>;
 var<workgroup> w_hold: u32;
 var<workgroup> w_answered: u32;
@@ -69,7 +70,10 @@ fn gi_integrate(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     } else if pending.t < 0.0 {
         atomicAdd(&w_inside, 1u);
     }
-    if pending.t != 0.0 && abs(pending.t) < GI_NEAR_SPACINGS * spacing { atomicOr(&w_near, 1u); }
+    if pending.t != 0.0 {
+        let reach = GI_NEAR_SPACINGS * spacing;
+        atomicOr(&w_near, select(0u, 1u, abs(pending.t) < reach) | select(0u, 2u, abs(pending.t) < 2.0 * reach));
+    }
     let at = index * GI_PROBE_WORDS;
     let state = gi_probes[at + GI_STATE_WORD];
     let away = (state >> GI_AWAY_SHIFT) & GI_AWAY_MASK;
@@ -161,9 +165,11 @@ fn gi_integrate(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     // probe that falls asleep takes its place among the turns by its index,
     // so each turn of the schedule wakes as many.
     var next = 0u;
-    if inside || atomicLoad(&w_near) == 0u {
-        next = select(away + 1u, GI_AWAY_UPDATES, asleep);
-        if away + 1u == GI_AWAY_UPDATES { next += frame_hash(index) % GI_ASLEEP_TURNS; }
+    let near = atomicLoad(&w_near);
+    if inside || (near & 1u) == 0u {
+        let sure = near == 0u || atomicLoad(&w_inside) == GI_RAYS;
+        next = min(away + select(1u, GI_AWAY_SURE, sure), GI_AWAY_UPDATES);
+        if !asleep && next == GI_AWAY_UPDATES { next += frame_hash(index) % GI_ASLEEP_TURNS; }
     }
     gi_probes[at + GI_STATE_WORD] = (min(updates + 1u, 255u) << 8u) | (next << GI_AWAY_SHIFT) | select(GI_ACTIVE, 0u, inside);
 }

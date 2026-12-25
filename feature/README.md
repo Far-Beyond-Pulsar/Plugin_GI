@@ -53,7 +53,9 @@ changes as the world is dug and built.
   where no surface reads it. A probe that 8 updates in a row find inside a
   solid, or with nothing within 1.94 spacings (the farthest a surface reads a
   probe from), falls asleep and takes one turn in 4 (`GI_AWAY_*`; RTXGI's
-  probe classification, decided on the GPU). It goes on updating because
+  probe classification, decided on the GPU). Two updates are enough where
+  they leave no doubt (every ray inside, or nothing within twice that far),
+  so the probes a moving camera brings in sleep too. It goes on updating because
   something may be built beside it (it wakes at its first update that finds
   it), and because what floats in the air (particles, fog, smoke) reads it. Its
   hysteresis stands for the turns it slept through, so its light follows a

@@ -32,10 +32,15 @@ const GI_NEAR_SPACINGS: f32 = 1.94;
 // there it is asleep, and the count is its place in the GI_ASLEEP_TURNS turns
 // of the schedule it takes one update in (`gi_select`). 8 updates are 512 directions: a surface that shows a
 // 512th of the sphere (a third of a spacing wide at the farthest a reader
-// is) is met once on average, and one missed still updates, later.
+// is) is met once on average, and one missed still updates, later. An update
+// that leaves no doubt counts for GI_AWAY_SURE of them: every ray inside, or
+// nothing within twice GI_NEAR_SPACINGS (a wall within GI_NEAR_SPACINGS
+// would fill a 60 degree cone of that, a quarter of the rays), so a probe a
+// walking camera brings in sleeps on its second turn, not as it leaves.
 const GI_AWAY_SHIFT: u32 = 2u;
 const GI_AWAY_MASK: u32 = 15u;
 const GI_AWAY_UPDATES: u32 = 8u;
+const GI_AWAY_SURE: u32 = 4u;
 const GI_ASLEEP_TURNS: u32 = 4u;
 
 struct GiLevel {

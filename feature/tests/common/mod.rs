@@ -1254,6 +1254,13 @@ impl Harness {
         self.scene.camera_data.position_near = [e.x, e.y, e.z, 0.1];
     }
 
+    /// Moves the eye by `by` metres.
+    pub fn move_eye(&mut self, by: Vec3) {
+        self.setup.eye += by;
+        let e = self.setup.eye;
+        self.scene.camera_data.position_near = [e.x, e.y, e.z, 0.1];
+    }
+
     /// Replaces the light rows (as many as before) from the next frame.
     pub fn set_lights(&mut self, lights: &[helio_light_api::GpuLight]) {
         let handles = vec![(
