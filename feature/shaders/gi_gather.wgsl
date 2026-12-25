@@ -793,7 +793,11 @@ fn texel_guide(i: u32, x: vec3<f32>, n: vec3<f32>) -> TexelGuide {
     let at = guide_cell_at(x, n, distance(x, gather.eye.xyz), gather.info.w, i ^ frame_hash(gather.info.y ^ 0x632be5abu));
     let cell = guide_find(at.key);
     if cell != GUIDE_NONE && guide[cell].frames > 0u { return TexelGuide(cell, true, at, guide_of(cell, at.middle, x, n)); }
-    return TexelGuide(cell, false, at, guide_of(guide_find(at.board), at.board_middle, x, n));
+    // (What the board gives back is its cells' to give: they account for it.)
+    var board = guide_of(guide_find(at.board), at.board_middle, x, n);
+    board.by_own = vec3<f32>(0.0);
+    board.alike = vec3<f32>(0.0);
+    return TexelGuide(cell, false, at, board);
 }
 
 // Texel `i`'s ray in frame `frame`'s direction (its traced pixel's surface
@@ -1499,7 +1503,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
             let brings = ray_brings(row, own.guide, n);
             let y = luminance(brings);
             let keeps = guide_keeps(cell, most, y);
-            guide_tell(cell, own.at, own.guide, own.own, dir, y, brings * (1.0 - keeps), row, vec2<f32>(choice(i, 80u + 2u * k), choice(i, 81u + 2u * k)), gather.info.y);
+            guide_tell(cell, own.at, own.guide, own.own, dir, y, brings * (1.0 - keeps), share, k == 0u, row, vec2<f32>(choice(i, 80u + 2u * k), choice(i, 81u + 2u * k)), gather.info.y);
             input = denoise_irradiance_add(input, share * guide_given(own.guide, keeps * brings), dir);
             got += share * keeps * y;
         }
@@ -1513,8 +1517,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
             let dir = scene_unpack_unit(lamps.lamps_dir);
             let y = luminance(brings);
             let keeps = guide_keeps(cell, most, y);
-            guide_tell_beside(cell, y, choice(i, 78u));
-            guide_tell_over(cell, brings * (1.0 - keeps), choice(i, 79u));
+            guide_tell_beside(cell, y, brings * (1.0 - keeps), choice(i, 78u));
             input = denoise_irradiance_add(input, guide_given(own.guide, keeps * brings), dir);
             got += keeps * y;
         }

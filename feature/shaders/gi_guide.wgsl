@@ -26,9 +26,9 @@
 // The first finds of a place are still many times too bright. What one sample
 // brings over GUIDE_MOST times what its texel gets (`guide_most`: by its own
 // late frames, so a surface brighter than those round it keeps its light) is
-// taken from it and given to the cell's texels, as a mean over the frames
-// (`rest`), each in proportion to what it kept: no light is lost, none is a
-// dot, and what lies in the shade stays there.
+// taken from it and owed to the cell's texels, which have it back over the next
+// GUIDE_FRAMES frames or so, each in proportion to what it kept: no light is
+// lost or paid twice, none is a dot, and what lies in the shade stays there.
 //
 // What the cells hold and what a frame tells them are two buffers: every texel
 // reads the first and none of it is atomic, or a thousand texels would queue for
@@ -73,18 +73,20 @@ const GUIDE_REACH_MOST: f32 = 0.7;
 // A place whose finds are even over its cone reaches past it: its reach is
 // this much more than theirs.
 const GUIDE_MARGIN: f32 = 1.25;
-// The fixed point the frame's sums are in, over the cell's brightest find.
-const GUIDE_UNIT: f32 = 65536.0;
-// A board's, whose sums are of up to four million rays.
-const GUIDE_BOARD_UNIT: f32 = 1024.0;
+// The fixed point the frame's sums are in, over the cell's brightest find of
+// late (each term rounded by a draw, so the sums are right in the mean).
+const GUIDE_UNIT: f32 = 1024.0;
+// The parts of a ray a board counts in.
+const GUIDE_BOARD_RAY: f32 = 256.0;
 // The most one sample brings, over what its texel gets in the mean: at the end
 // of a full history (GUIDE_FRAMES) an eighth of its light.
 const GUIDE_MOST: f32 = 4.0;
 // The frames the cell's mean counts for beside a texel's own.
 const GUIDE_OWN: f32 = 8.0;
-// The most one ray adds to a frame's sums, in the frame's unit: the brightest
-// of late says little of a first find, and 64 such rays still fit.
-const GUIDE_TALL: f32 = 1024.0;
+// The most one sample adds to a frame's sums, in the frame's unit (128 such
+// fit). A cell that has long found nothing bright finds the sun a million times
+// over its unit: what is taken of it is told in steps this many times as wide.
+const GUIDE_TALL: f32 = 32768.0;
 // The rays a cell's board's means count for beside its own: a cell of few rays
 // would take one find of a thousand times its mean for its light.
 const GUIDE_PRIOR: f32 = 4096.0;
@@ -104,7 +106,7 @@ struct GuidePlace {
 }
 
 // (A board is one too: its places' `held` is the frame each was found in, and
-// its sums are its cells', in GUIDE_BOARD_UNIT.)
+// its sums are its cells', in GUIDE_UNIT.)
 struct GuideCell {
     // Its key's hash (0: free).
     key: u32,
@@ -112,12 +114,17 @@ struct GuideCell {
     // it has learned from (at most GUIDE_FRAMES).
     unit: f32,
     frames: u32,
-    // The mean a ray's texel gets, what was taken from each in the mean, and the
-    // rays the two are the means of (a frame's 1 / GUIDE_FRAMES less each
-    // frame).
+    // What a ray's texel gets and what it keeps of that, in the mean, the rays
+    // the two are the means of (a frame's 1 / GUIDE_FRAMES less each frame),
+    // and the rays of a frame in the mean.
     mean: f32,
-    rest: array<f32, 3>,
+    kept: f32,
     held: f32,
+    rate: f32,
+    // The light taken and not given back yet, and what of it a texel has back
+    // this frame.
+    owed: array<f32, 3>,
+    rest: array<f32, 3>,
     // What the cell's texels go by, with the board's (GUIDE_PRIOR): the mean,
     // and of what was taken the part that goes back over a texel's own light,
     // by a unit of its luminance, and the part all get alike.
@@ -135,7 +142,7 @@ struct GuideTold {
     key: atomic<u32>,
     used: atomic<u32>,
     board: atomic<u32>,
-    // How many rays, the most one brought (f32 bits; told where it is over
+    // How many texels, the most one ray brought (f32 bits; told where it is over
     // what the cell's unit falls to by itself), the light of all of them
     // (GUIDE_UNIT) and of those that met no place, and one such ray, drawn by
     // what it brought.
@@ -144,9 +151,11 @@ struct GuideTold {
     light: atomic<u32>,
     bright: atomic<u32>,
     find: atomic<u32>,
-    // What was taken from rays for bringing too much, and what the includer's
-    // other samples brought (`guide_tell_beside`).
+    // What was taken from rays for bringing too much (the part of a ray's over
+    // GUIDE_TALL units in `tall`, whose steps are GUIDE_TALL times as wide),
+    // and what the includer's other samples brought (`guide_tell_beside`).
     over: array<atomic<u32>, 3>,
+    tall: array<atomic<u32>, 3>,
     beside: atomic<u32>,
     // Its middle (f32 bits; the frame's space).
     middle: array<atomic<u32>, 3>,
@@ -378,41 +387,51 @@ fn guide_tell_most(cell: u32, brings: f32) {
     if brings > guide_unit_left(cell) { atomicMax(&guide_told[cell].most, bitcast<u32>(brings)); }
 }
 
-// Light taken from a ray (`guide_keeps`), told to cell `cell`; `u` a draw.
-fn guide_tell_over(cell: u32, over: vec3<f32>, u: f32) {
-    if all(over <= vec3<f32>(0.0)) { return; }
-    let unit = guide[cell].unit;
-    for (var k = 0u; k < 3u; k++) { atomicAdd(&guide_told[cell].over[k], u32(min(over[k] / unit, GUIDE_TALL) * GUIDE_UNIT + u)); }
+// Light `over`, taken from the light `brings` (its luminance) of a sample or of
+// a cell's (`guide_keeps`), told to cell `cell` of unit `unit`; `u` a draw. And
+// what of `brings` is left to tell, in units: `over`'s part past GUIDE_TALL
+// is told here.
+fn guide_tell_over(cell: u32, unit: f32, brings: f32, over: vec3<f32>, u: f32) -> f32 {
+    let taken = luminance(over);
+    if taken <= 0.0 { return min(brings / unit, GUIDE_TALL); }
+    let past = clamp(brings - GUIDE_TALL * unit, 0.0, taken);
+    let tall = over * (past / taken);
+    for (var k = 0u; k < 3u; k++) {
+        if past < taken { atomicAdd(&guide_told[cell].over[k], u32(min((over[k] - tall[k]) / unit, GUIDE_TALL) * GUIDE_UNIT + u)); }
+        if past > 0.0 { atomicAdd(&guide_told[cell].tall[k], u32(min(tall[k] / (GUIDE_TALL * unit), GUIDE_TALL) * GUIDE_UNIT + u)); }
+    }
+    return min((brings - past) / unit, GUIDE_TALL);
 }
 
-// What a texel of cell `cell` got beside its rays (`brings`, a luminance; the
-// lamps' rays' part of the light): the cell's mean holds it, by which a ray
-// brings too much, though no place is found by it. `u`: a draw.
-fn guide_tell_beside(cell: u32, brings: f32, u: f32) {
+// What a texel of cell `cell` got beside its rays (`brings`, a luminance, of
+// which `over` was taken; the lamps' rays' part of the light): the cell's mean
+// holds it, by which a ray brings too much, though no place is found by it.
+// `u`: a draw.
+fn guide_tell_beside(cell: u32, brings: f32, over: vec3<f32>, u: f32) {
     if cell == GUIDE_NONE || !(brings > 0.0) || brings > 3e38 { return; }
     guide_tell_most(cell, brings);
     let unit = guide[cell].unit;
-    if unit > 0.0 { atomicAdd(&guide_told[cell].beside, u32(min(brings / unit, GUIDE_TALL) * GUIDE_UNIT + u)); }
+    if unit > 0.0 { atomicAdd(&guide_told[cell].beside, u32(guide_tell_over(cell, unit, brings, over, u) * GUIDE_UNIT + u)); }
 }
 
 // What a ray of row `row` along `dir` brought (`brings`, a luminance; `over`,
-// the light taken from it), told to cell `cell`, the one `at` names; `g`, the guide it was sent by, `own` whether
-// that was the cell's (its board's otherwise); `u`: two draws; `frame`: this
-// one.
-fn guide_tell(cell: u32, at: GuideAt, g: Guide, own: bool, dir: vec3<f32>, brings: f32, over: vec3<f32>, row: u32, u: vec2<f32>, frame: u32) {
+// the light taken from it), one of a texel's that is `part` of its light
+// (`first`: the first of them, which counts the texel), told to cell `cell`, the
+// one `at` names; `g`, the guide it was sent by, `own` whether that was the
+// cell's (its board's otherwise); `u`: two draws; `frame`: this one.
+fn guide_tell(cell: u32, at: GuideAt, g: Guide, own: bool, dir: vec3<f32>, brings: f32, over: vec3<f32>, part: f32, first: bool, row: u32, u: vec2<f32>, frame: u32) {
     if cell == GUIDE_NONE || !(brings >= 0.0) || brings > 3e38 { return; }
     guide_tell_most(cell, brings);
-    if atomicAdd(&guide_told[cell].rays, 1u) == 0u {
+    if first && atomicAdd(&guide_told[cell].rays, 1u) == 0u {
         atomicStore(&guide_told[cell].used, frame);
         guide_set_middle(cell, at.middle);
         atomicStore(&guide_told[cell].board, at.board);
     }
     let unit = guide[cell].unit;
     if unit <= 0.0 { return; }
-    let w = min(brings / unit, GUIDE_TALL);
+    let w = guide_tell_over(cell, unit, part * brings, part * over, u.x);
     let light = u32(w * GUIDE_UNIT + u.x);
     atomicAdd(&guide_told[cell].light, light);
-    guide_tell_over(cell, over, u.x);
     var cones = g.cones;
     for (var k = 0u; k < GUIDE_PLACES; k++) {
         if guide_in_cone(cones[k], dir) {
@@ -464,13 +483,21 @@ fn guide_first_spread(far: f32) -> f32 {
     return 0.5 * reach * reach;
 }
 
-// The light taken from cell `cell`'s rays this frame, in units of `one`.
-fn guide_took(cell: u32, one: f32) -> vec3<f32> {
-    return one * vec3<f32>(vec3<u32>(
-        atomicExchange(&guide_told[cell].over[0], 0u),
-        atomicExchange(&guide_told[cell].over[1], 0u),
-        atomicExchange(&guide_told[cell].over[2], 0u),
-    ));
+// The light taken from cell `cell`'s rays this frame, in units of `one`: all of
+// it, and its part that the frame's `light` leaves out (`guide_tell_over`).
+struct GuideTook {
+    over: vec3<f32>,
+    past: f32,
+}
+
+fn guide_took(cell: u32, one: f32) -> GuideTook {
+    var over: vec3<f32>;
+    var tall: vec3<f32>;
+    for (var k = 0u; k < 3u; k++) {
+        over[k] = one * f32(atomicExchange(&guide_told[cell].over[k], 0u));
+        tall[k] = GUIDE_TALL * one * f32(atomicExchange(&guide_told[cell].tall[k], 0u));
+    }
+    return GuideTook(over + tall, luminance(tall));
 }
 
 // How what was taken from cell `cell`'s texels goes back (`GuideCell::by_own`,
@@ -485,25 +512,31 @@ fn guide_back(cell: u32) -> GuideBack {
     let rest = guide_rest(cell);
     let taken = luminance(rest);
     if taken <= 0.0 { return GuideBack(vec3<f32>(0.0), vec3<f32>(0.0)); }
-    let kept = max(guide[cell].mean - taken, 0.0);
+    let kept = guide[cell].kept;
     return GuideBack(rest / max(kept, taken), rest * (1.0 - min(kept / taken, 1.0)));
 }
 
+// The part of what cell `cell` goes by that is its board's (`board`): GUIDE_PRIOR
+// rays beside its own; none of one that has no steps to count in yet.
+fn guide_shared(cell: u32, board: u32) -> f32 {
+    if board == GUIDE_NONE || guide[board].unit <= 0.0 { return 0.0; }
+    return GUIDE_PRIOR / (guide[cell].held + GUIDE_PRIOR);
+}
+
 // What cell `cell`'s texels go by: its means, and board `board`'s (GUIDE_NONE:
-// none) as GUIDE_PRIOR rays more. Of what was taken from the board's it has
-// the share of light that is there, not the light: a cell in the shade beside
-// a lit one took the lit one's.
+// none) for `guide_shared` of it. The board's are of those same parts of its
+// cells (`guide_tell_board`), so all that was taken goes back, wherever it was:
+// what a cell does not return itself its board does, over what each texel
+// keeps: a cell in the shade beside a lit one does not take the lit one's.
 fn guide_blend(cell: u32, board: u32) {
     var back = guide_back(cell);
     var even = guide[cell].mean;
-    if board != GUIDE_NONE && guide[board].held > 0.0 {
-        let share = GUIDE_PRIOR / (guide[cell].held + GUIDE_PRIOR);
+    let share = guide_shared(cell, board);
+    if share > 0.0 {
         even = mix(even, guide[board].mean, share);
         let all = guide_back(board);
         back.by_own = mix(back.by_own, all.by_own, share);
-        if guide[board].mean > 0.0 {
-            back.alike = mix(back.alike, all.alike * (even / guide[board].mean), share);
-        }
+        back.alike = mix(back.alike, all.alike, share);
     }
     guide[cell].even = even;
     for (var k = 0u; k < 3u; k++) {
@@ -513,28 +546,40 @@ fn guide_blend(cell: u32, board: u32) {
 }
 
 // Cell `cell`'s means with a frame's rays: `rays` of them, their light and
-// what was taken from it.
-fn guide_mean(cell: u32, rays: f32, light: f32, over: vec3<f32>) {
+// what was taken from it; `share`: the part of what was taken, and of what went
+// back, that is the cell's own (the rest its board's).
+fn guide_mean(cell: u32, rays: f32, light: f32, over: vec3<f32>, share: f32) {
+    let kept = max(light - luminance(over), 0.0);
+    // What its texels had back of it this frame (`guide_given`).
+    let back = guide_back(cell);
+    let given = back.by_own * kept + back.alike * rays;
+    let frames = min(guide[cell].frames + 1u, u32(GUIDE_FRAMES));
+    guide[cell].frames = frames;
+    guide[cell].rate += (rays - guide[cell].rate) / f32(frames);
     let held = guide[cell].held * (1.0 - 1.0 / GUIDE_FRAMES) + rays;
     guide[cell].held = held;
     guide[cell].mean += (light - guide[cell].mean * rays) / held;
-    for (var k = 0u; k < 3u; k++) { guide[cell].rest[k] += (over[k] - guide[cell].rest[k] * rays) / held; }
+    guide[cell].kept += (kept - guide[cell].kept * rays) / held;
+    // (An account, not a mean: a mean of a few frames gives the first finds back
+    // many times over.) A frame of more rays or light than most may give back
+    // more than is owed: the next pay for it.
+    for (var k = 0u; k < 3u; k++) {
+        guide[cell].owed[k] += share * (over[k] - given[k]);
+        guide[cell].rest[k] = max(guide[cell].owed[k], 0.0) / (GUIDE_FRAMES * max(guide[cell].rate * share, 1e-6));
+    }
 }
 
-// What cell `cell` tells its board of a frame's rays (`frame`: this one). The
-// board's steps are the brightest find's thousandth, more than all the light
-// of a dim cell: rounded by a draw, or all such cells would tell nothing, or
-// twice what they hold.
-fn guide_tell_board(cell: u32, frame: u32, rays: u32, most: f32, light: f32, over: vec3<f32>) {
-    let board = guide_told_find(atomicLoad(&guide_told[cell].board));
-    if board == GUIDE_NONE { return; }
-    atomicMax(&guide_told[board].most, bitcast<u32>(most));
+// What cell `cell` tells its board `board` of a frame's rays (`frame`: this
+// one): the part the cell has from the board (`guide_shared`). The board's steps
+// are the brightest find's thousandth, more than all the light of a dim cell:
+// rounded by a draw, or all such cells would tell nothing, or twice what they
+// hold.
+fn guide_tell_board(cell: u32, board: u32, frame: u32, rays: u32, light: f32, over: vec3<f32>, share: f32) {
     let unit = guide[board].unit;
-    if unit <= 0.0 { return; }
-    atomicAdd(&guide_told[board].rays, rays);
     let u = frame_unit(frame_hash(frame_hash(cell) ^ frame));
-    atomicAdd(&guide_told[board].light, u32(min(light / unit * GUIDE_BOARD_UNIT, 4e9) + u));
-    for (var k = 0u; k < 3u; k++) { atomicAdd(&guide_told[board].over[k], u32(min(over[k] / unit * GUIDE_BOARD_UNIT, 4e9) + u)); }
+    atomicAdd(&guide_told[board].rays, u32(f32(rays) * share * GUIDE_BOARD_RAY + u));
+    let left = guide_tell_over(board, unit, share * light, share * over, u);
+    atomicAdd(&guide_told[board].light, u32(left * GUIDE_UNIT + u));
 }
 
 // Cell `cell`'s frame: what its texels' rays brought into its places, from
@@ -548,8 +593,13 @@ fn guide_learn(cell: u32, frame: u32) {
         for (var k = 0u; k < GUIDE_PLACES; k++) { guide[cell].places[k].share = 0.0; }
         guide[cell].unit = 0.0;
         guide[cell].mean = 0.0;
+        guide[cell].kept = 0.0;
         guide[cell].held = 0.0;
-        for (var k = 0u; k < 3u; k++) { guide[cell].rest[k] = 0.0; }
+        guide[cell].rate = 0.0;
+        for (var k = 0u; k < 3u; k++) {
+            guide[cell].owed[k] = 0.0;
+            guide[cell].rest[k] = 0.0;
+        }
         guide[cell].frames = 0u;
         atomicStore(&guide_told[cell].board, 0u);
         guide[cell].key = 0u;
@@ -561,12 +611,12 @@ fn guide_learn(cell: u32, frame: u32) {
         // A board: its cells' means, then this frame's find, in the room of
         // the oldest.
         let unit = guide[cell].unit;
-        let one = unit / GUIDE_BOARD_UNIT;
+        let one = unit / GUIDE_UNIT;
         guide[cell].unit = max(bitcast<f32>(atomicExchange(&guide_told[cell].most, 0u)), guide_unit_left(cell));
-        let rays = f32(atomicExchange(&guide_told[cell].rays, 0u));
+        let rays = f32(atomicExchange(&guide_told[cell].rays, 0u)) / GUIDE_BOARD_RAY;
         let light = one * f32(atomicExchange(&guide_told[cell].light, 0u));
-        let over = guide_took(cell, one);
-        if rays > 0.0 { guide_mean(cell, rays, light, over); }
+        let took = guide_took(cell, one);
+        if rays > 0.0 { guide_mean(cell, rays, light + took.past, took.over, 1.0); }
         guide_blend(cell, GUIDE_NONE);
         let find = atomicExchange(&guide_told[cell].find, 0u);
         if find == 0u { return; }
@@ -588,15 +638,21 @@ fn guide_learn(cell: u32, frame: u32) {
     let most = max(bitcast<f32>(atomicExchange(&guide_told[cell].most, 0u)), guide_unit_left(cell));
     let one = unit / GUIDE_UNIT;
     let light = one * f32(atomicExchange(&guide_told[cell].light, 0u));
-    let over = guide_took(cell, one);
+    let took = guide_took(cell, one);
     let find = atomicExchange(&guide_told[cell].find, 0u);
     let bright = one * f32(atomicExchange(&guide_told[cell].bright, 0u));
-    let all = light + one * f32(atomicExchange(&guide_told[cell].beside, 0u));
-    guide_tell_board(cell, frame, rays, most, all, over);
+    let all = light + one * f32(atomicExchange(&guide_told[cell].beside, 0u)) + took.past;
     guide[cell].unit = most;
-    if unit <= 0.0 { return; }
-    guide[cell].frames = min(guide[cell].frames + 1u, u32(GUIDE_FRAMES));
-    guide_mean(cell, f32(rays), all, over);
+    let board = guide_told_find(atomicLoad(&guide_told[cell].board));
+    // The first frame has its brightest alone to tell.
+    if unit > 0.0 {
+        let share = guide_shared(cell, board);
+        guide_mean(cell, f32(rays), all, took.over, 1.0 - share);
+        if share > 0.0 { guide_tell_board(cell, board, frame, rays, all, took.over, share); }
+    } else {
+        guide[cell].frames = 1u;
+    }
+    if board != GUIDE_NONE { atomicMax(&guide_told[board].most, bitcast<u32>(most)); }
     if light <= 0.0 { return; }
     let origin = guide_middle(cell);
     var least = 0u;

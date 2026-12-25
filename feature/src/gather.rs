@@ -150,10 +150,10 @@ const GATHER_EMISSION: Contract<Buffer> = column("gi_gather_emission", 8);
 /// view's (its cells are keyed by their world place).
 const GATHER_GUIDE: Contract<Buffer> = column("gi_gather_guide", GUIDE_CELL_BYTES);
 /// `GuideCell`'s bytes, and the cells the guide holds (`GUIDE_CELLS`).
-const GUIDE_CELL_BYTES: u64 = 252;
+const GUIDE_CELL_BYTES: u64 = 272;
 const GUIDE_CELLS: u32 = 2048;
 /// `GuideTold`'s bytes: what a frame's texels tell a cell.
-const GUIDE_TOLD_BYTES: u64 = 124;
+const GUIDE_TOLD_BYTES: u64 = 136;
 /// `GatherNew`'s bytes before its texels.
 const NEW_TEXELS_HEAD: u64 = 16;
 

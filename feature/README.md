@@ -518,15 +518,22 @@ gets is taken from it (`guide_most`, `guide_keeps`): at the end of a history of
 32 frames an eighth of its light, which no eye finds on a wall. What it gets is
 the mean of its own late frames, the cell's mean counting for 8 more, so a wall
 in the sun beside a dark room raises its own limit in a few frames and keeps
-its light, and one in the shade has a low one. The light taken goes back to the
-cell's texels, as a mean over the frames, to each in proportion to what it kept
-(`guide_given`; what is over twice that, evenly): it is all there, and what
-lies in a screen's shade stays dark. Its board's means count as 4096 rays
-beside the cell's own, or a cell of few rays (a pillar far down a nave) would
-take one find for its light; of what was taken from the board's rays a cell has
-the share, not the amount. A place that
-brings less than twice what even light all round would from there is dropped:
-the cosine's rays serve even light without noise.
+its light, and one in the shade has a low one.
+
+The light taken is owed to the cell's texels. An account holds it, and each
+frame gives a 32nd of it back, to each texel in proportion to what it kept
+(`guide_given`; what is over twice that, evenly); what they had is what leaves
+the account. So it is all there, once, and what lies in a screen's shade stays
+dark. (A running mean of what was taken gives a new cell's first finds back
+three times over: a room too bright for a second after each move.) A cell that
+has seen only the dark finds the sun a million times over the steps it counts
+in: what is taken of it is counted in wider ones (`GUIDE_TALL`), or it would be
+lost. Its board's means count as 4096 rays beside the cell's own, or a cell of
+few rays (a pillar far down a nave) would take one find for its light; the two
+owe what is taken in the same shares.
+
+A place that brings less than twice what even light all round would from there
+is dropped: the cosine's rays serve even light without noise.
 
 A ray drawn past the drawn face, into which a normal map tilts the
 hemisphere, is a sample of no light (`GATHER_LOST`), as in the path tracer:
@@ -538,7 +545,7 @@ atomics) are two buffers. Every texel looks its cell up in the first, plain:
 DirectX has no atomic load, and naga writes one as an exchange, for which a
 thousand texels of one cell would queue.
 
-Memory: 376 bytes a cell, 752 KiB, whatever the scene. A frame: up to 8 cones
+Memory: 408 bytes a cell, 816 KiB, whatever the scene. A frame: up to 8 cones
 a density (a texel's ray, and each lamps' hit it weighs), the atomics of what
 a ray tells its cell, and two passes over the 2048 cells. Checked against the
 integral for the sun through a hole 10 cm wide: `tests/pixel_gather.rs`.
