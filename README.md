@@ -11,20 +11,16 @@ at `plugins/vendor/gi`.
 
 ## What it owns
 
-Every object kind is a plugin. A plugin owns its SceneDB components (their
-data and scriptable methods; the editor calls the same methods scripts do),
-the contracts other kinds read (its `api` crate: graph keys, row ABIs, WGSL
-snippets), the Helio feature that renders it (passes, scene derivations,
-settings), its file formats and its editor UI. Helio knows no object kind,
-and other kinds meet this one only through frame contracts, extension points,
-draw phases and api crates.
+The plugin brings everything about its kind: its data and methods, the contracts other plugins read, how it is
+drawn, its settings and its editor UI. The engine and Helio do not know it by name.
+[How Pulsar fits together](https://github.com/Far-Beyond-Pulsar/Pulsar-Native/blob/main/ARCHITECTURE.md) explains this on one page.
 
 | Crate | Path | What |
 |---|---|---|
 | `helio-gi-api` | `api/` | The GI plugin's public contract: the probe clipmap's layout, the probes and irradiance it publishes, and the WGSL that reads them. |
 | `gi_plugin` | `./` (`src/`) | The plugin's root crate: the one place it registers everything it contributes (`src/runtime.rs`: the feature set, its configuration from the project's GI settings, and the settings group). GI has no SceneDB component and no editor UI, so it has no component or editor crate. |
 | `gi-examples` | `examples/` | The GI plugin's standalone hosts on Helio: the indoor cathedral lit by the probes |
-| `helio-pass-gi` | `feature/` | Helio passes: the probe clipmap, the pixels' gather (ReSTIR GI), traced reflections and the frame's radiance cache (the publisher of `rays::radiance_cache`), traced through the frame's ray streams. Without ray queries it builds nothing |
+| `helio-pass-gi` | `feature/` | The probe clipmap, the pixels' gather (ReSTIR GI), traced reflections and the frame's radiance cache (the publisher of `rays::radiance_cache`), traced through the frame's ray streams. Without ray queries it builds nothing |
 
 - **Root crate** `gi_plugin`: the only crate that registers anything (the
   Helio feature and its settings group; GI registers nothing for the
@@ -34,8 +30,8 @@ draw phases and api crates.
   `Pulsar.toml` (`[plugins]`); disabled, the kind is absent and the frame
   draws without it.
 - **Reads other kinds through**: nothing. Lights reach it only through Helio's light samples (`helio_frame_api::rays::light_samples`): each kind of light's sampler answers GI's light queries (the lights' sampler, the sun among its lights). Geometry of every kind reaches it only through Helio's ray streams (`helio_frame_api::rays::stream`): each kind's tracer answers GI's rays, and GI names none.
-- **Its standalone hosts also compose**: `helio-light-api, helio-light-host` (lights); `helio-mats` (materials); `helio-mesh-api, helio-mesh-host, helio-pass-forward-lit, helio-vg-stream` (meshes); `helio-pass-sky` (sky) (demos and GPU tests
-  draw a whole scene; the plugin itself does not depend on these).
+- **Its examples and GPU tests** draw whole scenes, so they also use the plugins for lights, meshes, materials, bake and sky.
+  The plugin itself does not need them.
 
 ## Building and testing
 
