@@ -1498,7 +1498,9 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
             if lit != GATHER_NONE { through *= scene_occlusion_through(shadow_answers[lit]); }
             let brings = scene_unpack_radiance(lamps.lamps) * through;
             let dir = scene_unpack_unit(lamps.lamps_dir);
-            let keeps = guide_keeps(cell, own.guide, dir, luminance(brings));
+            let y = luminance(brings);
+            let keeps = guide_keeps(cell, own.guide, dir, y);
+            guide_tell_beside(cell, y, choice(i, 78u));
             guide_tell_over(cell, brings * (1.0 - keeps), choice(i, 79u));
             input = denoise_irradiance_add(input, keeps * brings, dir);
         }

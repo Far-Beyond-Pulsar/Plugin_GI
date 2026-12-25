@@ -513,7 +513,8 @@ frame another texel makes the cell, this one's ray has already left by the
 board's.
 
 The first finds of a place come before any cone. What a ray outside every
-cone, or a lamps' ray, brings over 8 times the cell's mean is taken from it
+cone, or a lamps' ray, brings over 8 times what a texel of the cell gets in the
+mean (from its own ray and the lamps') is taken from it
 and given to all the cell's rays alike, as a mean over the frames
 (`guide_keeps`, `GuideCell::given`): the light is all there, spread over the
 cell until its rays go to the place, and no texel shows it alone. Its board's
@@ -529,7 +530,7 @@ hemisphere, is a sample of no light (`GATHER_LOST`), as in the path tracer:
 traced, it met its own surface from inside and brought that surface's light
 back (bright lines along a floor's joints).
 
-Memory: 356 bytes a cell, 712 KiB, whatever the scene. A frame: up to 8 cones
+Memory: 360 bytes a cell, 720 KiB, whatever the scene. A frame: up to 8 cones
 a density (a texel's ray, and each lamps' hit it weighs), the atomics of what
 a ray tells its cell, and two passes over the 2048 cells. Checked against the
 integral for the sun through a hole 10 cm wide: `tests/pixel_gather.rs`.
