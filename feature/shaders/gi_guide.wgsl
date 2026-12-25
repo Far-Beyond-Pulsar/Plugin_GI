@@ -415,7 +415,9 @@ fn guide_took(cell: u32, one: f32) -> vec3<f32> {
 }
 
 // What cell `cell`'s rays go by: its means, and board `board`'s (GUIDE_NONE:
-// none) as GUIDE_PRIOR rays more.
+// none) as GUIDE_PRIOR rays more. Of what was taken from the board's rays it
+// has the share of light that is there, not the light: a cell in the shade
+// beside a lit one took the lit one's.
 fn guide_blend(cell: u32, board: u32) {
     var share = 0.0;
     var even = 0.0;
@@ -423,9 +425,9 @@ fn guide_blend(cell: u32, board: u32) {
     if board != GUIDE_NONE && guide[board].held > 0.0 {
         share = GUIDE_PRIOR / (guide[cell].held + GUIDE_PRIOR);
         even = guide[board].mean;
-        rest = guide_rest(board);
     }
     guide[cell].even = mix(guide[cell].mean, even, share);
+    if even > 0.0 { rest = guide_rest(board) * (guide[cell].even / even); }
     let given = mix(guide_rest(cell), rest, share);
     for (var k = 0u; k < 3u; k++) { guide[cell].given[k] = given[k]; }
 }

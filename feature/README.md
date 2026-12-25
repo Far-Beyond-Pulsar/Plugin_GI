@@ -517,7 +517,9 @@ and given to all the cell's rays alike, as a mean over the frames
 (`guide_keeps`, `GuideCell::given`): the light is all there, spread over the
 cell until its rays go to the place, and no texel shows it alone. Its board's
 means count as 4096 rays beside the cell's own, or a cell of few rays (a
-pillar far down a nave) would take one find for its light. A place that
+pillar far down a nave) would take one find for its light; of what was taken
+from its rays a cell has the share, not the amount (a cell in the shade beside
+a lit one would glow by the other's). A place that
 brings less than twice what even light all round would from there is dropped:
 the cosine's rays serve even light without noise.
 
