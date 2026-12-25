@@ -338,10 +338,10 @@ and marked by the readers whose hits make the working set. GI publishes it
   (a working set larger than the slots holds its most hit cells); lit by need, `rays / 4` cells at most: never lit, a part
   restarting, the refresh (each cell once in `max(21, cells / (rays / 4))`
   frames: the finest probes' period, longer where the cells in use
-  outnumber that many frames' budget; while the cells' bounced light together
-  still moves, `cache_fold`'s drift, as fast as half the budget goes), then
-  those still converging, the least of their history first. A settled static
-  scene spends the refresh alone. 4 rays a lit cell, cosine-distributed about its
+  outnumber that many frames' budget), then those still
+  converging, the least of their history first; then, while the cells'
+  bounced light together still moves (`cache_fold`'s drift), the settled ones
+  in turn. A settled static scene spends the refresh alone. 4 rays a lit cell, cosine-distributed about its
   normal in a 2x2 set of jittered strata, from no width spreading by
   `sqrt(2 pi / 128)`.
 - **Their light** (`GiLightPass`, `GiShadowPass`): a hit's emission (the
@@ -512,16 +512,19 @@ serve its rays from the frame after its first (`TexelGuide::own`): in the
 frame another texel makes the cell, this one's ray has already left by the
 board's.
 
-The first finds of a place come before any cone. What a ray outside every
-cone, or a lamps' ray, brings over 8 times what a texel of the cell gets in the
-mean (from its own ray and the lamps') is taken from it
-and given to all the cell's rays alike, as a mean over the frames
-(`guide_keeps`, `GuideCell::given`): the light is all there, spread over the
-cell until its rays go to the place, and no texel shows it alone. Its board's
-means count as 4096 rays beside the cell's own, or a cell of few rays (a
-pillar far down a nave) would take one find for its light; of what was taken
-from its rays a cell has the share, not the amount (a cell in the shade beside
-a lit one would glow by the other's). A place that
+The first finds of a place come before any cone. What one sample of a texel
+(a ray, or what the lamps' rays bring it) brings over 4 times what the texel
+gets is taken from it (`guide_most`, `guide_keeps`): at the end of a history of
+32 frames an eighth of its light, which no eye finds on a wall. What it gets is
+the mean of its own late frames, the cell's mean counting for 8 more, so a wall
+in the sun beside a dark room raises its own limit in a few frames and keeps
+its light, and one in the shade has a low one. The light taken goes back to the
+cell's texels, as a mean over the frames, to each in proportion to what it kept
+(`guide_given`; what is over twice that, evenly): it is all there, and what
+lies in a screen's shade stays dark. Its board's means count as 4096 rays
+beside the cell's own, or a cell of few rays (a pillar far down a nave) would
+take one find for its light; of what was taken from the board's rays a cell has
+the share, not the amount. A place that
 brings less than twice what even light all round would from there is dropped:
 the cosine's rays serve even light without noise.
 

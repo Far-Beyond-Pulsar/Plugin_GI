@@ -44,7 +44,8 @@
 //! - Need: never lit, a part restarting, the refresh (every
 //!   [`refresh_period`] frames, a cell's turn spread by its slot, settled or
 //!   not), then the cells still converging, the least share of their
-//!   histories first; the budget is a cap.
+//!   histories first, then, while their bounced light together still moves,
+//!   the settled ones in turn (the drift, below); the budget is a cap.
 //! - [`SPREAD`]: a cell's ray stands for its share of the hemisphere over
 //!   twice the least history, `sqrt(2 pi / 128)`, so its hit reads the
 //!   cache at the detail the cell's estimate resolves.
@@ -133,8 +134,8 @@
 //!   less than its noise. All of them together can. Each update of a full
 //!   bounced history gives the fast mean less the slow one, as a share; both
 //!   are means of the same updates, so in light that holds still the shares
-//!   average to zero. While they do not, the cells in use are refreshed as
-//!   fast as half the budget goes. A share still to settle `e` in a room that
+//!   average to zero. While they do not, what new, restarting and converging
+//!   cells leave of the budget refreshes the settled ones. A share still to settle `e` in a room that
 //!   returns `a` of its light shows as `(1 - 1/4) e (1 - a)` of drift: at 0.5%
 //!   the last 1.3% of a room of albedo 1/2 is left to the slow refresh.
 //!   Noise: an update's deviation `s` moves a share by `0.27 s`, less than
@@ -249,7 +250,7 @@ pub(crate) const CELL_PENDING: Contract<Buffer> = column("gi_cell_pending", 20);
 /// Words of `cache_plan`: the frame's own, then those kept across frames
 /// (the drift, `PLAN_DRIFT` on).
 const PLAN_WORDS: u64 = PLAN_FRAME_WORDS + 3;
-const PLAN_FRAME_WORDS: u64 = 81;
+const PLAN_FRAME_WORDS: u64 = 82;
 /// Bytes of a `CacheLife`.
 const LIFE_BYTES: u64 = 48;
 

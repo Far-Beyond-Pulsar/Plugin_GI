@@ -153,18 +153,22 @@ const PLAN_EVICT_SHARE: u32 = 78u;
 const PLAN_EVICT_TAKEN: u32 = 79u;
 // The new cells this frame's marks asked for (`claims_plan`).
 const PLAN_WANTED: u32 = 80u;
+// The frames between two updates of a cell while the bounced light moves (0:
+// it holds still).
+const PLAN_MOVING: u32 = 81u;
 // Kept across frames (`cache::PLAN_FRAME_WORDS` before them are not): the sum
 // of the drifts since the last verdict and how many, and the verdict, whether
 // the bounced light holds still (0 at first: it does not).
-const PLAN_DRIFT: u32 = 81u;
-const PLAN_DRIFT_CELLS: u32 = 82u;
-const PLAN_STILL: u32 = 83u;
+const PLAN_DRIFT: u32 = 82u;
+const PLAN_DRIFT_CELLS: u32 = 83u;
+const PLAN_STILL: u32 = 84u;
 
 // The need bins (`need_bin`).
 const NEED_NEW: u32 = 31u;
 const NEED_RESTART: u32 = 30u;
 const NEED_REFRESH: u32 = 29u;
 const NEED_CONVERGING: u32 = 28u;
+const NEED_MOVING: u32 = 1u;
 
 // A cell's life beside its entry (the cache's own), 48 bytes: the frame it
 // was last lit plus one (0: never); `counts`: the updates folded into its
@@ -270,7 +274,9 @@ fn life_doubted(life: CacheLife) -> bool {
 // (every PLAN_REFRESH frames, spread over the frames by its slot, settled
 // or not: a change no reader's frame shows is found, and a cell the
 // converging ones crowd out still takes an update); a cell still
-// converging, by the share of its history it holds (least first); 0: none.
+// converging, by the share of its history it holds (least first); a settled
+// one's turn while the cells' bounced light still moves (every PLAN_MOVING
+// frames); 0: none.
 fn need_bin(s: u32, life: CacheLife) -> u32 {
     // A cell never lit, unless it waits for a mark to seat it
     // (`RADIANCE_CACHE_UNSEATED`: its rays have nowhere to start from).
@@ -280,7 +286,11 @@ fn need_bin(s: u32, life: CacheLife) -> u32 {
     if turn == 0u { return NEED_REFRESH; }
     if life_doubted(life) { return NEED_CONVERGING; }
     let held = life_held(life);
-    if held >= CACHE_SETTLED { return 0u; }
+    if held >= CACHE_SETTLED {
+        let moving = atomicLoad(&cache_plan[PLAN_MOVING]);
+        if moving == 0u || (radiance_cache_frame.origin_z.w + radiance_cache_mix(s)) % moving != 0u { return 0u; }
+        return NEED_MOVING;
+    }
     return NEED_CONVERGING - u32(clamp(held / CACHE_SETTLED * 8.0, 0.0, 7.0));
 }
 
@@ -291,17 +301,10 @@ fn cache_cell(i: u32) -> u32 {
     return atomicLoad(&radiance_cache_slots[radiance_cache_frame.origin_z.z + 1u + (i - kept)].state);
 }
 
-// The frames between two updates of each of `kept` cells: a full refresh of
-// them within the budget, never shorter than the finest probes' period. While
-// their bounced light still moves (a level just loaded, a lamp switched on in
-// a closed room: each cell waits for those its rays read, and one mean of
-// CACHE_BOUNCED updates 21 frames apart takes 336 frames), a refresh within
-// half the budget: the other half is left to the cells that converge.
-//
-// Judges the drift on the way: `CACHE_DRIFT` of the mean, or what so few
-// cells' noise could be, and it moves; that few of enough cells, and it holds
-// still. Either starts the count again.
-fn refresh_period(kept: u32) -> u32 {
+// Whether the cells' bounced light together holds still. Judges their drift:
+// CACHE_DRIFT of the mean, or what so few cells' noise could be, and it moves;
+// that few of enough cells, and it holds still. Either starts the count again.
+fn bounced_still() -> bool {
     let count = atomicLoad(&cache_plan[PLAN_DRIFT_CELLS]);
     if count > 0u {
         let mean = f32(bitcast<i32>(atomicLoad(&cache_plan[PLAN_DRIFT]))) / CACHE_DRIFT_ONE / f32(count);
@@ -313,8 +316,7 @@ fn refresh_period(kept: u32) -> u32 {
             atomicStore(&cache_plan[PLAN_DRIFT_CELLS], 0u);
         }
     }
-    if atomicLoad(&cache_plan[PLAN_STILL]) == 0u { return max((2u * kept + CACHE_CELLS - 1u) / CACHE_CELLS, 1u); }
-    return max(CACHE_REFRESH, (kept + CACHE_CELLS - 1u) / CACHE_CELLS);
+    return atomicLoad(&cache_plan[PLAN_STILL]) != 0u;
 }
 
 @compute @workgroup_size(1)
@@ -326,7 +328,15 @@ fn cache_begin() {
     atomicStore(&cache_plan[PLAN_ITEMS], items);
     atomicStore(&cache_plan[PLAN_KEPT_BEFORE], kept);
     atomicStore(&cache_plan[PLAN_NEW], queued);
-    atomicStore(&cache_plan[PLAN_REFRESH], refresh_period(kept));
+    // The refresh's period: a full refresh of the cells in use within the
+    // budget, never shorter than the finest probes' period.
+    let full = max((kept + CACHE_CELLS - 1u) / CACHE_CELLS, 1u);
+    atomicStore(&cache_plan[PLAN_REFRESH], max(CACHE_REFRESH, full));
+    // While the cells' bounced light still moves (a level just loaded, a lamp
+    // switched on in a closed room: each cell waits for those its rays read,
+    // and one mean of CACHE_BOUNCED updates 21 frames apart takes 336 frames)
+    // what the others leave of the budget goes to a full refresh too.
+    atomicStore(&cache_plan[PLAN_MOVING], select(full, 0u, bounced_still()));
     cache_args[0] = (items + 63u) / 64u;
     cache_args[1] = 1u;
     cache_args[2] = 1u;
@@ -353,7 +363,7 @@ fn cache_scan(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invoc
         if used < CACHE_EVICT_BIN {
             let need = need_bin(s, cache_life[s]);
             atomicAdd(&w_bins[need], 1u);
-            if need == 0u || (need == NEED_REFRESH && life_settled(cache_life[s])) { atomicAdd(&w_count[0], 1u); }
+            if need <= NEED_MOVING || (need == NEED_REFRESH && life_settled(cache_life[s])) { atomicAdd(&w_count[0], 1u); }
         }
     }
     workgroupBarrier();
