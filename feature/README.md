@@ -563,25 +563,41 @@ frame another texel makes the cell, this one's ray has already left by the
 board's.
 
 The first finds of a place come before any cone. What one sample of a texel
-(a ray, or what the lamps' rays bring it) brings over 4 times what the texel
-gets is taken from it (`guide_most`, `guide_keeps`): at the end of a history of
-32 frames an eighth of its light, which no eye finds on a wall. What it gets is
-the mean of its own late frames, the cell's mean counting for 8 more, so a wall
-in the sun beside a dark room raises its own limit in a few frames and keeps
-its light, and one in the shade has a low one.
+(a ray, or what the lamps' rays bring it) brings over its limit is taken from it
+(`guide_most`, `guide_keeps`). The limit is 4 times what the texel gets: at the
+end of a history of 32 frames an eighth of its light, which no eye finds on a
+wall. What it gets is the mean of its own late frames, the cell's mean counting
+for 8 more, so a wall in the sun beside a dark room raises its own limit in a
+few frames and keeps its light, and one in the shade has a low one.
+
+Only what is rare is a dot, though. A sunlit street under an awning brings half
+of its light in one ray of twenty, all of them over 4 times the mean: each texel
+finds it within its history. Cut and spread, that light went to the shade
+beside, and the awning was a quarter too dark for a second after each stop, till
+the guide had learned the street. So a cell whose rays go over the limit more
+often than one in 32 raises it (`guide_loosen`: twofold a frame at most, up to 32
+times the mean, over which no 32nd of the rays can be), and lowers it again
+over some 32 frames.
 
 The light taken is owed to the cell's texels. An account holds it, and each
-frame gives a 32nd of it back, to each texel in proportion to what it kept
+frame gives a part of it back, to each texel in proportion to what it kept
 (`guide_given`; what is over twice that, evenly); what they had is what leaves
-the account. So it is all there, once, and what lies in a screen's shade stays
-dark. (A running mean of what was taken gives a new cell's first finds back
-three times over: a room too bright for a second after each move.) A cell that
-has seen only the dark finds the sun a billion times over what it has found so
-far: what is taken of it is counted in wider steps (`GUIDE_TALL`), none so small
-that the scene's brightest light does not fit (`guide_steps`), or it would be
-cut and lost. Its board's means count as 4096 rays beside the cell's own, or a cell of
-few rays (a pillar far down a nave) would take one find for its light; the two
-owe what is taken in the same shares.
+the account. The part is one over the cell's age in frames, down to a 32nd, as
+the denoiser weighs a frame: at a 32nd from the start, a place just seen was 8%
+too dark for some ten frames and too bright once the first finds came back. It
+is no more than the texels' own light doubled can carry, down to a 32nd too. A
+texel's own level, which its limit goes by, counts what it is given back: of
+what it kept alone, a texel often cut would lower its own limit until little
+but the cut light was left. So it is all there, once, and what lies in a
+screen's shade stays dark. (A running mean of what was taken gives a new cell's
+first finds back three times over: a room too bright for a second after each
+move.) A cell that has seen only the dark finds the sun a billion times over
+what it has found so far: what is taken of it is counted in wider steps
+(`GUIDE_TALL`), none so small that the scene's brightest light does not fit
+(`guide_steps`), or it would be cut and lost. Its board's means count as 4096
+rays beside the cell's own, or a cell of few rays (a pillar far down a nave)
+would take one find for its light; the two owe what is taken in the same
+shares.
 
 On the move some places are new to the guide every frame. A texel whose cell has
 nothing to count in yet goes by its board and is counted there
