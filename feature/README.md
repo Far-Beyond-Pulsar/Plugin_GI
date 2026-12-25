@@ -548,8 +548,8 @@ back (bright lines along a floor's joints).
 
 What the cells hold (`GuideCell`) and what a frame tells them (`GuideTold`,
 atomics) are two buffers. Every texel looks its cell up in the first, plain:
-DirectX has no atomic load, and naga writes one as an exchange, for which a
-thousand texels of one cell would queue.
+an atomic read costs 2.4 times a plain one on Vulkan and 3.5 times on DirectX 12
+(reads scattered over 4 MiB, on an RTX Spark laptop).
 
 Memory: 408 bytes a cell, 816 KiB, whatever the scene. A frame: up to 8 cones
 a density (a texel's ray, and each lamps' hit it weighs), the atomics of what
