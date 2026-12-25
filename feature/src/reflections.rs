@@ -34,19 +34,25 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::graph::{ResourceBuilder, ResourceSize};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{
+    Access, Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture,
+};
+use helio_core::{PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult};
+use helio_frame_api::gbuffer;
+use helio_frame_api::lighting::INDIRECT_SPECULAR_LAYERS;
 use helio_frame_api::denoise::{self, Filtered, Signal, TraceBlock};
 use helio_frame_api::history::{self, Need};
-use helio_frame_api::rays::light_samples::{self, LightBatch, LightBatchBuffers};
+use helio_frame_api::rays::light_samples::{self, LightBatch, LightBatchBuffers, LightBatchPorts};
 use helio_frame_api::rays::radiance_cache;
-use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, SurfaceDetail};
+use helio_frame_api::rays::stream::{
+    self, RayClass, Stream, StreamBuffers, StreamPorts, SurfaceDetail,
+};
 
 use crate::gather::{
-    depth_texture, dispatch, gbuffer, layout, storage_texture, stream_rows, view_entry, AnswerWord,
-    GBuffer, HitLighting, SNIPPETS,
+    depth_texture, dispatch, gbuffer_views, layout, optional_surfaces, storage_texture,
+    stream_rows, view_entry, AnswerWord, GBuffer, GBufferIn, HitLighting, HitPorts, SNIPPETS,
 };
-use crate::{buffer, compute, entry, storage, texture, uniform};
+use crate::{buffer, column, compute, entry, storage, texture, uniform, written};
 
 /// The most rays a reflection's path goes on with after the pixel's own.
 pub const MAX_REFLECTION_BOUNCES: u32 = 3;
@@ -63,7 +69,7 @@ const STREAMS: [&str; 1 + MAX_REFLECTION_BOUNCES as usize] = [
 const PATH_BYTES: u64 = 32;
 
 /// Graph key of the paths between the passes.
-const REFLECT_PATHS: &str = "gi_reflect_paths";
+const REFLECT_PATHS: Contract<Buffer> = column("gi_reflect_paths", PATH_BYTES);
 
 /// What traced reflections trace.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,9 +136,9 @@ const TAGS: u32 = 1;
 const DENOISED: u32 = 2;
 
 /// Graph key of the frame's `ReflectFrame` between the passes.
-const REFLECT_FRAME: &str = "gi_reflect_frame";
-const REFLECT_HIT_LIGHT: &str = "gi_reflect_hit_light";
-const REFLECT_HIT_HEAD: &str = "gi_reflect_hit_head";
+const REFLECT_FRAME: Contract<Buffer> = column("gi_reflect_frame", FRAME_BYTES);
+const REFLECT_HIT_LIGHT: Contract<Buffer> = column("gi_reflect_hit_light", HIT_LIGHT_BYTES);
+const REFLECT_HIT_HEAD: Contract<Buffer> = column("gi_reflect_hit_head", 4);
 /// `ReflectOwnHit`'s bytes (`gi_reflect.wgsl`).
 const HIT_LIGHT_BYTES: u64 = 96;
 
@@ -161,15 +167,15 @@ fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
 fn surface_bindings<'a>(
     frame: &'a wgpu::Buffer,
     camera: &'a wgpu::Buffer,
-    g: &GBuffer<'a>,
+    g: &'a GBuffer,
 ) -> [wgpu::BindGroupEntry<'a>; 6] {
     [
         entry(0, frame),
         entry(1, camera),
-        view_entry(2, g.depth),
-        view_entry(3, g.normal),
-        view_entry(4, g.tags.unwrap_or(g.normal)),
-        view_entry(5, g.orm),
+        view_entry(2, &g.depth),
+        view_entry(3, &g.normal),
+        view_entry(4, g.tags.as_ref().unwrap_or(&g.normal)),
+        view_entry(5, &g.orm),
     ]
 }
 
@@ -187,6 +193,13 @@ fn kernel(
 
 fn groups(size: [u32; 2]) -> [u32; 2] {
     [size[0].div_ceil(8), size[1].div_ceil(8)]
+}
+
+/// The pins of a path's stream in the pass that generates it.
+#[derive(Clone, Copy)]
+struct PathPorts {
+    stream: StreamPorts,
+    texels: Port<Buffer>,
 }
 
 /// A stream of a path's rays as its generator pass holds it.
@@ -230,13 +243,11 @@ impl PathRays {
         }
     }
 
-    /// The stream's resource names.
-    fn writes(&self) -> Vec<&'static str> {
-        let s = &self.stream;
-        let mut writes = vec![s.header, s.rays, s.hits, self.rows_key];
-        writes.extend(s.surfaces);
-        writes.extend(s.origins);
-        writes
+    fn declare(&self, io: &mut Io) -> PathPorts {
+        PathPorts {
+            stream: self.stream.declare_owner(io),
+            texels: io.publish(self.rows_key, column(self.rows_key, 4)),
+        }
     }
 
     /// Texels of a frame of `size` internal pixels.
@@ -251,7 +262,7 @@ impl PathRays {
     }
 
     /// Takes this frame's rows, the most there can be.
-    fn begin(&mut self, ctx: &PassContext) {
+    fn begin(&mut self, ctx: &PassContext, ports: &PathPorts) {
         let traced = self.traced([ctx.width, ctx.height]);
         let count = traced[0] * traced[1];
         let stream = Stream {
@@ -260,15 +271,15 @@ impl PathRays {
         };
         let texels = 1 + u64::from(count);
         self.rows = Some(PathBuffers {
-            stream: StreamBuffers::of_frame(ctx, &stream, &self.header),
-            texels: ctx.lease_buffer(self.rows_key, "GI reflect texels", texels * 4),
+            stream: StreamBuffers::of_frame(ctx, &stream, &ports.stream, &self.header),
+            texels: ctx.lease_buffer(ports.texels, "GI reflect texels", texels * 4),
         });
     }
 
-    fn publish(&self, frame: &mut helio_core::ResourceRegistry<'_>, writer: &'static str) {
+    fn publish(&self, ports: &PathPorts, io: &mut PassIo) {
         if let Some(rows) = &self.rows {
-            rows.stream.publish(&self.stream, frame, writer);
-            frame.write_buffer_binding(self.rows_key, &rows.texels, writer);
+            rows.stream.publish(&ports.stream, io);
+            io.publish_buffer(ports.texels, &rows.texels);
         }
     }
 }
@@ -328,9 +339,23 @@ impl Finish {
     }
 }
 
+/// The pins of [`GiReflectRaysPass`].
+#[derive(Clone, Copy)]
+struct RaysPorts {
+    gbuffer: GBufferIn,
+    frame: Port<Buffer>,
+    paths: Port<Buffer>,
+    hit_light: Port<Buffer>,
+    hit_head: Port<Buffer>,
+    lights: LightBatchPorts,
+    out: PathPorts,
+}
+
 /// The reflection ray of each traced pixel that has one: the first stream's
 /// generator.
 pub struct GiReflectRaysPass {
+    decls: Vec<PortDecl>,
+    io: RaysPorts,
     config: ReflectionConfig,
     bounces: u32,
     out: PathRays,
@@ -344,7 +369,6 @@ pub struct GiReflectRaysPass {
     pipeline: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
     finish: Finish,
-    writes: &'static [&'static str],
 }
 
 impl GiReflectRaysPass {
@@ -359,17 +383,19 @@ impl GiReflectRaysPass {
         entries.extend([7, 8, 9, 32, 42].map(|binding| storage(binding, false)));
         let (layout, pipeline) = kernel(device, "reflect_rays", &entries, &[]);
         let finish = Finish::new(device, &out);
-        let mut writes = vec![
-            REFLECT_FRAME,
-            REFLECT_PATHS,
-            REFLECT_HIT_LIGHT,
-            REFLECT_HIT_HEAD,
-            batch.header,
-            batch.queries,
-            batch.samples,
-        ];
-        writes.extend(out.writes());
+        let mut io = Io::default();
+        let ports = RaysPorts {
+            gbuffer: GBufferIn::declare(&mut io),
+            frame: io.publish("gi_reflect_frame", REFLECT_FRAME),
+            paths: io.publish("gi_reflect_paths", REFLECT_PATHS),
+            hit_light: io.publish("gi_reflect_hit_light", REFLECT_HIT_LIGHT),
+            hit_head: io.publish("gi_reflect_hit_head", REFLECT_HIT_HEAD),
+            lights: batch.declare_owner(&mut io),
+            out: out.declare(&mut io),
+        };
         Self {
+            decls: io.into_ports(),
+            io: ports,
             config,
             bounces,
             out,
@@ -387,7 +413,6 @@ impl GiReflectRaysPass {
             pipeline,
             cache: helio_core::gpu_cache::GpuCache::new(),
             finish,
-            writes: helio_frame_api::static_names(&writes),
         }
     }
 }
@@ -397,20 +422,8 @@ impl RenderPass for GiReflectRaysPass {
         "GIReflectRays"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            helio_frame_api::gbuffer::GROUP,
-            helio_frame_api::gbuffer::DEPTH,
-        ]
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(helio_frame_api::gbuffer::GROUP);
-        builder.read_optional(helio_frame_api::gbuffer::SURFACE);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -447,9 +460,7 @@ impl RenderPass for GiReflectRaysPass {
         self.out.answers.begin();
         self.out.rows = None;
         self.rows = None;
-        let Some(g) = gbuffer(ctx.registry, ctx.depth) else {
-            return Ok(());
-        };
+        let g = gbuffer_views(ctx, &self.io.gbuffer);
         let mut gpu = self.gpu;
         if g.tags.is_some() {
             gpu.info[2] |= TAGS;
@@ -462,7 +473,7 @@ impl RenderPass for GiReflectRaysPass {
             capacity: cap,
             ..self.batch
         };
-        self.out.begin(ctx);
+        self.out.begin(ctx, &self.io.out);
         let Some(rows) = &self.out.rows else {
             return Ok(());
         };
@@ -472,14 +483,15 @@ impl RenderPass for GiReflectRaysPass {
             hit_head,
             ..
         } = &*self.rows.insert(ReflectRows {
-            paths: ctx.lease_buffer(REFLECT_PATHS, "GI reflect paths", u64::from(n) * PATH_BYTES),
-            lights: LightBatchBuffers::of_frame(ctx, &batch, &self.light_header),
+            paths: ctx.lease_buffer(self.io.paths, "GI reflect paths", u64::from(n) * PATH_BYTES),
+            lights: LightBatchBuffers::of_frame(ctx, &batch, &self.io.lights, &self.light_header),
             hit_light: ctx.lease_buffer(
-                REFLECT_HIT_LIGHT,
+                self.io.hit_light,
                 "GI reflect hit light",
                 u64::from(cap) * HIT_LIGHT_BYTES,
             ),
-            hit_head: ctx.lease_buffer(REFLECT_HIT_HEAD, "GI reflect hit head", u64::from(n) * 4),
+            hit_head: ctx.lease_buffer(
+                self.io.hit_head, "GI reflect hit head", u64::from(n) * 4),
         });
         let mut entries = surface_bindings(&self.frame, ctx.camera, &g).to_vec();
         entries.push(entry(7, &rows.stream.rays));
@@ -527,25 +539,37 @@ impl RenderPass for GiReflectRaysPass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo) {
         if let Some(rows) = &self.rows {
-            frame.write_buffer_binding(REFLECT_FRAME, &self.frame, "GIReflectRays");
-            frame.write_buffer_binding(REFLECT_PATHS, &rows.paths, "GIReflectRays");
-            frame.write_buffer_binding(REFLECT_HIT_LIGHT, &rows.hit_light, "GIReflectRays");
-            frame.write_buffer_binding(REFLECT_HIT_HEAD, &rows.hit_head, "GIReflectRays");
-            rows.lights.publish(&self.batch, frame, "GIReflectRays");
-            self.out.publish(frame, "GIReflectRays");
+            ports.publish_buffer(self.io.frame, &self.frame);
+            ports.publish_buffer(self.io.paths, &rows.paths);
+            ports.publish_buffer(self.io.hit_light, &rows.hit_light);
+            ports.publish_buffer(self.io.hit_head, &rows.hit_head);
+            rows.lights.publish(&self.io.lights, ports);
+            self.out.publish(&self.io.out, ports);
         }
     }
+}
+
+/// The pins of what a [`HitReader`] reads.
+#[derive(Clone, Copy)]
+struct ReaderPorts {
+    frame: Port<Buffer>,
+    paths: Port<Buffer>,
+    header: Port<Buffer>,
+    rays: Port<Buffer>,
+    texels: Port<Buffer>,
+    hits: Port<Buffer>,
+    surfaces: Port<Buffer>,
+    lit: HitPorts,
+    last: LastPorts,
 }
 
 /// A kernel that reads one bounce's answered hits into their paths
 /// (`reflect_bounce`, `reflect_last`), dispatched indirectly over its
 /// stream's rows.
 struct HitReader {
-    stream: Stream,
-    /// Graph key of the stream's rows' texels.
-    texels: &'static str,
+    io: ReaderPorts,
     answer: AnswerWord,
     answer_buffer: wgpu::Buffer,
     lighting: HitLighting,
@@ -555,6 +579,33 @@ struct HitReader {
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
+}
+
+/// The pins of what a hit reads of the last frame.
+#[derive(Clone, Copy)]
+struct LastPorts {
+    lit: Opt<Texture>,
+    depth: Opt<Texture>,
+    normal: Opt<Texture>,
+    reprojection: Opt<Buffer>,
+}
+
+impl LastPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            lit: io.maybe("history_previous_lit", history::PREVIOUS_LIT),
+            depth: io.maybe("history_previous_depth", history::PREVIOUS_DEPTH),
+            normal: io.maybe("history_previous_normal", history::PREVIOUS_NORMAL),
+            reprojection: io.maybe("history_reprojection", history::REPROJECTION),
+        }
+    }
+}
+
+struct LastHeld {
+    lit: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    normal: wgpu::TextureView,
+    reprojection: wgpu::Buffer,
 }
 
 /// What a hit reads of the last frame (`reflect_seen`, gi_reflect.wgsl): its
@@ -590,8 +641,8 @@ impl LastFrame {
                 .create_view(&Default::default())
         };
         Self {
-            nothing: texel(history::PREVIOUS_LIT_FORMAT.to_wgpu()),
-            nothing_depth: texel(history::PREVIOUS_DEPTH_FORMAT.to_wgpu()),
+            nothing: texel(history::PREVIOUS_LIT_FORMAT),
+            nothing_depth: texel(history::PREVIOUS_DEPTH_FORMAT),
             no_reprojection: buffer(
                 device,
                 "GI reflect no reprojection",
@@ -610,43 +661,26 @@ impl LastFrame {
         ]
     }
 
-    fn declare(builder: &mut ResourceBuilder) {
-        for key in [
-            history::PREVIOUS_LIT,
-            history::PREVIOUS_DEPTH,
-            history::PREVIOUS_NORMAL,
-        ] {
-            builder.read_optional(key);
+    /// What the frame holds of the last one, `None` without all four.
+    fn read(ctx: &PassContext, ports: &LastPorts, screen_hits: bool) -> Option<LastHeld> {
+        if !screen_hits {
+            return None;
         }
+        Some(LastHeld {
+            lit: ctx.try_view(ports.lit)?,
+            depth: ctx.try_view(ports.depth)?,
+            normal: ctx.try_view(ports.normal)?,
+            reprojection: ctx.try_buffer(ports.reprojection)?,
+        })
     }
 
-    fn bind<'a>(
-        &'a self,
-        registry: &helio_core::ResourceRegistry<'a>,
-        screen_hits: bool,
-    ) -> [wgpu::BindGroupEntry<'a>; 4] {
-        let view = |name: &'static str| registry.texture_view(helio_core::ResourceKey::new(name));
-        let held = if screen_hits {
-            match (
-                view(history::PREVIOUS_LIT),
-                view(history::PREVIOUS_DEPTH),
-                view(history::PREVIOUS_NORMAL),
-                registry.buffer_binding(history::REPROJECTION),
-            ) {
-                (Some(lit), Some(depth), Some(normal), Some(reprojection)) => {
-                    Some((lit, depth, normal, reprojection))
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
+    fn bind<'a>(&'a self, held: &'a Option<LastHeld>) -> [wgpu::BindGroupEntry<'a>; 4] {
         match held {
-            Some((lit, depth, normal, reprojection)) => [
-                view_entry(28, lit),
-                view_entry(29, depth),
-                view_entry(30, normal),
-                entry(31, reprojection),
+            Some(h) => [
+                view_entry(28, &h.lit),
+                view_entry(29, &h.depth),
+                view_entry(30, &h.normal),
+                entry(31, &h.reprojection),
             ],
             None => [
                 view_entry(28, &self.nothing),
@@ -656,6 +690,7 @@ impl LastFrame {
             ],
         }
     }
+
 }
 
 impl HitReader {
@@ -669,6 +704,7 @@ impl HitReader {
         answers: Arc<stream::Answers>,
         screen_hits: bool,
         outputs: &[wgpu::BindGroupLayoutEntry],
+        io: &mut Io,
     ) -> Self {
         let mut entries = vec![
             uniform(0, FRAME_BYTES),
@@ -703,65 +739,62 @@ impl HitReader {
             layout,
             pipeline,
             cache: helio_core::gpu_cache::GpuCache::new(),
-            stream,
-            texels,
+            io: ReaderPorts {
+                frame: io.optional("gi_reflect_frame", REFLECT_FRAME),
+                paths: io.modify(
+                    "gi_reflect_paths",
+                    REFLECT_PATHS,
+                    Access::StorageReadWrite,
+                ),
+                header: io.optional(stream.header, stream.header_contract()),
+                rays: io.optional(stream.rays, stream.rays_contract()),
+                texels: io.optional(texels, column(texels, 4)),
+                hits: io.optional(stream.hits, stream.hits_contract()),
+                surfaces: optional_surfaces(io, &stream),
+                lit: HitPorts::declare(io, true),
+                last: LastPorts::declare(io),
+            },
         }
-    }
-
-    /// The resources the kernel reads.
-    fn reads(&self) -> Vec<&'static str> {
-        let s = &self.stream;
-        let mut reads = vec![
-            REFLECT_FRAME,
-            REFLECT_PATHS,
-            s.header,
-            s.rays,
-            s.hits,
-            self.texels,
-        ];
-        reads.extend(s.surfaces);
-        reads.extend(HitLighting::READS);
-        reads
     }
 
     /// The kernel's bind group with `outputs` and the stream's header (its
     /// dispatch), or `None` where something it reads was not published this
     /// frame. After the stream's tracers.
-    fn bind<'a>(
+    fn bind(
         &mut self,
-        ctx: &PassContext<'a>,
+        ctx: &PassContext,
         outputs: &[wgpu::BindGroupEntry],
-    ) -> Option<(wgpu::BindGroup, &'a wgpu::Buffer)> {
+    ) -> Option<(wgpu::BindGroup, wgpu::Buffer)> {
         self.answer.write(ctx.queue);
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
         let (Some(frame), Some(paths), Some(header), Some(rays), Some(texels)) = (
-            binding(REFLECT_FRAME),
-            binding(REFLECT_PATHS),
-            binding(self.stream.header),
-            binding(self.stream.rays),
-            binding(self.texels),
+            written(ctx, self.io.frame),
+            written(ctx, self.io.paths),
+            written(ctx, self.io.header),
+            written(ctx, self.io.rays),
+            written(ctx, self.io.texels),
         ) else {
             return None;
         };
         let (Some(hits), Some(surfaces), Some(lit)) = (
-            binding(self.stream.hits),
-            self.stream.surfaces.and_then(binding),
-            self.lighting.bind(ctx.registry),
+            written(ctx, self.io.hits),
+            written(ctx, self.io.surfaces),
+            HitLighting::read(ctx, &self.io.lit),
         ) else {
             return None;
         };
+        let last = LastFrame::read(ctx, &self.io.last, self.screen_hits);
         let mut entries = vec![
-            entry(0, frame),
-            entry(8, paths),
-            entry(10, texels),
-            entry(11, hits),
-            entry(12, surfaces),
+            entry(0, &frame),
+            entry(8, &paths),
+            entry(10, &texels),
+            entry(11, &hits),
+            entry(12, &surfaces),
             entry(17, &self.answer_buffer),
-            entry(26, rays),
+            entry(26, &rays),
         ];
         entries.extend_from_slice(outputs);
-        entries.extend(lit);
-        entries.extend(self.seen.bind(ctx.registry, self.screen_hits));
+        entries.extend(self.lighting.bind(&lit));
+        entries.extend(self.seen.bind(&last));
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
@@ -775,17 +808,44 @@ impl HitReader {
     }
 }
 
+/// The pins of a bounce's and the last hits' light query and paths' light.
+#[derive(Clone, Copy)]
+struct QueuePorts {
+    light_header: Port<Buffer>,
+    light_queries: Port<Buffer>,
+    hit_light: Port<Buffer>,
+}
+
+impl QueuePorts {
+    fn declare(io: &mut Io, batch: &LightBatch) -> Self {
+        let kept = Access::StorageReadWrite;
+        Self {
+            light_header: io.modify(batch.header, batch.header_contract(), kept),
+            light_queries: io.modify(batch.queries, batch.queries_contract(), kept),
+            hit_light: io.modify("gi_reflect_hit_light", REFLECT_HIT_LIGHT, kept),
+        }
+    }
+
+    fn written(&self, ctx: &PassContext) -> Option<[wgpu::Buffer; 3]> {
+        Some([
+            written(ctx, self.light_header)?,
+            written(ctx, self.light_queries)?,
+            written(ctx, self.hit_light)?,
+        ])
+    }
+}
+
 /// One bounce: what the last stream's rays met, into their paths, and the
 /// next stream, packed: the rays of the paths that go on.
 pub struct GiReflectBouncePass {
     name: &'static str,
     scope: &'static str,
-    batch: LightBatch,
+    decls: Vec<PortDecl>,
+    queue: QueuePorts,
+    out_ports: PathPorts,
     hits: HitReader,
     out: PathRays,
     finish: Finish,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
 impl GiReflectBouncePass {
@@ -805,6 +865,7 @@ impl GiReflectBouncePass {
             ("GIReflectBounce2", "GI reflections: bounce 2"),
             ("GIReflectBounce3", "GI reflections: bounce 3"),
         ][bounce as usize];
+        let mut io = Io::default();
         let hits = HitReader::new(
             device,
             "reflect_bounce",
@@ -820,25 +881,17 @@ impl GiReflectBouncePass {
                 storage(34, false),
                 storage(36, false),
             ],
+            &mut io,
         );
         let finish = Finish::new(device, &out);
-        let mut reads = hits.reads();
-        reads.extend([batch.header, batch.queries, REFLECT_HIT_LIGHT]);
-        let mut writes = out.writes();
-        writes.extend([
-            REFLECT_PATHS,
-            REFLECT_HIT_LIGHT,
-            batch.header,
-            batch.queries,
-            radiance_cache::SLOTS,
-            radiance_cache::ENTRIES,
-        ]);
+        let queue = QueuePorts::declare(&mut io, &batch);
+        let out_ports = out.declare(&mut io);
         Self {
             name,
             scope,
-            reads: helio_frame_api::static_names(&reads),
-            writes: helio_frame_api::static_names(&writes),
-            batch,
+            decls: io.into_ports(),
+            queue,
+            out_ports,
             hits,
             out,
             finish,
@@ -851,17 +904,8 @@ impl RenderPass for GiReflectBouncePass {
         self.name
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        HitLighting::declare(builder);
-        LastFrame::declare(builder);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -872,15 +916,10 @@ impl RenderPass for GiReflectBouncePass {
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.out.answers.begin();
         self.out.rows = None;
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let (Some(light_header), Some(light_queries), Some(hit_light)) = (
-            binding(self.batch.header),
-            binding(self.batch.queries),
-            binding(REFLECT_HIT_LIGHT),
-        ) else {
+        let Some([light_header, light_queries, hit_light]) = self.queue.written(ctx) else {
             return Ok(());
         };
-        self.out.begin(ctx);
+        self.out.begin(ctx, &self.out_ports);
         let Some(rows) = &self.out.rows else {
             return Ok(());
         };
@@ -894,9 +933,9 @@ impl RenderPass for GiReflectBouncePass {
                     .as_ref()
                     .expect("gi_reflections bounce has origins"),
             ),
-            entry(33, light_header),
-            entry(34, light_queries),
-            entry(36, hit_light),
+            entry(33, &light_header),
+            entry(34, &light_queries),
+            entry(36, &hit_light),
         ];
         let Some((group, header)) = self.hits.bind(ctx, &outputs) else {
             return Ok(());
@@ -913,7 +952,7 @@ impl RenderPass for GiReflectBouncePass {
             });
             pass.set_bind_group(0, Some(&group), &[]);
             pass.set_pipeline(&self.hits.pipeline);
-            pass.dispatch_workgroups_indirect(header, 0);
+            pass.dispatch_workgroups_indirect(&header, 0);
             pass.set_bind_group(0, Some(&finish), &[]);
             pass.set_pipeline(&self.finish.pipeline);
             pass.dispatch_workgroups(1, 1, 1);
@@ -922,19 +961,18 @@ impl RenderPass for GiReflectBouncePass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        self.out.publish(frame, self.name);
+    fn publish(&self, ports: &mut PassIo) {
+        self.out.publish(&self.out_ports, ports);
     }
 }
 
 /// What each path's last ray met, lit from the cache and (where finer than
 /// the cache or uncached) queued for direct light sampling (`reflect_last`).
 pub struct GiReflectLightPass {
-    batch: LightBatch,
+    decls: Vec<PortDecl>,
+    queue: QueuePorts,
     hits: HitReader,
     header: helio_core::shader::DeferredCompute,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
 impl GiReflectLightPass {
@@ -947,6 +985,7 @@ impl GiReflectLightPass {
         answers: Arc<stream::Answers>,
         screen_hits: bool,
     ) -> Self {
+        let mut io = Io::default();
         let hits = HitReader::new(
             device,
             "reflect_last",
@@ -955,6 +994,7 @@ impl GiReflectLightPass {
             answers,
             screen_hits,
             &[storage(33, false), storage(34, false), storage(36, false)],
+            &mut io,
         );
         let header = compute(
             device,
@@ -963,20 +1003,10 @@ impl GiReflectLightPass {
             "reflect_light_header",
             &[],
         );
-        let mut reads = hits.reads();
-        reads.extend([batch.header, batch.queries, REFLECT_HIT_LIGHT]);
-        let writes = vec![
-            REFLECT_PATHS,
-            REFLECT_HIT_LIGHT,
-            batch.header,
-            batch.queries,
-            radiance_cache::SLOTS,
-            radiance_cache::ENTRIES,
-        ];
+        let queue = QueuePorts::declare(&mut io, &batch);
         Self {
-            reads: helio_frame_api::static_names(&reads),
-            writes: helio_frame_api::static_names(&writes),
-            batch,
+            decls: io.into_ports(),
+            queue,
             hits,
             header,
         }
@@ -988,32 +1018,18 @@ impl RenderPass for GiReflectLightPass {
         "GIReflectLight"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        HitLighting::declare(builder);
-        LastFrame::declare(builder);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let (Some(light_header), Some(light_queries), Some(hit_light)) = (
-            binding(self.batch.header),
-            binding(self.batch.queries),
-            binding(REFLECT_HIT_LIGHT),
-        ) else {
+        let Some([light_header, light_queries, hit_light]) = self.queue.written(ctx) else {
             return Ok(());
         };
         let outputs = [
-            entry(33, light_header),
-            entry(34, light_queries),
-            entry(36, hit_light),
+            entry(33, &light_header),
+            entry(34, &light_queries),
+            entry(36, &hit_light),
         ];
         let Some((group, header)) = self.hits.bind(ctx, &outputs) else {
             return Ok(());
@@ -1028,7 +1044,7 @@ impl RenderPass for GiReflectLightPass {
             });
             pass.set_bind_group(0, Some(&group), &[]);
             pass.set_pipeline(&self.hits.pipeline);
-            pass.dispatch_workgroups_indirect(header, 0);
+            pass.dispatch_workgroups_indirect(&header, 0);
             pass.set_pipeline(&self.header);
             pass.dispatch_workgroups(1, 1, 1);
         }
@@ -1037,12 +1053,24 @@ impl RenderPass for GiReflectLightPass {
     }
 }
 
+/// The pins of [`GiReflectShadowPass`].
+#[derive(Clone, Copy)]
+struct ReflectShadowPorts {
+    frame: Port<Buffer>,
+    hit_light: Port<Buffer>,
+    hit_head: Port<Buffer>,
+    light_header: Port<Buffer>,
+    samples: Port<Buffer>,
+    shadows: StreamPorts,
+}
+
 /// Reflection hits' light samples into shadow rays (`reflect_shadow`).
 pub struct GiReflectShadowPass {
+    decls: Vec<PortDecl>,
+    io: ReflectShadowPorts,
     signal: Signal,
     bounces: u32,
     shadows: Stream,
-    batch: LightBatch,
     answers: Arc<stream::Answers>,
     /// The shadow stream's header, and this frame's rows.
     shadow_header: wgpu::Buffer,
@@ -1051,8 +1079,6 @@ pub struct GiReflectShadowPass {
     shadow: helio_core::shader::DeferredCompute,
     header: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
 impl GiReflectShadowPass {
@@ -1085,31 +1111,28 @@ impl GiReflectShadowPass {
             "reflect_shadow_header",
             &[],
         );
+        let kept = Access::StorageReadWrite;
+        let mut io = Io::default();
+        let ports = ReflectShadowPorts {
+            frame: io.optional("gi_reflect_frame", REFLECT_FRAME),
+            hit_light: io.modify("gi_reflect_hit_light", REFLECT_HIT_LIGHT, kept),
+            hit_head: io.modify("gi_reflect_hit_head", REFLECT_HIT_HEAD, kept),
+            light_header: io.optional(batch.header, batch.header_contract()),
+            samples: io.optional(batch.samples, batch.samples_contract()),
+            shadows: shadows.declare_owner(&mut io),
+        };
         Self {
+            decls: io.into_ports(),
+            io: ports,
             shadow,
             header,
             layout,
             shadow_header: stream::header_buffer(device, "GI reflect shadow header"),
             buffers: None,
             cache: helio_core::gpu_cache::GpuCache::new(),
-            reads: helio_frame_api::static_names(&[
-                REFLECT_FRAME,
-                REFLECT_HIT_LIGHT,
-                REFLECT_HIT_HEAD,
-                batch.header,
-                batch.samples,
-            ]),
-            writes: helio_frame_api::static_names(&[
-                REFLECT_HIT_LIGHT,
-                REFLECT_HIT_HEAD,
-                shadows.header,
-                shadows.rays,
-                shadows.hits,
-            ]),
             signal,
             bounces,
             shadows,
-            batch,
             answers,
         }
     }
@@ -1120,24 +1143,19 @@ impl RenderPass for GiReflectShadowPass {
         "GIReflectShadow"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.answers.begin();
         self.buffers = None;
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
         let (Some(frame), Some(hit_light), Some(hit_head), Some(light_header), Some(samples)) = (
-            binding(REFLECT_FRAME),
-            binding(REFLECT_HIT_LIGHT),
-            binding(REFLECT_HIT_HEAD),
-            binding(self.batch.header),
-            binding(self.batch.samples),
+            written(ctx, self.io.frame),
+            written(ctx, self.io.hit_light),
+            written(ctx, self.io.hit_head),
+            written(ctx, self.io.light_header),
+            written(ctx, self.io.samples),
         ) else {
             return Ok(());
         };
@@ -1152,7 +1170,12 @@ impl RenderPass for GiReflectShadowPass {
         let buffers =
             &*self
                 .buffers
-                .insert(StreamBuffers::of_frame(ctx, &stream, &self.shadow_header));
+                .insert(StreamBuffers::of_frame(
+                    ctx,
+                    &stream,
+                    &self.io.shadows,
+                    &self.shadow_header,
+                ));
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
@@ -1160,14 +1183,14 @@ impl RenderPass for GiReflectShadowPass {
                 label: Some("GI reflect shadow"),
                 layout: &self.layout,
                 entries: &[
-                    entry(0, frame),
-                    entry(33, light_header),
-                    entry(35, samples),
-                    entry(36, hit_light),
+                    entry(0, &frame),
+                    entry(33, &light_header),
+                    entry(35, &samples),
+                    entry(36, &hit_light),
                     entry(37, &buffers.rays),
                     entry(38, &buffers.hits),
                     entry(40, &buffers.header),
-                    entry(42, hit_head),
+                    entry(42, &hit_head),
                 ],
             },
         );
@@ -1183,26 +1206,36 @@ impl RenderPass for GiReflectShadowPass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo) {
         if let Some(buffers) = &self.buffers {
-            buffers.publish(&self.shadows, frame, "GIReflectShadow");
+            buffers.publish(&self.io.shadows, ports);
         }
     }
+}
+
+/// The pins of [`GiReflectResolvePass`].
+#[derive(Clone, Copy)]
+struct ReflectResolvePorts {
+    frame: Port<Buffer>,
+    paths: Port<Buffer>,
+    hit_light: Port<Buffer>,
+    hit_head: Port<Buffer>,
+    shadow_hits: Port<Buffer>,
+    signal: [Port<Texture>; 2],
 }
 
 /// Resolves reflection hits (`paths` + shadowed direct light) into the
 /// denoiser's signal textures (`reflect_resolve`).
 pub struct GiReflectResolvePass {
+    decls: Vec<PortDecl>,
+    io: ReflectResolvePorts,
     signal: Signal,
-    shadows: Stream,
     shadow_word: AnswerWord,
     answer_buffer: wgpu::Buffer,
     outputs: Option<([wgpu::Texture; 2], [wgpu::TextureView; 2], [u32; 2])>,
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
 impl GiReflectResolvePass {
@@ -1230,23 +1263,25 @@ impl GiReflectResolvePass {
             storage(42, false),
         ];
         let (layout, pipeline) = kernel(device, "reflect_resolve", &entries, &[]);
+        let mut io = Io::default();
+        let ports = ReflectResolvePorts {
+            frame: io.optional("gi_reflect_frame", REFLECT_FRAME),
+            paths: io.optional("gi_reflect_paths", REFLECT_PATHS),
+            hit_light: io.optional("gi_reflect_hit_light", REFLECT_HIT_LIGHT),
+            hit_head: io.optional("gi_reflect_hit_head", REFLECT_HIT_HEAD),
+            shadow_hits: io.optional(shadows.hits, shadows.hits_contract()),
+            signal: [0, 1].map(|i| io.publish(signal.input(i).name, signal.input(i))),
+        };
         Self {
+            decls: io.into_ports(),
+            io: ports,
             shadow_word,
             answer_buffer,
             outputs: None,
             layout,
             pipeline,
             cache: helio_core::gpu_cache::GpuCache::new(),
-            reads: helio_frame_api::static_names(&[
-                REFLECT_FRAME,
-                REFLECT_PATHS,
-                REFLECT_HIT_LIGHT,
-                REFLECT_HIT_HEAD,
-                shadows.hits,
-            ]),
-            writes: helio_frame_api::static_names(&signal.inputs),
             signal,
-            shadows,
         }
     }
 
@@ -1262,23 +1297,18 @@ impl RenderPass for GiReflectResolvePass {
         "GIReflectResolve"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.shadow_word.write(ctx.queue);
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
         let (Some(frame), Some(paths), Some(hit_light), Some(hit_head), Some(shadow_hits)) = (
-            binding(REFLECT_FRAME),
-            binding(REFLECT_PATHS),
-            binding(REFLECT_HIT_LIGHT),
-            binding(REFLECT_HIT_HEAD),
-            binding(self.shadows.hits),
+            written(ctx, self.io.frame),
+            written(ctx, self.io.paths),
+            written(ctx, self.io.hit_light),
+            written(ctx, self.io.hit_head),
+            written(ctx, self.io.shadow_hits),
         ) else {
             self.outputs = None;
             return Ok(());
@@ -1320,14 +1350,14 @@ impl RenderPass for GiReflectResolvePass {
                 label: Some("GI reflect resolve"),
                 layout: &self.layout,
                 entries: &[
-                    entry(0, frame),
-                    entry(8, paths),
+                    entry(0, &frame),
+                    entry(8, &paths),
                     view_entry(15, signal0),
                     view_entry(16, signal1),
                     entry(17, &self.answer_buffer),
-                    entry(36, hit_light),
-                    entry(41, shadow_hits),
-                    entry(42, hit_head),
+                    entry(36, &hit_light),
+                    entry(41, &shadow_hits),
+                    entry(42, &hit_head),
                 ],
             },
         );
@@ -1342,20 +1372,55 @@ impl RenderPass for GiReflectResolvePass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo) {
         if let Some((_, views, _)) = &self.outputs {
-            for (name, view) in self.signal.inputs.iter().zip(views) {
-                frame.write_texture_binding(*name, view, "GIReflectResolve");
+            for (port, view) in self.io.signal.into_iter().zip(views) {
+                ports.publish_view(port, view);
             }
         }
     }
 }
 
+/// The reflections node's pins.
+#[derive(Clone, Copy)]
+pub struct GiReflectionPorts {
+    pub depth: Port<Texture>,
+    pub normal: Port<Texture>,
+    pub orm: Port<Texture>,
+    pub surface: Opt<Texture>,
+    pub layer: Port<Texture>,
+}
+
+impl Ports for GiReflectionPorts {
+    fn declare(io: &mut Io) -> Self {
+        let g = GBufferIn::declare(io);
+        Self {
+            depth: g.depth,
+            normal: g.normal,
+            orm: g.orm,
+            surface: g.surface,
+            layer: io.entry("indirect_specular", INDIRECT_SPECULAR_LAYERS),
+        }
+    }
+}
+
+/// The pins of [`GiReflectApplyPass`].
+#[derive(Clone, Copy)]
+struct ApplyPorts {
+    gbuffer: GBufferIn,
+    radiance: Opt<Texture>,
+    lit: HitPorts,
+    layer: Port<Texture>,
+}
+
 /// The frame's indirect-specular layer at every pixel.
 pub struct GiReflectApplyPass {
-    /// The radiance read: the denoiser's output, or the signal itself.
-    filtered: Filtered,
-    layer: &'static str,
+    decls: Vec<PortDecl>,
+    io: ApplyPorts,
+    /// The layer's texture, and its size.
+    target: Option<(wgpu::TextureView, [u32; 2])>,
+    /// Whether this frame traced into it.
+    traced: bool,
     /// This pass's copy of the frame, flagged with what `filtered` is.
     frame: wgpu::Buffer,
     gpu: GpuReflectFrame,
@@ -1363,7 +1428,6 @@ pub struct GiReflectApplyPass {
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
-    reads: &'static [&'static str],
 }
 
 impl GiReflectApplyPass {
@@ -1371,7 +1435,6 @@ impl GiReflectApplyPass {
         device: &wgpu::Device,
         config: ReflectionConfig,
         filtered: Filtered,
-        layer: &'static str,
     ) -> Self {
         let mut entries = surface_entries().to_vec();
         entries.extend([
@@ -1380,12 +1443,13 @@ impl GiReflectApplyPass {
         ]);
         entries.extend(HitLighting::entries());
         let (layout, pipeline) = kernel(device, "reflect_apply", &entries, &[]);
-        let mut reads = vec![
-            helio_frame_api::gbuffer::GROUP,
-            helio_frame_api::gbuffer::DEPTH,
-            filtered.textures[0],
-        ];
-        reads.extend(HitLighting::READS);
+        let mut io = Io::default();
+        let ports = ApplyPorts {
+            gbuffer: GBufferIn::declare(&mut io),
+            radiance: io.maybe("radiance", filtered.textures[0]),
+            lit: HitPorts::declare(&mut io, false),
+            layer: io.entry("indirect_specular", INDIRECT_SPECULAR_LAYERS),
+        };
         let mut gpu = GpuReflectFrame::default();
         gpu.info[0] = config.block.side();
         gpu.tuning[0] = config.max_roughness;
@@ -1395,6 +1459,10 @@ impl GiReflectApplyPass {
             0
         };
         Self {
+            decls: io.into_ports(),
+            io: ports,
+            target: None,
+            traced: false,
             frame: buffer(
                 device,
                 "GI reflect apply frame",
@@ -1406,9 +1474,6 @@ impl GiReflectApplyPass {
             layout,
             pipeline,
             cache: helio_core::gpu_cache::GpuCache::new(),
-            reads: helio_frame_api::static_names(&reads),
-            filtered,
-            layer,
         }
     }
 }
@@ -1418,24 +1483,8 @@ impl RenderPass for GiReflectApplyPass {
         "GIReflectApply"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(helio_frame_api::gbuffer::GROUP);
-        builder.read_optional(helio_frame_api::gbuffer::SURFACE);
-        HitLighting::declare(builder);
-        builder.write_color_raw(
-            self.layer,
-            wgpu::TextureFormat::Rgba16Float,
-            ResourceSize::ScaledInternal { divisor: 1 },
-        );
-        builder.with_extra_usage(
-            wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-        );
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -1447,36 +1496,38 @@ impl RenderPass for GiReflectApplyPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let radiance = ctx
-            .registry
-            .texture_view(helio_core::ResourceKey::new(self.filtered.textures[0]));
-        let (Some(g), Some(radiance), Some(layer), Some(lit)) = (
-            gbuffer(ctx.registry, ctx.depth),
-            radiance,
-            ctx.resource_pool.get_view(self.layer),
-            self.lighting.bind(ctx.registry),
+        self.traced = false;
+        // Nothing traced this frame: no layer is published, so the lighting
+        // keeps its probes of the environment.
+        let (Some(radiance), Some(lit)) = (
+            ctx.try_view(self.io.radiance),
+            HitLighting::read(ctx, &self.io.lit),
         ) else {
-            // Nothing traced this frame: the layer covers nothing, so the
-            // lighting keeps its probes of the environment.
-            if let Some(layer) = ctx.resource_pool.get_view(self.layer) {
-                let mut cmds = ctx.graphics_cmds();
-                drop(cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("GI reflections: nothing"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: layer,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                }));
-            }
+            return Ok(());
+        };
+        let g = gbuffer_views(ctx, &self.io.gbuffer);
+        let size = [ctx.width.max(1), ctx.height.max(1)];
+        if self.target.as_ref().is_none_or(|(_, s)| *s != size) {
+            let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("GI reflection layer"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            self.target = Some((texture.create_view(&Default::default()), size));
+        }
+        let Some((layer, _)) = &self.target else {
             return Ok(());
         };
         let mut gpu = self.gpu;
@@ -1485,8 +1536,8 @@ impl RenderPass for GiReflectApplyPass {
         }
         helio_core::upload::write_buffer(ctx.queue, &self.frame, 0, bytemuck::bytes_of(&gpu));
         let mut entries = surface_bindings(&self.frame, ctx.camera, &g).to_vec();
-        entries.extend([view_entry(6, layer), view_entry(13, radiance)]);
-        entries.extend(lit);
+        entries.extend([view_entry(6, layer), view_entry(13, &radiance)]);
+        entries.extend(self.lighting.bind(&lit));
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
@@ -1505,7 +1556,14 @@ impl RenderPass for GiReflectApplyPass {
             &group,
             &[(&self.pipeline, groups(size))],
         );
+        self.traced = true;
         Ok(())
+    }
+
+    fn publish(&self, ports: &mut PassIo) {
+        if let Some((view, _)) = self.target.as_ref().filter(|_| self.traced) {
+            ports.publish_view(self.io.layer, view);
+        }
     }
 }
 
@@ -1514,7 +1572,15 @@ impl RenderPass for GiReflectApplyPass {
 pub(crate) fn build(
     build: &mut helio_feature_api::NodeBuild<'_, '_>,
     config: ReflectionConfig,
-    layer: &'static str,
+) -> Result<(), String> {
+    // The passes are the reflections node's private stages; its pins are
+    // [`GiReflectionPorts`].
+    build.hidden(|build| add_reflections(build, config))
+}
+
+fn add_reflections(
+    build: &mut helio_feature_api::NodeBuild<'_, '_>,
+    config: ReflectionConfig,
 ) -> Result<(), String> {
     // The denoiser reads the frame's history; asked for here so its
     // publisher's passes come before the denoiser's.
@@ -1589,7 +1655,7 @@ pub(crate) fn build(
     )));
     let filtered = denoise::filter(build, &signal)?;
     build.graph.add_pass(Box::new(GiReflectApplyPass::new(
-        &device, config, filtered, layer,
+        &device, config, filtered,
     )));
     Ok(())
 }

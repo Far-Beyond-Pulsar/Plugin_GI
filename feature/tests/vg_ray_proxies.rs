@@ -569,7 +569,7 @@ impl Harness {
         read(
             &self.device,
             &self.queue,
-            self.renderer.find_pass::<GiPass>().unwrap().probes(),
+            self.renderer.buffer_of(helio_pass_gi::GI_PROBES).expect("the probes"),
         )
     }
 }

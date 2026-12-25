@@ -72,7 +72,11 @@ fn a_mesh_scene_s_probes_trace_its_meshes_on_frames_with_a_tlas() {
                 config.surface_format,
             );
     assert!(
-        renderer.find_pass::<MeshRayPass>().is_some(),
+        renderer
+            .graph_timeline()
+            .passes
+            .iter()
+            .any(|pass| pass.name.starts_with("MeshRays ")),
         "no mesh tracer in the graph: {:?}",
         renderer.pipeline_status()
     );
@@ -105,7 +109,7 @@ fn a_mesh_scene_s_probes_trace_its_meshes_on_frames_with_a_tlas() {
         read(
             &device,
             &queue,
-            renderer.find_pass::<GiPass>().unwrap().probes(),
+            renderer.buffer_of(helio_pass_gi::GI_PROBES).expect("the probes"),
         )
     };
     // No TLAS published: every ray misses, and the probes hold.
@@ -167,7 +171,11 @@ fn without_ray_queries_a_mesh_scene_has_no_gi() {
                 config.surface_format,
             );
     assert!(
-        renderer.find_pass::<GiPass>().is_none(),
+        !renderer
+            .graph_timeline()
+            .passes
+            .iter()
+            .any(|pass| pass.name == "GI"),
         "GI without a tracer"
     );
     let target = device.create_texture(&wgpu::TextureDescriptor {

@@ -467,8 +467,8 @@ pub fn preset() -> helio_presets::PresetGraph {
 /// measurement, not a frame's work.
 pub fn dump_reference(renderer: &helio::Renderer, prefix: &str) {
     let Some(image) = renderer
-        .find_pass::<helio_pass_reference::ReferenceDisplay>()
-        .and_then(helio_pass_reference::ReferenceDisplay::image)
+        .offered(helio_pass_reference::REFERENCE_HANDLE)
+        .and_then(|reference| reference.image())
     else {
         eprintln!("[reference] no reference image: show debug view 62 or 63");
         return;

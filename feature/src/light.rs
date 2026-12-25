@@ -34,19 +34,23 @@
 //! sample are weighted against each other (the balance heuristic), both the
 //! cell's direct light.
 
-use helio_core::{PassContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Access, Buffer, Io, Opt, Port, PortDecl, Texture};
+use helio_core::{PassContext, PassIo, PortReads, RenderPass, Result as HelioResult};
 use helio_frame_api::lighting::sky::{
-    sky_radiance_sampler, sky_radiance_stand_in, SKY_FRAME, SKY_FRAME_BYTES, SKY_RADIANCE,
+    sky_radiance_sampler, SKY_FRAME, SKY_FRAME_BYTES, SKY_RADIANCE,
     SKY_RADIANCE_SNIPPET, SKY_SNIPPET,
 };
 use helio_frame_api::rays::light_samples::{
-    self, LightBatch, LightBatchBuffers, LightPdfBatch, LightPdfBatchBuffers,
+    self, LightBatch, LightBatchBuffers, LightBatchPorts, LightPdfBatch, LightPdfBatchBuffers,
+    LightPdfBatchPorts,
 };
 use helio_frame_api::rays::radiance_cache::{self, RadianceCacheFrame};
-use helio_frame_api::rays::stream::{self, Stream, StreamBuffers};
+use helio_frame_api::rays::stream::{self, Stream, StreamBuffers, StreamPorts};
 use helio_frame_api::sampling::HASH_SNIPPET;
 
 use crate::cache::{CACHE_LIST, CACHE_PLAN, CELL_PENDING};
+use crate::gather::optional_surfaces;
+use crate::written;
 use crate::{
     buffer, compute, entry, storage, uniform, GiConfig, FRAME_BYTES, GI_ANSWERED,
     GI_COMMON_SNIPPET, GI_FRAME, GI_LISTS, GI_PENDING, GI_PROBES, GI_RAYS_SNIPPET,
@@ -121,6 +125,67 @@ fn cache_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
 }
 
 /// What [`GiLightPass`] writes in a frame.
+/// The radiance cache's columns a pass that lights its cells reads.
+#[derive(Clone, Copy)]
+struct CachePorts {
+    frame: Port<Buffer>,
+    slots: Port<Buffer>,
+    entries: Port<Buffer>,
+    plan: Port<Buffer>,
+    list: Port<Buffer>,
+}
+
+impl CachePorts {
+    /// `claims`: the pass writes the cache's slots and entries.
+    fn declare(io: &mut Io, claims: bool) -> Self {
+        let written_column = |io: &mut Io, label, contract| {
+            if claims {
+                io.modify(label, contract, Access::StorageReadWrite)
+            } else {
+                io.optional(label, contract)
+            }
+        };
+        Self {
+            frame: io.optional("radiance_cache_frame", radiance_cache::FRAME),
+            slots: written_column(io, "radiance_cache_slots", radiance_cache::SLOTS),
+            entries: written_column(io, "radiance_cache_entries", radiance_cache::ENTRIES),
+            plan: io.optional("gi_cache_plan", CACHE_PLAN),
+            list: io.optional("gi_cache_list", CACHE_LIST),
+        }
+    }
+
+    fn written(&self, ctx: &PassContext) -> Option<[wgpu::Buffer; 5]> {
+        Some([
+            written(ctx, self.frame)?,
+            written(ctx, self.slots)?,
+            written(ctx, self.entries)?,
+            written(ctx, self.plan)?,
+            written(ctx, self.list)?,
+        ])
+    }
+}
+
+/// The pins of [`GiLightPass`].
+#[derive(Clone, Copy)]
+struct LightPorts {
+    frame: Port<Buffer>,
+    probes: Port<Buffer>,
+    lists: Port<Buffer>,
+    trace: Port<Buffer>,
+    answered: Port<Buffer>,
+    rays: Port<Buffer>,
+    hits: Port<Buffer>,
+    surfaces: Port<Buffer>,
+    sky_frame: Opt<Buffer>,
+    sky_radiance: Port<Texture>,
+    cache: CachePorts,
+    pending: Port<Buffer>,
+    probe_emission: Port<Buffer>,
+    cells: Port<Buffer>,
+    batch: LightBatchPorts,
+    pdfs: LightPdfBatchPorts,
+}
+
 struct LightRows {
     lights: LightBatchBuffers,
     pdfs: LightPdfBatchBuffers,
@@ -132,6 +197,8 @@ struct LightRows {
 /// The hits' light from the cache, and the cache rays' light queries (module
 /// docs).
 pub struct GiLightPass {
+    decls: Vec<PortDecl>,
+    io: LightPorts,
     rays: Stream,
     batch: LightBatch,
     light_header: wgpu::Buffer,
@@ -146,11 +213,8 @@ pub struct GiLightPass {
     light: helio_core::shader::DeferredCompute,
     header: helio_core::shader::DeferredCompute,
     no_atmosphere: wgpu::Buffer,
-    no_sky_radiance: wgpu::TextureView,
     sky_radiance_sampler: wgpu::Sampler,
     cache: helio_core::gpu_cache::GpuCache,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
 impl GiLightPass {
@@ -201,24 +265,28 @@ impl GiLightPass {
         ];
         constants.extend(crate::hit_stats(stats, "probes", &PROBE_HIT_STATS));
         constants.extend(crate::hit_stats(stats, "cache", &CACHE_HIT_STATS));
-        let mut reads = vec![
-            GI_FRAME,
-            GI_PROBES,
-            GI_LISTS,
-            GI_TRACE,
-            GI_ANSWERED,
-            rays.rays,
-            rays.hits,
-            SKY_FRAME,
-            SKY_RADIANCE,
-            radiance_cache::FRAME,
-            radiance_cache::SLOTS,
-            radiance_cache::ENTRIES,
-            CACHE_PLAN,
-            CACHE_LIST,
-        ];
-        reads.extend(rays.surfaces);
+        let mut io = Io::default();
+        let ports = LightPorts {
+            frame: io.optional("gi_frame", GI_FRAME),
+            probes: io.optional("gi_probes", GI_PROBES),
+            lists: io.optional("gi_lists", GI_LISTS),
+            trace: io.optional("gi_trace", GI_TRACE),
+            answered: io.modify("gi_answered", GI_ANSWERED, Access::StorageReadWrite),
+            rays: io.optional(rays.rays, rays.rays_contract()),
+            hits: io.optional(rays.hits, rays.hits_contract()),
+            surfaces: optional_surfaces(&mut io, &rays),
+            sky_frame: io.maybe("sky_frame", SKY_FRAME),
+            sky_radiance: io.optional("sky_radiance", SKY_RADIANCE),
+            cache: CachePorts::declare(&mut io, true),
+            pending: io.publish("gi_pending", GI_PENDING),
+            probe_emission: io.publish("gi_probe_emission", crate::GI_PROBE_EMISSION),
+            cells: io.publish("gi_cell_pending", CELL_PENDING),
+            batch: batch.declare_owner(&mut io),
+            pdfs: pdf_batch.declare_owner(&mut io),
+        };
         Self {
+            decls: io.into_ports(),
+            io: ports,
             light: compute(device, &module, &pipeline_layout, "gi_light", &constants),
             header: compute(
                 device,
@@ -240,25 +308,8 @@ impl GiLightPass {
                 SKY_FRAME_BYTES,
                 uniform_usage,
             ),
-            no_sky_radiance: sky_radiance_stand_in(device),
             sky_radiance_sampler: sky_radiance_sampler(device),
             cache: helio_core::gpu_cache::GpuCache::new(),
-            reads: helio_frame_api::static_names(&reads),
-            writes: helio_frame_api::static_names(&[
-                GI_PENDING,
-                crate::GI_PROBE_EMISSION,
-                CELL_PENDING,
-                GI_ANSWERED,
-                radiance_cache::SLOTS,
-                radiance_cache::ENTRIES,
-                batch.header,
-                batch.queries,
-                batch.samples,
-                pdf_batch.header,
-                pdf_batch.queries,
-                pdf_batch.densities,
-                pdf_batch.radiances,
-            ]),
             rays,
             batch,
             pdf_batch,
@@ -271,17 +322,12 @@ impl RenderPass for GiLightPass {
         "GILight"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.rows = None;
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
         let (
             Some(frame),
             Some(probes),
@@ -291,42 +337,27 @@ impl RenderPass for GiLightPass {
             Some(rays),
             Some(hits),
             Some(surfaces),
-            Some(cache_frame),
-            Some(slots),
-            Some(entries),
-            Some(plan),
-            Some(list),
+            Some([cache_frame, slots, entries, plan, list]),
         ) = (
-            binding(GI_FRAME),
-            binding(GI_PROBES),
-            binding(GI_LISTS),
-            binding(GI_TRACE),
-            binding(GI_ANSWERED),
-            binding(self.rays.rays),
-            binding(self.rays.hits),
-            self.rays.surfaces.and_then(binding),
-            binding(radiance_cache::FRAME),
-            binding(radiance_cache::SLOTS),
-            binding(radiance_cache::ENTRIES),
-            binding(CACHE_PLAN),
-            binding(CACHE_LIST),
+            written(ctx, self.io.frame),
+            written(ctx, self.io.probes),
+            written(ctx, self.io.lists),
+            written(ctx, self.io.trace),
+            written(ctx, self.io.answered),
+            written(ctx, self.io.rays),
+            written(ctx, self.io.hits),
+            written(ctx, self.io.surfaces),
+            self.io.cache.written(ctx),
         )
         else {
             return Ok(());
         };
         // The sky as the atmosphere publishes it, if any.
-        let atmosphere = ctx
-            .registry
-            .get(helio_core::ResourceKey::<&wgpu::Buffer>::new(SKY_FRAME))
-            .unwrap_or(&self.no_atmosphere);
-        let sky_radiance = ctx
-            .registry
-            .get(helio_core::ResourceKey::<&wgpu::TextureView>::new(
-                SKY_RADIANCE,
-            ))
-            .unwrap_or(&self.no_sky_radiance);
-        let lease = |name, label, count: u32, bytes: u64| {
-            ctx.lease_buffer(name, label, u64::from(count) * bytes)
+        let sky_frame = ctx.try_buffer(self.io.sky_frame);
+        let atmosphere = sky_frame.as_ref().unwrap_or(&self.no_atmosphere);
+        let sky_radiance = ctx.view(self.io.sky_radiance);
+        let lease = |port, label, count: u32, bytes: u64| {
+            ctx.lease_buffer(port, label, u64::from(count) * bytes)
         };
         let LightRows {
             lights,
@@ -335,22 +366,32 @@ impl RenderPass for GiLightPass {
             probe_emission,
             cells,
         } = &*self.rows.insert(LightRows {
-            lights: LightBatchBuffers::of_frame(ctx, &self.batch, &self.light_header),
-            pdfs: LightPdfBatchBuffers::of_frame(ctx, &self.pdf_batch, &self.pdf_header),
+            lights: LightBatchBuffers::of_frame(
+                ctx,
+                &self.batch,
+                &self.io.batch,
+                &self.light_header,
+            ),
+            pdfs: LightPdfBatchBuffers::of_frame(
+                ctx,
+                &self.pdf_batch,
+                &self.io.pdfs,
+                &self.pdf_header,
+            ),
             pending: lease(
-                GI_PENDING,
+                self.io.pending,
                 "GI pending light",
                 self.rays.capacity,
                 PENDING_BYTES,
             ),
             probe_emission: lease(
-                crate::GI_PROBE_EMISSION,
+                self.io.probe_emission,
                 "GI probe emission",
                 crate::MAX_RAYS,
                 8,
             ),
             cells: lease(
-                CELL_PENDING,
+                self.io.cells,
                 "GI cell pending light",
                 self.cache_rays,
                 CELL_PENDING_BYTES,
@@ -363,33 +404,33 @@ impl RenderPass for GiLightPass {
                 label: Some("GI light"),
                 layout: &self.layout,
                 entries: &[
-                    entry(0, frame),
-                    entry(1, probes),
-                    entry(2, lists),
+                    entry(0, &frame),
+                    entry(1, &probes),
+                    entry(2, &lists),
                     entry(3, atmosphere),
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: wgpu::BindingResource::TextureView(sky_radiance),
+                        resource: wgpu::BindingResource::TextureView(&sky_radiance),
                     },
                     wgpu::BindGroupEntry {
                         binding: 24,
                         resource: wgpu::BindingResource::Sampler(&self.sky_radiance_sampler),
                     },
-                    entry(5, trace),
-                    entry(6, hits),
-                    entry(7, surfaces),
+                    entry(5, &trace),
+                    entry(6, &hits),
+                    entry(7, &surfaces),
                     entry(11, pending),
-                    entry(12, answered),
+                    entry(12, &answered),
                     entry(13, &lights.header),
                     entry(14, &lights.queries),
                     entry(16, &self.stats),
-                    entry(17, cache_frame),
-                    entry(18, slots),
-                    entry(19, entries),
-                    entry(20, plan),
-                    entry(21, list),
+                    entry(17, &cache_frame),
+                    entry(18, &slots),
+                    entry(19, &entries),
+                    entry(20, &plan),
+                    entry(21, &list),
                     entry(22, cells),
-                    entry(23, rays),
+                    entry(23, &rays),
                     entry(25, &pdfs.header),
                     entry(26, &pdfs.queries),
                     entry(29, probe_emission),
@@ -417,24 +458,41 @@ impl RenderPass for GiLightPass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo) {
         let Some(rows) = &self.rows else {
             return;
         };
-        frame.write_buffer_binding(GI_PENDING, &rows.pending, "GILight");
-        frame.write_buffer_binding(crate::GI_PROBE_EMISSION, &rows.probe_emission, "GILight");
-        frame.write_buffer_binding(CELL_PENDING, &rows.cells, "GILight");
-        rows.lights.publish(&self.batch, frame, "GILight");
-        rows.pdfs.publish(&self.pdf_batch, frame, "GILight");
+        ports.publish_buffer(self.io.pending, &rows.pending);
+        ports.publish_buffer(self.io.probe_emission, &rows.probe_emission);
+        ports.publish_buffer(self.io.cells, &rows.cells);
+        rows.lights.publish(&self.io.batch, ports);
+        rows.pdfs.publish(&self.io.pdfs, ports);
     }
 }
 
-/// GI's light samples into shadow rays (module docs).
+/// The pins of [`GiShadowPass`].
+#[derive(Clone, Copy)]
+struct ShadowPorts {
+    frame: Port<Buffer>,
+    trace: Port<Buffer>,
+    pending: Port<Buffer>,
+    probe_emission: Port<Buffer>,
+    cells: Port<Buffer>,
+    rays: Port<Buffer>,
+    hits: Port<Buffer>,
+    surfaces: Port<Buffer>,
+    queries: Port<Buffer>,
+    samples: Port<Buffer>,
+    densities: Port<Buffer>,
+    radiances: Port<Buffer>,
+    cache: CachePorts,
+    shadows: StreamPorts,
+}
+
 pub struct GiShadowPass {
-    rays: Stream,
+    decls: Vec<PortDecl>,
+    io: ShadowPorts,
     shadows: Stream,
-    batch: LightBatch,
-    pdf_batch: LightPdfBatch,
     cache_cells: u32,
     /// The shadow stream's answers, started each frame.
     answers: std::sync::Arc<stream::Answers>,
@@ -446,8 +504,6 @@ pub struct GiShadowPass {
     header: helio_core::shader::DeferredCompute,
     stats: wgpu::Buffer,
     cache: helio_core::gpu_cache::GpuCache,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
 impl GiShadowPass {
@@ -497,25 +553,27 @@ impl GiShadowPass {
         let rays = crate::gi_stream(config);
         let batch = crate::light_batch(&config.cache);
         let pdf_batch = crate::pdf_batch(config);
-        let mut reads = vec![
-            GI_FRAME,
-            GI_TRACE,
-            GI_PENDING,
-            crate::GI_PROBE_EMISSION,
-            CELL_PENDING,
-            rays.rays,
-            rays.hits,
-            batch.queries,
-            batch.samples,
-            pdf_batch.densities,
-            pdf_batch.radiances,
-            radiance_cache::FRAME,
-            radiance_cache::ENTRIES,
-            CACHE_PLAN,
-            CACHE_LIST,
-        ];
-        reads.extend(rays.surfaces);
+        let kept = Access::StorageReadWrite;
+        let mut io = Io::default();
+        let ports = ShadowPorts {
+            frame: io.optional("gi_frame", GI_FRAME),
+            trace: io.optional("gi_trace", GI_TRACE),
+            pending: io.modify("gi_pending", GI_PENDING, kept),
+            probe_emission: io.modify("gi_probe_emission", crate::GI_PROBE_EMISSION, kept),
+            cells: io.modify("gi_cell_pending", CELL_PENDING, kept),
+            rays: io.optional(rays.rays, rays.rays_contract()),
+            hits: io.optional(rays.hits, rays.hits_contract()),
+            surfaces: optional_surfaces(&mut io, &rays),
+            queries: io.optional(batch.queries, batch.queries_contract()),
+            samples: io.optional(batch.samples, batch.samples_contract()),
+            densities: io.optional(pdf_batch.densities, pdf_batch.densities_contract()),
+            radiances: io.optional(pdf_batch.radiances, pdf_batch.radiances_contract()),
+            cache: CachePorts::declare(&mut io, false),
+            shadows: shadows.declare_owner(&mut io),
+        };
         Self {
+            decls: io.into_ports(),
+            io: ports,
             shadow: compute(device, &module, &pipeline_layout, "gi_shadow", &constants),
             header: compute(
                 device,
@@ -529,20 +587,8 @@ impl GiShadowPass {
             buffers: None,
             stats: stats.buffer().clone(),
             cache: helio_core::gpu_cache::GpuCache::new(),
-            reads: helio_frame_api::static_names(&reads),
-            writes: helio_frame_api::static_names(&[
-                GI_PENDING,
-                crate::GI_PROBE_EMISSION,
-                CELL_PENDING,
-                shadows.header,
-                shadows.rays,
-                shadows.hits,
-            ]),
             cache_cells: config.cache.cells(),
-            rays,
             shadows,
-            batch,
-            pdf_batch,
             answers,
         }
     }
@@ -553,18 +599,13 @@ impl RenderPass for GiShadowPass {
         "GIShadow"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.answers.begin();
         self.buffers = None;
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
         let (
             Some(frame),
             Some(trace),
@@ -578,29 +619,21 @@ impl RenderPass for GiShadowPass {
             Some(samples),
             Some(densities),
             Some(radiances),
-            Some(cache_frame),
-            Some(slots),
-            Some(entries),
-            Some(plan),
-            Some(list),
+            Some([cache_frame, slots, entries, plan, list]),
         ) = (
-            binding(GI_FRAME),
-            binding(GI_TRACE),
-            binding(GI_PENDING),
-            binding(crate::GI_PROBE_EMISSION),
-            binding(CELL_PENDING),
-            binding(self.rays.rays),
-            binding(self.rays.hits),
-            self.rays.surfaces.and_then(binding),
-            binding(self.batch.queries),
-            binding(self.batch.samples),
-            binding(self.pdf_batch.densities),
-            binding(self.pdf_batch.radiances),
-            binding(radiance_cache::FRAME),
-            binding(radiance_cache::SLOTS),
-            binding(radiance_cache::ENTRIES),
-            binding(CACHE_PLAN),
-            binding(CACHE_LIST),
+            written(ctx, self.io.frame),
+            written(ctx, self.io.trace),
+            written(ctx, self.io.pending),
+            written(ctx, self.io.probe_emission),
+            written(ctx, self.io.cells),
+            written(ctx, self.io.rays),
+            written(ctx, self.io.hits),
+            written(ctx, self.io.surfaces),
+            written(ctx, self.io.queries),
+            written(ctx, self.io.samples),
+            written(ctx, self.io.densities),
+            written(ctx, self.io.radiances),
+            self.io.cache.written(ctx),
         )
         else {
             return Ok(());
@@ -608,6 +641,7 @@ impl RenderPass for GiShadowPass {
         let buffers = &*self.buffers.insert(StreamBuffers::of_frame(
             ctx,
             &self.shadows,
+            &self.io.shadows,
             &self.shadow_header,
         ));
         self.cache.end_frame();
@@ -617,27 +651,27 @@ impl RenderPass for GiShadowPass {
                 label: Some("GI shadow"),
                 layout: &self.layout,
                 entries: &[
-                    entry(0, frame),
-                    entry(5, trace),
-                    entry(6, hits),
-                    entry(7, surfaces),
+                    entry(0, &frame),
+                    entry(5, &trace),
+                    entry(6, &hits),
+                    entry(7, &surfaces),
                     entry(8, &buffers.rays),
                     entry(9, &buffers.hits),
                     entry(10, &buffers.header),
-                    entry(11, pending),
-                    entry(14, queries),
-                    entry(15, samples),
+                    entry(11, &pending),
+                    entry(14, &queries),
+                    entry(15, &samples),
                     entry(16, &self.stats),
-                    entry(27, densities),
-                    entry(28, radiances),
-                    entry(29, probe_emission),
-                    entry(17, cache_frame),
-                    entry(18, slots),
-                    entry(19, entries),
-                    entry(20, plan),
-                    entry(21, list),
-                    entry(22, cells),
-                    entry(23, rays),
+                    entry(27, &densities),
+                    entry(28, &radiances),
+                    entry(29, &probe_emission),
+                    entry(17, &cache_frame),
+                    entry(18, &slots),
+                    entry(19, &entries),
+                    entry(20, &plan),
+                    entry(21, &list),
+                    entry(22, &cells),
+                    entry(23, &rays),
                 ],
             },
         );
@@ -659,9 +693,9 @@ impl RenderPass for GiShadowPass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo) {
         if let Some(buffers) = &self.buffers {
-            buffers.publish(&self.shadows, frame, "GIShadow");
+            buffers.publish(&self.io.shadows, ports);
         }
     }
 }
