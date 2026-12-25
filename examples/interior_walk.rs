@@ -13,9 +13,13 @@
 //! it); and `HELIO_STAND_AT=<frame>`: the camera stands from the first frame
 //! where the walk is on that one, so its settled picture (or the path
 //! tracer's) is what the walk's frame should show.
-//! `HELIO_WALK_SCENE=<file>`: a model file (Sponza's glTF) to walk through
-//! instead of the cathedral, along its longer side, 1.7 m over the floor at
-//! its origin, lit by the sun and the sky alone.
+//! `HELIO_STOP_AT=<frame>`: the camera walks and stands from that frame on,
+//! so the frames after it show how the picture settles.
+//! `HELIO_WALK_SCENE=<file>`: a model file (Sponza's glTF, Bistro's FBX) to
+//! walk through instead of the cathedral, 16 m to and fro along -x, 1.7 m over
+//! its origin, lit by the sun, the sky and the lights the file has.
+//! `HELIO_WALK_AT=<x>,<y>,<z>,<degrees>`: that walk's middle on the ground,
+//! and how far it is turned about y.
 //! `--no-ray-queries`: the tier without hardware ray tracing.
 
 mod common;
@@ -60,6 +64,8 @@ struct AppState {
     capture: SurfaceCapture,
     /// `HELIO_STAND_AT`.
     stand_at: Option<u32>,
+    /// `HELIO_STOP_AT`.
+    stop_at: Option<u32>,
     walk: fn(u32) -> (Vec3, Vec3),
     frame: u32,
 }
@@ -74,6 +80,10 @@ fn load_model(
 ) -> Arc<RwLock<TextureStore>> {
     let scene = helio_asset_compat::load_scene_file(path)
         .unwrap_or_else(|e| panic!("HELIO_WALK_SCENE={path}: {e}"));
+    log::info!("{path}: {} meshes, {} lights", scene.meshes.len(), scene.lights.len());
+    for light in &scene.lights {
+        spawn_light(world, *light);
+    }
     // Slot 0 is the store's fallback.
     let mut store = TextureStore::new(scene.textures.len() as u32 + 1);
     let normals: std::collections::HashSet<usize> = scene
@@ -174,8 +184,27 @@ fn upload_texture(
 }
 
 /// The walk through a model (`HELIO_WALK_SCENE`): along x, at the cathedral
-/// walk's pace.
+/// walk's pace, moved and turned by `HELIO_WALK_AT`.
 fn model_walk(frame: u32) -> (Vec3, Vec3) {
+    static AT: std::sync::OnceLock<glam::Affine3A> = std::sync::OnceLock::new();
+    let at = AT.get_or_init(|| {
+        let Ok(text) = std::env::var("HELIO_WALK_AT") else {
+            return glam::Affine3A::IDENTITY;
+        };
+        let v: Vec<f32> = text.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        let [x, y, z, degrees] = v[..] else {
+            panic!("HELIO_WALK_AT={text}: not x,y,z,degrees");
+        };
+        glam::Affine3A::from_rotation_translation(
+            glam::Quat::from_rotation_y(degrees.to_radians()),
+            Vec3::new(x, y, z),
+        )
+    });
+    let (eye, forward) = model_walk_there(frame);
+    (at.transform_point3(eye), at.transform_vector3(forward))
+}
+
+fn model_walk_there(frame: u32) -> (Vec3, Vec3) {
     let t = frame as f32 / 60.0;
     let eye = Vec3::new(8.0 * (0.4 * t).cos(), 1.7, 0.8 * (0.8 * t).sin());
     let (yaw, pitch) = (0.5 * (0.6 * t).sin(), 0.05f32);
@@ -324,6 +353,7 @@ impl ApplicationHandler for App {
             renderer,
             scene_db,
             stand_at: number("HELIO_STAND_AT"),
+            stop_at: number("HELIO_STOP_AT"),
             walk: if model.is_some() { model_walk } else { walk },
             capture,
             frame: 0,
@@ -355,7 +385,10 @@ impl AppState {
         } else {
             self.frame
         };
-        let (eye, forward) = (self.walk)(self.stand_at.unwrap_or(frame));
+        let at = self
+            .stand_at
+            .unwrap_or(frame.min(self.stop_at.unwrap_or(u32::MAX)));
+        let (eye, forward) = (self.walk)(at);
         let size = self.window.inner_size();
         let camera = Camera::perspective_look_at(
             eye,
