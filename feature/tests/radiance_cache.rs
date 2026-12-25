@@ -53,12 +53,15 @@ fn until(
     }
 }
 
-/// Every read found with at least the least history and its histories
-/// unchanged over two refresh periods: its cell is settled (its parts hold
-/// the histories their noise asks for, its bounced part's change test sees
-/// the cells it reads no longer move; only refreshes reach it, which keep
-/// them). Renders frames until then, under the wall-clock guard; the frames
-/// it took and the last reads.
+/// Every read found with at least the least history, and none of its
+/// histories longer than before over two refresh periods: its cell is settled
+/// (its parts hold the histories their noise asks for, its bounced part's
+/// change test sees the cells it reads no longer move; only refreshes reach
+/// it, which keep them). A noisy part's history goes up and down by an update
+/// or two for ever, with the noise measured, so it is its longest that stands
+/// still; a part that restarts is under the least history and counts afresh.
+/// Renders frames until then, under the wall-clock guard; the frames it took
+/// and the last reads.
 fn settle(h: &mut Harness, what: &str) -> (usize, Vec<CacheRead>) {
     settle_first(h, what, usize::MAX)
 }
@@ -69,16 +72,23 @@ fn settle_first(h: &mut Harness, what: &str, judged: usize) -> (usize, Vec<Cache
     let start = Instant::now();
     let hold = 2 * refresh_period() as usize;
     let mut frames = 0;
-    let mut last: Vec<[u32; 2]> = Vec::new();
+    let mut longest: Vec<[u32; 2]> = Vec::new();
     let mut still = 0;
     loop {
         let stats = h.frame_stats();
         frames += 1;
         let mut reads = h.cache_reads();
         reads.truncate(judged);
-        let histories: Vec<[u32; 2]> = reads.iter().map(|r| r.history).collect();
-        still = if histories == last { still + 1 } else { 0 };
-        last = histories;
+        still += 1;
+        longest.resize(reads.len(), [0; 2]);
+        for (longest, read) in longest.iter_mut().zip(&reads) {
+            for (longest, now) in longest.iter_mut().zip(read.history) {
+                if now < HISTORY_MIN || now > *longest {
+                    *longest = now;
+                    still = 0;
+                }
+            }
+        }
         let cells = stats.get("radiance_cache.cells").unwrap_or(0);
         let settled = stats.get("radiance_cache.settled").unwrap_or(0);
         let found = reads.iter().all(|r| {
@@ -801,6 +811,56 @@ fn a_light_switched_off_leaves_the_cache_within_a_bound() {
     let bound = updates * refresh_period() as usize;
     println!("the light left the cache in {frames} frames (bound {bound}); {reads:?}");
     assert!(frames <= bound, "{frames} frames, bound {bound}");
+}
+
+/// The budgets are a rate: after as many seconds at 165 Hz as at 60, a box a
+/// lamp just lit takes no more rays a second and holds the same light.
+#[test]
+fn a_faster_frame_has_its_share_of_the_budgets() {
+    /// Seconds until every probe that came in has had its first updates.
+    const STARTS: f32 = 2.0;
+    const MEASURED: f32 = 1.0;
+    let measure = |rate: f32| {
+        let (setup, b) = lit_box_setup(DVec3::new(1000.0, 2.0, -500.0));
+        let mut h = harness(setup, vec![Shape::room(b.lo, b.hi, HALF)])?;
+        h.graph.set_delta_time(1.0 / rate);
+        h.read_cache(
+            [
+                b.queries.clone(),
+                walls(b.lo, b.hi, 0.125, space_of_slot(0)),
+            ]
+            .concat(),
+            true,
+        );
+        h.frames((STARTS * rate) as usize);
+        let mut rays = 0;
+        for _ in 0..(MEASURED * rate) as usize {
+            rays += h.frame_stats().get("rays.gi").unwrap_or(0);
+        }
+        let light: Vec<Vec3> = mean_reads(&mut h, (0.25 * rate) as usize)[..b.queries.len()]
+            .iter()
+            .map(|(d, i)| *d + *i)
+            .collect();
+        println!("{rate} Hz: {} rays a frame", rays as f32 / rate / MEASURED);
+        Some((rays as f32, light))
+    };
+    let (Some(slow), Some(fast)) = (measure(60.0), measure(165.0)) else {
+        return;
+    };
+    // Fewer where cells the budget has room for settled in fewer seconds.
+    assert!(
+        fast.0 < 1.05 * slow.0,
+        "{} rays in {MEASURED} s at 165 Hz, {} at 60",
+        fast.0,
+        slow.0
+    );
+    // The indirect light's own bound (the lit box's test).
+    for (f, s) in fast.1.iter().zip(&slow.1) {
+        assert!(
+            (*f - *s).abs().max_element() < 0.1 * s.max_element(),
+            "{f} at 165 Hz, {s} at 60"
+        );
+    }
 }
 
 /// A furnace: a room 100 m across glowing with radiance 1 and reflecting

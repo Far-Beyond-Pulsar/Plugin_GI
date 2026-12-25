@@ -164,6 +164,151 @@ fn held_probes_come_back_before_their_turn() {
     assert!(frames < period, "{frames} frames, period {period}");
 }
 
+/// In a glowing hall with a glowing block in its middle, the finest probes in
+/// the hall's air and inside the block sleep (no surface reads them), those
+/// beside a surface keep their turns, the frame traces fewer rays for it, and
+/// every probe outside a solid holds the furnace's light. Then the block goes
+/// and a post is built elsewhere: the probes beside the post wake, and those
+/// the block held take the light around them, not a mean with the dark they
+/// held.
+#[test]
+fn probes_no_surface_reads_sleep_until_one_does() {
+    let setup = Setup::default();
+    let eye = setup.world_eye();
+    // The finest level reaches 6 m from the eye.
+    let half = 5.0;
+    let cube = |at: DVec3, half: f64| Shape::solid(at - half, at + half, 0.0).glowing(1.0);
+    let room = Shape::room(eye - half, eye + half, 0.0).glowing(1.0);
+    let Some(mut h) = harness(setup, vec![room, cube(eye, 1.0)]) else {
+        return;
+    };
+    let period = helio_pass_gi::cache::probe_period() as usize;
+    // Every probe of the finest level: its updates to fall asleep, and one
+    // held for its first cells.
+    h.frames(10 * period);
+    let clipmap = h.clipmap();
+    let spacing = clipmap.spacing(0);
+    // The distance between a point and a cube's faces, negative inside it.
+    let off = |at: DVec3, cube: DVec3, half: f64| (at - cube).abs().max_element() - half;
+    // The finest level's probes inside the hall.
+    let finest = |words: &[u32]| {
+        updated(words, &clipmap, |at| off(at, eye, half) < 0.0)
+            .into_iter()
+            .filter(|(index, _)| clipmap.probe(*index).0 == 0)
+            .collect::<Vec<_>>()
+    };
+    // How long no surface has read a probe (`GI_AWAY_*`).
+    let sleeps = |words: &[u32], index| (probe(words, index, Vec3::Y).1 >> 2) & 15 >= 8;
+    let furnace = |words: &[u32], index, at: DVec3| {
+        for d in [Vec3::X, Vec3::Y, Vec3::NEG_Z] {
+            let e = probe(words, index, d).0;
+            assert!(
+                (e - Vec3::ONE).abs().max_element() < 0.02,
+                "probe at {at} toward {d}: {e}"
+            );
+        }
+    };
+    let before = h.probes();
+    let (mut air, mut buried, mut awake) = (0, 0, 0);
+    for (index, at) in finest(&before) {
+        let block = off(at, eye, 1.0);
+        let gap = block.min(-off(at, eye, half));
+        if block < -1e-3 {
+            assert!(sleeps(&before, index), "probe at {at}, buried, is awake");
+            buried += 1;
+            continue;
+        }
+        if gap > 1.95 * spacing {
+            assert!(
+                sleeps(&before, index),
+                "probe at {at}, {gap} m off, is awake"
+            );
+            air += 1;
+        } else if gap > 0.1 * spacing && gap < spacing {
+            assert!(
+                !sleeps(&before, index),
+                "probe at {at}, {gap} m off, sleeps"
+            );
+            awake += 1;
+        }
+        if gap > 0.1 * spacing {
+            furnace(&before, index, at);
+        }
+    }
+    let stats = h.frame_stats();
+    let cache = stats.get("rays.radiance_cache").unwrap_or(0);
+    let rays = stats.get("rays.gi").expect("GI's stream counts") - cache;
+    let slept = stats.get("gi.probes.asleep").expect("the sleepers count");
+    println!("{air} asleep in the air, {buried} buried, {awake} awake; {rays} rays, {slept} turns slept through");
+    assert!(air > 1000 && buried > 50 && awake > 1000 && slept > 0);
+    assert_eq!(
+        rays,
+        (u64::from(MAX_UPDATES) - slept) * u64::from(helio_pass_gi::RAYS)
+    );
+
+    // A sleeper takes a turn in 4, and may hold one more for its first cells.
+    let post = eye + DVec3::X * 3.0;
+    h.shapes.lock().unwrap()[1] = cube(post, 0.5);
+    h.frames(5 * period);
+    let after = h.probes();
+    let (mut woken, mut opened) = (0, 0);
+    for (index, at) in finest(&after) {
+        let gap = off(at, post, 0.5);
+        if gap > 0.1 * spacing && gap < spacing && sleeps(&before, index) {
+            assert!(
+                !sleeps(&after, index),
+                "probe at {at}, {gap} m off the post, sleeps"
+            );
+            woken += 1;
+        }
+        if off(at, eye, 1.0) < -1e-3 {
+            furnace(&after, index, at);
+            opened += 1;
+        }
+    }
+    println!("{woken} woken beside the post, {opened} opened");
+    assert!(woken > 10 && opened == buried);
+}
+
+/// Over open ground most of the turns of a walk go to probes no surface reads,
+/// and they are slept through as they are where the camera stands: a probe
+/// falls asleep long before the walk leaves it behind.
+#[test]
+fn probes_no_surface_reads_sleep_under_a_walking_camera() {
+    const RATE: f32 = 60.0;
+    // The share of the turns slept through over the last of `seconds` at
+    // `speed` m/s.
+    let slept = |speed: f32, seconds: usize| {
+        let setup = Setup {
+            sky: 1.0,
+            ..Default::default()
+        };
+        let mut h = harness(setup, vec![Shape::ground(0.0, HALF)])?;
+        h.frames(1);
+        let mut slept = 0;
+        for frame in 0..seconds * RATE as usize {
+            h.move_eye(Vec3::X * speed / RATE);
+            if frame < (seconds - 1) * RATE as usize {
+                h.frames(1);
+            } else {
+                slept += h.frame_stats().get("gi.probes.asleep").unwrap_or(0);
+            }
+        }
+        let share = slept as f32 / (RATE * MAX_UPDATES as f32);
+        println!("{speed} m/s: {share:.3} of the turns slept through");
+        Some(share)
+    };
+    // Six seconds: the finest level's 12 m are left behind twice over.
+    let (Some(still), Some(running)) = (slept(0.0, 6), slept(5.0, 6)) else {
+        return;
+    };
+    assert!(still > 0.5, "{still} of the turns slept through standing");
+    assert!(
+        running > 0.7 * still,
+        "{running} of the turns slept through at 5 m/s, {still} standing"
+    );
+}
+
 /// A sky of radiance 1 over black ground: a probe over it sees the sky above
 /// and nothing below (irradiance / pi 1 facing up, half of it sideways, none
 /// facing down: L1 harmonics give a hemisphere's step exactly facing along

@@ -83,7 +83,7 @@ pub use reflections::{
 pub use settings::{GiQuality, GiSettings, ReflectionQuality, GI};
 
 pub use helio_gi_api::{
-    eye, Clipmap, GpuFrame, GpuLevel, DEFAULT_FINEST_SPACING, FRAME_BYTES, GI_COMMON_SNIPPET,
+    eye, frame_pace, Clipmap, GpuFrame, GpuLevel, DEFAULT_FINEST_SPACING, FRAME_BYTES, GI_COMMON_SNIPPET,
     GI_FRAME, GI_IRRADIANCE, GI_NEAR_FIELD_VIEW, GI_PROBES, GI_PROBES_VIEW, GI_SAMPLE_SNIPPET,
     LEVELS, LEVEL_PROBES, LEVEL_UPDATES, MAX_RAYS, MAX_UPDATES, PROBES, PROBE_WORDS,
     RADIANCE_CACHE_VIEW, RAYS, SIDE,
@@ -175,6 +175,13 @@ const RESOLVE_SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
     helio_frame_api::denoise::IRRADIANCE_SNIPPET,
 ];
 
+/// The first words of `gi_lists`' parts after the probes that update
+/// (`GI_LIST_*`, `gi_rays.wgsl`): the probes to reset, those whose turn it is
+/// and how many update.
+const LIST_RESET: u32 = MAX_UPDATES;
+const LIST_TURNS: u32 = LIST_RESET + PROBES;
+const LIST_COUNT: u32 = LIST_TURNS + MAX_UPDATES;
+
 /// The snippets `gi_update.wgsl` is built with.
 const UPDATE_SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
     stream::SNIPPET,
@@ -204,12 +211,18 @@ pub(crate) const GI_HIT_SNIPPET: helio_core::shader::ShaderSnippet =
 /// lights those hits on the spot; longer keeps the probe dark for no gain.
 pub(crate) const READY_FRAMES: usize = 4;
 
-/// Which probes update each frame. Per level, in this order:
+/// Whose turn to update it is each frame (`gi_select` leaves those asleep
+/// out). Per level, in this order:
 ///
 /// 1. the probes that had their first update [`READY_FRAMES`] frames ago,
 ///    whose hits' cells are lit by now;
 /// 2. the probes that came in, oldest first;
 /// 3. the others in turn.
+///
+/// Those in turn keep a rate, not a count a frame: a frame faster than
+/// [`helio_gi_api::BUDGET_RATE`] takes its share of them
+/// ([`helio_gi_api::frame_pace`]), what is left of one going to the next. The
+/// probes that came in do not wait for it.
 ///
 /// The first never outnumber the level's updates (they were one frame's), so
 /// a probe that came in costs two updates and none is put off its first by
@@ -224,6 +237,8 @@ struct Schedule {
     /// a level each.
     firsts: [[Vec<u32>; LEVELS]; READY_FRAMES],
     cursor: [u32; LEVELS],
+    /// The part of a turn each level is owed.
+    owed: [f32; LEVELS],
     frame: u64,
 }
 
@@ -235,6 +250,7 @@ impl Schedule {
             first: vec![0; PROBES as usize],
             firsts: Default::default(),
             cursor: [0; LEVELS],
+            owed: [0.0; LEVELS],
             // Past every probe's `first`.
             frame: READY_FRAMES as u64 + 1,
         }
@@ -246,15 +262,17 @@ impl Schedule {
         }
     }
 
-    /// The next frame's updates, each probe at most once.
-    fn next(&mut self, out: &mut Vec<u32>) {
+    /// The next frame's updates, each probe at most once; `pace` is the
+    /// frame's ([`helio_gi_api::frame_pace`]).
+    fn next(&mut self, pace: f32, out: &mut Vec<u32>) {
         out.clear();
         self.frame += 1;
         let frame = self.frame;
         let ready = frame - READY_FRAMES as u64;
         let slot = (frame % READY_FRAMES as u64) as usize;
         for (level, &updates) in LEVEL_UPDATES.iter().enumerate() {
-            let end = out.len() + updates;
+            let start = out.len();
+            let end = start + updates;
             let firsts = &mut self.firsts[slot][level];
             // One that left and came in again since is a new probe: it waits
             // for its own first update, or that one's return.
@@ -270,6 +288,10 @@ impl Schedule {
                 firsts.push(index);
                 out.push(index);
             }
+            // Those in turn, as many as the frame's share leaves room for.
+            let share = updates as f32 * pace + self.owed[level];
+            self.owed[level] = share.fract();
+            let end = end.min(out.len().max(start + share as usize));
             // One waiting for its first update or its return has a place
             // already.
             for _ in 0..LEVEL_PROBES {
@@ -468,7 +490,8 @@ fn pipeline_layout(
 struct Probes {
     frame: wgpu::Buffer,
     probes: wgpu::Buffer,
-    /// This frame's update list (`MAX_UPDATES`), then its reset list.
+    /// This frame's lists: the probes that update, those that reset, those
+    /// whose turn it is, how many update (`LIST_RESET` on).
     lists: wgpu::Buffer,
     trace: wgpu::Buffer,
     answered: wgpu::Buffer,
@@ -491,12 +514,7 @@ impl Probes {
                 u64::from(PROBES * PROBE_WORDS) * 4,
                 storage,
             ),
-            lists: buffer(
-                device,
-                "GI lists",
-                u64::from(MAX_UPDATES + PROBES) * 4,
-                storage,
-            ),
+            lists: buffer(device, "GI lists", u64::from(LIST_COUNT + 1) * 4, storage),
             trace: buffer(device, "GI trace", TRACE_BYTES, uniform),
             answered: buffer(device, "GI answered", 16, storage),
             rays: StreamBuffers::new(device, stream),
@@ -573,22 +591,24 @@ pub struct GiPass {
     state: Probes,
     layout: wgpu::BindGroupLayout,
     reset: helio_core::shader::DeferredCompute,
+    select: helio_core::shader::DeferredCompute,
     rays: helio_core::shader::DeferredCompute,
     cache: helio_core::gpu_cache::GpuCache,
-    /// The frame's statistics and the probe stream's count in them.
-    stats: helio_core::FrameStats,
-    stat: helio_core::StatSlot,
-    /// This frame's probe counts: updated, reset; its probes to update and
-    /// those that came in.
+    /// The frame's statistics.
+    stats: wgpu::Buffer,
+    /// This frame's probe counts: whose turn it is, reset; the probes whose
+    /// turn it is and those that came in.
     counts: [u32; 2],
     list: Vec<u32>,
     entered: Vec<u32>,
+    /// How much of a frame's budget the last frame had.
+    pace: f32,
     /// Whether the view's pixels sample the lights the probes' rays meet.
     pixels_sampled: PixelsSampled,
 }
 
 impl GiPass {
-    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 8] {
         [
             uniform(0, FRAME_BYTES),
             storage(1, false),
@@ -596,6 +616,8 @@ impl GiPass {
             storage(3, false),
             storage(4, false),
             uniform(5, TRACE_BYTES),
+            storage(6, false),
+            storage(7, false),
         ]
     }
 
@@ -617,8 +639,12 @@ impl GiPass {
             &UPDATE_SNIPPETS,
         );
         let pipeline_layout = pipeline_layout(device, "GI update", &layout);
-        let pipeline = |entry: &str| compute(device, &module, &pipeline_layout, entry, &[]);
         let stream = gi_stream(&config);
+        let constants = stats.slot_constants(&[
+            ("GI_RAYS_STAT", &format!("rays.{}", stream.name)),
+            ("GI_ASLEEP_STAT", "gi.probes.asleep"),
+        ]);
+        let pipeline = |entry: &str| compute(device, &module, &pipeline_layout, entry, &constants);
         let (decls, io) = GiUpdatePorts::declared(Vec::new());
         Self {
             decls,
@@ -628,14 +654,15 @@ impl GiPass {
             answers,
             state: Probes::new(device, &stream),
             reset: pipeline("gi_reset"),
+            select: pipeline("gi_select"),
             rays: pipeline("gi_rays_main"),
             layout,
             cache: helio_core::gpu_cache::GpuCache::new(),
-            stats: stats.clone(),
-            stat: stream.stat(stats),
+            stats: stats.buffer().clone(),
             counts: [0; 2],
             list: Vec::with_capacity(MAX_UPDATES as usize),
             entered: Vec::new(),
+            pace: 1.0,
             pixels_sampled: PixelsSampled::default(),
         }
     }
@@ -658,6 +685,7 @@ impl GiPass {
         frame_eye: Vec3,
         space: u32,
         frame: u64,
+        delta_time: f32,
         [sky, ground]: [Vec3; 2],
     ) {
         let state = &mut self.state;
@@ -667,17 +695,18 @@ impl GiPass {
             state.schedule.enter(index);
         }
         state.clipmap = Some(clipmap);
-        state.schedule.next(&mut self.list);
-        let updated = self.list.len() as u32;
+        self.pace = frame_pace(delta_time);
+        state.schedule.next(self.pace, &mut self.list);
+        let turns = self.list.len() as u32;
         let gpu = GpuFrame {
             levels: clipmap.levels(eye),
             sky: sky.extend(0.0).to_array(),
             ground: ground.extend(0.0).to_array(),
             rotation: rotation(frame),
-            updated,
+            turns,
             reset: self.entered.len() as u32,
             pixels_sampled: u32::from(self.pixels_sampled.get()),
-            _pad: 0,
+            pace: self.pace,
         };
         let trace = GpuTrace {
             eye: frame_eye.extend(0.0).to_array(),
@@ -688,21 +717,23 @@ impl GiPass {
         };
         write(&state.frame, 0, bytemuck::bytes_of(&gpu));
         write(&state.trace, 0, bytemuck::bytes_of(&trace));
-        write(&state.lists, 0, bytemuck::cast_slice(&self.list));
+        write(
+            &state.lists,
+            u64::from(LIST_TURNS) * 4,
+            bytemuck::cast_slice(&self.list),
+        );
         if !self.entered.is_empty() {
             write(
                 &state.lists,
-                u64::from(MAX_UPDATES) * 4,
+                u64::from(LIST_RESET) * 4,
                 bytemuck::cast_slice(&self.entered),
             );
         }
-        state.rays.set_count(queue, updated * RAYS);
-        self.stats.add(self.stat, u64::from(updated * RAYS));
-        self.counts = [updated, self.entered.len() as u32];
+        self.counts = [turns, self.entered.len() as u32];
     }
 
-    /// Records the frame `begin` started: the probes that came in reset,
-    /// this frame's rays (their hits cleared).
+    /// Records the frame `begin` started: the probes that came in reset, the
+    /// probes that update chosen, their rays (their hits cleared).
     fn record(&mut self, device: &wgpu::Device, cmds: &mut helio_core::CommandRecorder<'_>) {
         let s = &self.state;
         self.cache.end_frame();
@@ -718,6 +749,8 @@ impl GiPass {
                     entry(3, &s.rays.hits),
                     entry(4, &s.lists),
                     entry(5, &s.trace),
+                    entry(6, &s.rays.header),
+                    entry(7, &self.stats),
                 ],
             },
         );
@@ -732,6 +765,15 @@ impl GiPass {
             pass.set_pipeline(&self.reset);
             pass.dispatch_workgroups(self.counts[1].div_ceil(64), 1, 1);
         }
+        {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("GI update select"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, Some(&group), &[]);
+            pass.set_pipeline(&self.select);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
         if self.counts[0] > 0 {
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("GI update rays"),
@@ -739,6 +781,7 @@ impl GiPass {
             });
             pass.set_bind_group(0, Some(&group), &[]);
             pass.set_pipeline(&self.rays);
+            // The rays of those asleep return at once.
             pass.dispatch_workgroups((self.counts[0] * RAYS).div_ceil(64), 1, 1);
         }
     }
@@ -758,12 +801,13 @@ impl GiPass {
 /// budget of its cells a frame and holds up to 64 updates a cell, each
 /// refreshed at least every 21 frames or so; ten seconds at 60 Hz bring a new
 /// view's cells most of the way (the rest still refine, unseen once the view
-/// stops drawing).
+/// stops drawing). Frames of [`helio_gi_api::BUDGET_RATE`]: faster ones have
+/// less to spend each and are more.
 const GI_SETTLING_FRAMES: u32 = 600;
 
 impl RenderPass for GiPass {
     fn settling_frames(&self) -> u32 {
-        GI_SETTLING_FRAMES
+        (GI_SETTLING_FRAMES as f32 / self.pace).ceil() as u32
     }
 
     fn name(&self) -> &'static str {
@@ -799,6 +843,7 @@ impl RenderPass for GiPass {
             frame_eye,
             ctx.camera_data.view_info[3],
             ctx.frame_num,
+            ctx.delta_time,
             [sky, sky * 0.15],
         );
         Ok(())
@@ -1404,6 +1449,22 @@ mod tests {
                 .count(),
             1
         );
+        for (name, value) in [
+            ("GI_LIST_RESET", LIST_RESET),
+            ("GI_LIST_TURNS", LIST_TURNS),
+            ("GI_LIST_COUNT", LIST_COUNT),
+        ] {
+            assert!(
+                rays.contains(&format!("const {name}: u32 = {value}u;")),
+                "{name} is not {value} in gi_rays.wgsl"
+            );
+        }
+        // A lane of `gi_select`'s workgroup of 64 decides this many turns.
+        let update = include_str!("../shaders/gi_update.wgsl");
+        assert!(update.contains(&format!(
+            "const SELECT_TURNS: u32 = {}u;",
+            MAX_UPDATES.div_ceil(64)
+        )));
         assert_eq!(PENDING_BYTES, 4 * 4);
         assert_eq!(TRACE_BYTES, 32);
     }
@@ -1415,7 +1476,7 @@ mod tests {
         s.enter(5);
         s.enter(LEVEL_PROBES + 7);
         let mut out = Vec::new();
-        s.next(&mut out);
+        s.next(1.0, &mut out);
         assert_eq!(out.len(), MAX_UPDATES as usize);
         assert_eq!(out[0], 5);
         assert_eq!(out[1], 0);
@@ -1423,12 +1484,47 @@ mod tests {
         // Every probe of every level comes round.
         let mut seen = vec![false; PROBES as usize];
         for _ in 0..(LEVEL_PROBES as usize).div_ceil(LEVEL_UPDATES[LEVELS - 1]) + 1 {
-            s.next(&mut out);
+            s.next(1.0, &mut out);
             for &i in &out {
                 seen[i as usize] = true;
             }
         }
         assert!(seen.iter().all(|&s| s));
+    }
+
+    /// At any frame rate a level's probes in turn come round in the same
+    /// time, and those that came in are updated as soon as at the slowest.
+    #[test]
+    fn a_faster_frame_updates_its_share() {
+        for rate in [60.0f32, 144.0, 165.0, 240.0] {
+            let pace = frame_pace(1.0 / rate);
+            let mut s = Schedule::new();
+            let mut out = Vec::new();
+            let mut updates = [0usize; LEVELS];
+            for _ in 0..rate as usize {
+                s.next(pace, &mut out);
+                for &i in &out {
+                    updates[(i / LEVEL_PROBES) as usize] += 1;
+                }
+            }
+            for (level, &count) in updates.iter().enumerate() {
+                let second = LEVEL_UPDATES[level] * helio_gi_api::BUDGET_RATE as usize;
+                assert!(
+                    count.abs_diff(second) <= LEVEL_UPDATES[level].div_ceil(100),
+                    "{rate} Hz, level {level}: {count} updates a second, not {second}"
+                );
+            }
+            for probe in 0..LEVEL_UPDATES[0] as u32 {
+                s.enter(probe);
+            }
+            s.next(pace, &mut out);
+            let came_in = out.iter().filter(|&&i| i < LEVEL_PROBES).count();
+            assert_eq!(came_in, LEVEL_UPDATES[0], "{rate} Hz");
+        }
+        // A slow frame has a frame's budget, no more, and so has a host that
+        // tells no time.
+        assert_eq!(frame_pace(1.0 / 20.0), 1.0);
+        assert_eq!(frame_pace(0.0), 1.0);
     }
 
     /// A camera that brings in half as many probes again as a level updates,
@@ -1448,7 +1544,7 @@ mod tests {
                     s.enter(frame * (updates as u32 * 3 / 2) + i);
                 }
             }
-            s.next(&mut out);
+            s.next(1.0, &mut out);
             assert_eq!(
                 out.iter().collect::<std::collections::HashSet<_>>().len(),
                 out.len(),
@@ -1480,13 +1576,13 @@ mod tests {
         let mut s = Schedule::new();
         let mut out = Vec::new();
         s.enter(9);
-        s.next(&mut out);
+        s.next(1.0, &mut out);
         assert_eq!(out[0], 9);
         s.enter(9);
-        s.next(&mut out);
+        s.next(1.0, &mut out);
         assert_eq!(out[0], 9);
         for frame in 2..=READY_FRAMES + 1 {
-            s.next(&mut out);
+            s.next(1.0, &mut out);
             assert_eq!(out.contains(&9), frame == READY_FRAMES + 1, "frame {frame}");
         }
     }
@@ -1584,7 +1680,7 @@ mod shader_tests {
             &UPDATE_SNIPPETS,
         );
         let update_entries = GiPass::layout_entries();
-        for entry in ["gi_reset", "gi_rays_main"] {
+        for entry in ["gi_reset", "gi_select", "gi_rays_main"] {
             helio_core::shader::verify_entry_layout(&update_src, entry, &[(0, &update_entries)])
                 .unwrap_or_else(|e| panic!("gi_update::{entry}: {e}"));
         }

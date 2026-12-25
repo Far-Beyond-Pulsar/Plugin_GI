@@ -158,7 +158,7 @@ fn cache_rays_count() -> u32 {
 @compute @workgroup_size(64)
 fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let probe = wg.x < GI_MAX_UPDATES;
-    if probe && wg.x >= frame_gi.updated { return; }
+    if probe && wg.x * GI_RAYS >= cache_plan[CACHE_PLAN_ROW] { return; }
     if li == 0u {
         atomicStore(&w_rows, 0u);
         atomicStore(&w_pdf_rows, 0u);
@@ -190,7 +190,7 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     } else {
         r = first + li;
         live = r < cached;
-        row = frame_gi.updated * GI_RAYS + r;
+        row = cache_plan[CACHE_PLAN_ROW] + r;
         if live {
             let ray = gi_rays[row];
             origin = ray.origin - eye;
@@ -378,7 +378,7 @@ fn gi_light_header() {
 @compute @workgroup_size(64)
 fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let probe = wg.x < GI_MAX_UPDATES;
-    if probe && wg.x >= frame_gi.updated { return; }
+    if probe && wg.x * GI_RAYS >= cache_plan[CACHE_PLAN_ROW] { return; }
     if li == 0u {
         atomicStore(&w_rows, 0u);
         w_cache = cache_rays_count();
@@ -388,7 +388,7 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
     if !probe && first >= cached { return; }
     let r = first + li;
     let live = probe || r < cached;
-    let row = select(frame_gi.updated * GI_RAYS + r, wg.x * GI_RAYS + li, probe);
+    let row = select(cache_plan[CACHE_PLAN_ROW] + r, wg.x * GI_RAYS + li, probe);
     var pending = GiPending(0u, 0u, 0.0, GI_NO_ROW);
     var cell = CachePending(0u, GI_NO_ROW, 0u, 0u, 0u);
     // Up to two shadow rays: the hit's, then the cell's.

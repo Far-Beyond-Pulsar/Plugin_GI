@@ -27,7 +27,7 @@ changes as the world is dug and built.
   keeping state per probe follows it.
 - **A probe** (`gi_probes`, 72 words) holds:
   - its irradiance / pi as L1 spherical harmonics (RGB, half floats);
-  - its state (active, updates taken);
+  - its state (active, updates taken, how long no surface has read it);
   - its visibility as an 8x8 octahedral map of ray distance moments (mean,
     mean^2; half floats), as in DDGI.
 
@@ -41,13 +41,26 @@ changes as the world is dug and built.
   Probes are not moved out of geometry (DDGI's relocation): a probe
   inside is dropped, and the visibility test keeps its neighbours from
   leaking through.
-- **Updates.** Each frame updates `LEVEL_UPDATES` probes per level (680
-  on the two finest, 340 on the coarser, whose far surroundings change
+- **Updates.** Each frame is the turn of `LEVEL_UPDATES` probes per level
+  (680 on the two finest, 340 on the coarser, whose far surroundings change
   slowly and whose rays walk farthest): those that came in first, oldest
-  first, then the others in turn. Each
+  first, then the others in turn (of those a frame faster than 60 Hz has only its
+  share: "Costs"). Those awake update. Each
   update traces 64 rays along a spherical Fibonacci set turned by a random
   rotation each frame. Results blend into the probe with hysteresis (1/n
   for its first updates, then 3% for irradiance and 5% for moments).
+- **Sleep.** Most of a clipmap hangs in the open air or lies in the ground,
+  where no surface reads it. A probe that 8 updates in a row find inside a
+  solid, or with nothing within 1.94 spacings (the farthest a surface reads a
+  probe from), falls asleep and takes one turn in 4 (`GI_AWAY_*`; RTXGI's
+  probe classification, decided on the GPU). Two updates are enough where
+  they leave no doubt (every ray inside, or nothing within twice that far),
+  so the probes a moving camera brings in sleep too. It goes on updating because
+  something may be built beside it (it wakes at its first update that finds
+  it), and because what floats in the air (particles, fog, smoke) reads it. Its
+  hysteresis stands for the turns it slept through, so its light follows a
+  change in the same time. One that slept in a solid now gone (ground dug
+  away) starts over rather than blend from the solid's dark.
 
 ## The frame
 
@@ -61,6 +74,8 @@ phase, and holds the whole update:
 
 1. **`GiPass`** (GI's stream's generator):
    - `gi_reset`: the probes that came into the clipmap.
+   - `gi_select`: of the probes whose turn it is, those awake, in order, and
+     their count (`gi_lists`), which sizes the stream and every pass after.
    - `gi_rays_main`: this frame's probe rays into GI's stream (`gi`,
      `RayClass::Nearest`, `MAX_RAYS` probe rows, 64 a probe in update order,
      then the cache's), in the frame's space (the probes are eye-relative;
@@ -218,9 +233,9 @@ occlusion nearer than that and leaves the rest to the probes.
 `GiPass` publishes `gi_frame`, `gi_probes` and GI's stream; `RadianceCache`
 the frame's radiance cache; `GiLightPass` the light batch, `GiShadowPass` the
 shadow stream; the integration writes `gi_probes`, the fold the cache's
-entries. The frame statistics count each stream's rays (`rays.gi`: the
-probes' on the CPU, the cache's on the GPU; `rays.radiance_cache_shadow` on
-the GPU) and the cache's own (`rays.radiance_cache`, `radiance_cache.cells`
+entries. The frame statistics count each stream's rays (`rays.gi`,
+`rays.radiance_cache_shadow`, on the GPU), the probes whose turn went by
+asleep (`gi.probes.asleep`) and the cache's own (`rays.radiance_cache`, `radiance_cache.cells`
 in use, `.new`, `.evicted`, `.lit` a frame, `.settled`).
 
 `GiResolvePass` runs after the integration and before deferred lighting. For
@@ -511,7 +526,15 @@ and it logs that it is off. The design and what is open: Helio
 
 ## Costs
 
-2720 probe updates a frame (174k probe rays) and the cache's light by need
+The budgets below are a 60 Hz frame's (`helio_gi_api::BUDGET_RATE`). A
+faster frame has its share of them (`frame_pace`): the light settles in the
+same time, for the same rays a second, whatever the rate, so at 165 Hz a
+frame has 36% of the probes in turn and of the cache's cells. A slower
+frame has one frame's, no more. The probes that came into the clipmap wait
+for no share.
+
+2720 probe updates a frame at most (174k probe rays; fewer by three in four
+of the probes no surface reads) and the cache's light by need
 (32,768 rays a frame at most; light queries and shadow rays at most two a
 cache ray and one a probe ray, 239,616).
 GI's own passes are the generation, the cache's walks and rays, the hits'

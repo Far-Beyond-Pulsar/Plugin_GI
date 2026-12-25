@@ -126,6 +126,12 @@
 //!   the cells in use takes `cells / budget` frames, so its period is the
 //!   longer of the two, from the last frame's cells in use (`cache_begin`).
 //!   The budget is the cap.
+//! - Budget and refresh are a rate, not a count a frame: they are given for
+//!   a frame of [`helio_gi_api::BUDGET_RATE`] (60 Hz), and a faster frame has
+//!   its share ([`helio_gi_api::frame_pace`]): fewer cells lit, its refresh
+//!   as many frames longer, and the ages cells go at as many frames later (the
+//!   probes that read them come round that much later). A cell settles, and a change of light is found,
+//!   in the same time at 60 Hz and at 240, for the same rays a second.
 
 use std::sync::Arc;
 
@@ -201,12 +207,14 @@ pub const DEFAULT_CELL_ANGLE: u32 = 0;
 /// of two above.
 pub const DEFAULT_RAYS: u32 = 1 << 15;
 
-/// Frames between two updates of a probe of GI's finest levels.
+/// Frames of [`helio_gi_api::BUDGET_RATE`] between two updates of a probe of
+/// GI's finest levels.
 pub fn probe_period() -> u32 {
     helio_gi_api::LEVEL_PROBES.div_ceil(helio_gi_api::LEVEL_UPDATES[0] as u32)
 }
 
-/// Frames between two updates of a settled cell at least (module docs):
+/// Frames of [`helio_gi_api::BUDGET_RATE`] between two updates of a settled
+/// cell at least (module docs):
 /// the finest probes' period, so a change of light no reader's frame shows
 /// reaches the probes that read the cell within about one of their own
 /// cycles; longer where the cells in use outnumber that many frames'
@@ -223,7 +231,7 @@ pub(crate) const CACHE_LIST: Contract<Buffer> = column("gi_cache_list", 4);
 /// What GI's light pass leaves a cache ray for its cell's own direct light.
 pub(crate) const CELL_PENDING: Contract<Buffer> = column("gi_cell_pending", 20);
 /// Words of `cache_plan`.
-const PLAN_WORDS: u64 = 81;
+const PLAN_WORDS: u64 = 82;
 /// Bytes of a `CacheLife`.
 const LIFE_BYTES: u64 = 48;
 
@@ -398,11 +406,12 @@ impl State {
 /// The pins of [`RadianceCache`].
 #[derive(Clone, Copy)]
 struct CachePorts {
-    gi: Port<Buffer>,
     /// The stream it adds its rays to.
     header: Port<Buffer>,
     rays: Port<Buffer>,
     hits: Port<Buffer>,
+    /// The update's frame ([`helio_gi_api::GpuFrame::pace`]).
+    gi_frame: Port<Buffer>,
     frame: Port<Buffer>,
     slots: Port<Buffer>,
     entries: Port<Buffer>,
@@ -480,10 +489,10 @@ impl RadianceCache {
         let kept = Access::StorageReadWrite;
         let mut io = Io::default();
         let ports = CachePorts {
-            gi: io.optional("gi_frame", GI_FRAME),
             header: io.modify(rays.header, rays.header_contract(), kept),
             rays: io.modify(rays.rays, rays.rays_contract(), kept),
             hits: io.modify(rays.hits, rays.hits_contract(), kept),
+            gi_frame: io.read("gi_frame", GI_FRAME),
             frame: io.publish("radiance_cache_frame", FRAME),
             slots: io.publish("radiance_cache_slots", SLOTS),
             entries: io.publish("radiance_cache_entries", ENTRIES),
@@ -551,11 +560,11 @@ impl RenderPass for RadianceCache {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let (Some(gi), Some(header), Some(rays), Some(hits)) = (
-            written(ctx, self.io.gi),
+        let (Some(header), Some(rays), Some(hits), Some(gi_frame)) = (
             written(ctx, self.io.header),
             written(ctx, self.io.rays),
             written(ctx, self.io.hits),
+            written(ctx, self.io.gi_frame),
         ) else {
             return Ok(());
         };
@@ -573,7 +582,7 @@ impl RenderPass for RadianceCache {
                     entry(3, &s.life),
                     entry(4, &s.plan),
                     entry(5, &s.list),
-                    entry(6, &gi),
+                    entry(6, &gi_frame),
                     entry(7, &rays),
                     entry(8, &hits),
                     entry(9, &header),
@@ -635,7 +644,6 @@ struct FoldPorts {
     life: Port<Buffer>,
     plan: Port<Buffer>,
     list: Port<Buffer>,
-    gi: Port<Buffer>,
     pending: Port<Buffer>,
     cells: Port<Buffer>,
     shadow_hits: Port<Buffer>,
@@ -656,14 +664,13 @@ pub struct RadianceCacheFold {
 }
 
 impl RadianceCacheFold {
-    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 12] {
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 11] {
         [
             uniform(0, RadianceCacheFrame::BYTES),
             storage(2, false),
             storage(3, false),
             storage(4, false),
             storage(5, false),
-            uniform(6, FRAME_BYTES),
             storage(10, false),
             storage(12, true),
             storage(13, true),
@@ -696,7 +703,6 @@ impl RadianceCacheFold {
             life: io.modify("gi_cache_life", CACHE_LIFE, kept),
             plan: io.optional("gi_cache_plan", CACHE_PLAN),
             list: io.optional("gi_cache_list", CACHE_LIST),
-            gi: io.optional("gi_frame", GI_FRAME),
             pending: io.optional("gi_pending", GI_PENDING),
             cells: io.optional("gi_cell_pending", CELL_PENDING),
             shadow_hits: io.optional(shadows.hits, shadows.hits_contract()),
@@ -735,7 +741,6 @@ impl RenderPass for RadianceCacheFold {
             Some(life),
             Some(plan),
             Some(list),
-            Some(gi),
             Some(pending),
             Some(cells),
             Some(shadows),
@@ -747,7 +752,6 @@ impl RenderPass for RadianceCacheFold {
             written(ctx, self.io.life),
             written(ctx, self.io.plan),
             written(ctx, self.io.list),
-            written(ctx, self.io.gi),
             written(ctx, self.io.pending),
             written(ctx, self.io.cells),
             written(ctx, self.io.shadow_hits),
@@ -769,7 +773,6 @@ impl RenderPass for RadianceCacheFold {
                     entry(3, &life),
                     entry(4, &plan),
                     entry(5, &list),
-                    entry(6, &gi),
                     entry(10, &self.stats),
                     entry(12, &pending),
                     entry(13, &cells),
@@ -833,6 +836,24 @@ mod tests {
         let rays = GI_RAYS_SNIPPET.source;
         assert!(rays.contains(&format!("const CACHE_RAYS: u32 = {RAYS_PER_CELL}u;")));
         assert!(rays.contains(&format!("const CACHE_PLAN_WORDS: u32 = {PLAN_WORDS}u;")));
+    }
+
+    /// The plan's words after its histograms are named in two files.
+    #[test]
+    fn no_two_values_share_a_word_of_the_plan() {
+        let words = |source: &str, prefix: &str| -> Vec<u64> {
+            source
+                .lines()
+                .filter_map(|line| line.strip_prefix(&format!("const {prefix}")))
+                .filter_map(|line| line.split_once(": u32 = "))
+                .filter(|(name, _)| *name != "WORDS")
+                .map(|(_, value)| value.split_once('u').unwrap().0.parse().unwrap())
+                .collect()
+        };
+        let mut named = words(include_str!("../shaders/gi_cache.wgsl"), "PLAN_");
+        named.extend(words(GI_RAYS_SNIPPET.source, "CACHE_PLAN_"));
+        named.sort_unstable();
+        assert_eq!(named, (64..PLAN_WORDS).collect::<Vec<_>>());
     }
 
     #[test]
