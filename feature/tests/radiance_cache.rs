@@ -803,11 +803,13 @@ fn a_light_switched_off_leaves_the_cache_within_a_bound() {
     assert!(frames <= bound, "{frames} frames, bound {bound}");
 }
 
-/// The budgets are a rate: at 165 Hz the lit box's cells settle in the time
-/// they take at 60, to the same light, and a frame of a settled box traces its
-/// share of the rays.
+/// The budgets are a rate: after as many seconds at 165 Hz as at 60, a box a
+/// lamp just lit takes no more rays a second and holds the same light.
 #[test]
 fn a_faster_frame_has_its_share_of_the_budgets() {
+    /// Seconds until every probe that came in has had its first updates.
+    const STARTS: f32 = 2.0;
+    const MEASURED: f32 = 1.0;
     let measure = |rate: f32| {
         let (setup, b) = lit_box_setup(DVec3::new(1000.0, 2.0, -500.0));
         let mut h = harness(setup, vec![Shape::room(b.lo, b.hi, HALF)])?;
@@ -820,33 +822,27 @@ fn a_faster_frame_has_its_share_of_the_budgets() {
             .concat(),
             true,
         );
-        let (frames, _) = settle_first(&mut h, "the box's cells settle", b.queries.len());
-        let window = 16;
-        let light: Vec<Vec3> = mean_reads(&mut h, window)[..b.queries.len()]
+        h.frames((STARTS * rate) as usize);
+        let mut rays = 0;
+        for _ in 0..(MEASURED * rate) as usize {
+            rays += h.frame_stats().get("rays.gi").unwrap_or(0);
+        }
+        let light: Vec<Vec3> = mean_reads(&mut h, (0.25 * rate) as usize)[..b.queries.len()]
             .iter()
             .map(|(d, i)| *d + *i)
             .collect();
-        let rays = (0..window)
-            .map(|_| h.frame_stats().get("rays.gi").unwrap_or(0))
-            .sum::<u64>() as f32
-            / window as f32;
-        println!("{rate} Hz: settled in {frames} frames, then {rays} rays a frame");
-        Some((frames as f32 / rate, light, rays))
+        println!("{rate} Hz: {} rays a frame", rays as f32 / rate / MEASURED);
+        Some((rays as f32, light))
     };
     let (Some(slow), Some(fast)) = (measure(60.0), measure(165.0)) else {
         return;
     };
-    // Half again: a cell's turn comes with its hash, whatever the rate.
+    // Fewer where cells the budget has room for settled in fewer seconds.
     assert!(
-        fast.0 < 1.5 * slow.0,
-        "settled in {} s, {} s at 60 Hz",
+        fast.0 < 1.05 * slow.0,
+        "{} rays in {MEASURED} s at 165 Hz, {} at 60",
         fast.0,
         slow.0
-    );
-    let share = fast.2 / slow.2;
-    assert!(
-        (share - 60.0 / 165.0).abs() < 0.05,
-        "a frame traces {share} of a 60 Hz frame's rays"
     );
     // The indirect light's own bound (the lit box's test).
     for (f, s) in fast.1.iter().zip(&slow.1) {

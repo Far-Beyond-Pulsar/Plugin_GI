@@ -42,7 +42,7 @@
 @group(0) @binding(3) var<storage, read_write> cache_life: array<CacheLife>;
 @group(0) @binding(4) var<storage, read_write> cache_plan: array<atomic<u32>, CACHE_PLAN_WORDS>;
 @group(0) @binding(5) var<storage, read_write> cache_list: array<u32>;
-// `gi_common`'s frame (no pass here reads or binds it).
+// `gi_common`'s frame: how much of a frame's budget this one has.
 @group(0) @binding(6) var<uniform> frame_gi: GiFrame;
 // GI's stream (`gi`): the probes' rays from row 0 (the count `gi_select`
 // wrote into the header, kept as `cache_plan[CACHE_PLAN_ROW]`), the cache's

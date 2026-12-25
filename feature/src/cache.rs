@@ -144,8 +144,8 @@ use helio_frame_api::rays::stream::{self, Stream};
 use helio_frame_api::sampling::HASH_SNIPPET;
 
 use crate::{
-    buffer, compute, entry, pipeline_layout, storage, uniform, GI_ANSWERED, GI_COMMON_SNIPPET,
-    GI_PENDING, GI_RAYS_SNIPPET,
+    buffer, compute, entry, pipeline_layout, storage, uniform, FRAME_BYTES, GI_ANSWERED,
+    GI_COMMON_SNIPPET, GI_FRAME, GI_PENDING, GI_RAYS_SNIPPET,
 };
 use crate::gather::optional_surfaces;
 use crate::{column, written};
@@ -410,6 +410,8 @@ struct CachePorts {
     header: Port<Buffer>,
     rays: Port<Buffer>,
     hits: Port<Buffer>,
+    /// The update's frame ([`helio_gi_api::GpuFrame::pace`]).
+    gi_frame: Port<Buffer>,
     frame: Port<Buffer>,
     slots: Port<Buffer>,
     entries: Port<Buffer>,
@@ -437,7 +439,7 @@ pub struct RadianceCache {
 }
 
 impl RadianceCache {
-    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 11] {
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 12] {
         [
             uniform(0, RadianceCacheFrame::BYTES),
             storage(1, false),
@@ -445,6 +447,7 @@ impl RadianceCache {
             storage(3, false),
             storage(4, false),
             storage(5, false),
+            uniform(6, FRAME_BYTES),
             storage(7, false),
             storage(8, false),
             storage(9, false),
@@ -489,6 +492,7 @@ impl RadianceCache {
             header: io.modify(rays.header, rays.header_contract(), kept),
             rays: io.modify(rays.rays, rays.rays_contract(), kept),
             hits: io.modify(rays.hits, rays.hits_contract(), kept),
+            gi_frame: io.read("gi_frame", GI_FRAME),
             frame: io.publish("radiance_cache_frame", FRAME),
             slots: io.publish("radiance_cache_slots", SLOTS),
             entries: io.publish("radiance_cache_entries", ENTRIES),
@@ -556,10 +560,11 @@ impl RenderPass for RadianceCache {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let (Some(header), Some(rays), Some(hits)) = (
+        let (Some(header), Some(rays), Some(hits), Some(gi_frame)) = (
             written(ctx, self.io.header),
             written(ctx, self.io.rays),
             written(ctx, self.io.hits),
+            written(ctx, self.io.gi_frame),
         ) else {
             return Ok(());
         };
@@ -577,6 +582,7 @@ impl RenderPass for RadianceCache {
                     entry(3, &s.life),
                     entry(4, &s.plan),
                     entry(5, &s.list),
+                    entry(6, &gi_frame),
                     entry(7, &rays),
                     entry(8, &hits),
                     entry(9, &header),
