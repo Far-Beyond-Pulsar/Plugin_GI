@@ -1064,6 +1064,8 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
     var query_both = false;
     var query_space = 0u;
     var query_seed = 0u;
+    var query_arrives = 0.0;
+    var query_samples = 0u;
     var want = false;
     var emit_packed = 0u;
     var pdf_query = LightPdfQuery(vec3<f32>(0.0), 0.0, 0u, 0u, 0u, 0u);
@@ -1104,6 +1106,8 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
             query_normal = s.normal;
             query_both = any(surface_transmission(s) > vec3<f32>(0.0));
             query_space = space;
+            query_arrives = lit.arrives;
+            query_samples = lit.samples;
             light.light = GI_SIDE_NEAR | GI_SIDE_FAR;
             want = true;
         }
@@ -1150,7 +1154,10 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
         for (var j = 0u; j < k && asked_light == 0u; j++) {
             let u = texel_sample(key, gather.info.y, 1u + j);
             let sj = frame_hash(query_seed ^ (j * 0x9e3779b9u));
-            light_queries[light.row + j] = light_query_point(query_pos, query_footprint, query_normal, query_both, u, sj, query_space);
+            let query = light_query_known(light_query_point(query_pos, query_footprint, query_normal, query_both, u, sj, query_space), query_arrives, query_samples);
+            light_queries[light.row + j] = query;
+            // (What is known goes along to the choice among the samples.)
+            light.light |= query.space & LIGHT_QUERY_KNOWN;
         }
     }
     if lamp { hit_light[i] = light; }
@@ -1246,6 +1253,9 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
             let ray = rays_in[i];
             let key = row_key(i, ray);
             let surface = surfaces[i];
+            let facing = bsdf_facing(scene_surface_unpack(surface), scene_surface_face(surface), -ray.dir);
+            var query = light_query_point(ray.origin + ray.dir * hits[i].t, 0.0, facing.normal, any(surface_transmission(facing) > vec3<f32>(0.0)), vec2<f32>(0.0), 0u, scene_ray_space(ray));
+            query.space |= sides & LIGHT_QUERY_KNOWN;
             var sum_w = 0.0;
             var chosen_w = 0.0;
             var chosen_sample: LightSample;
@@ -1253,7 +1263,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
             for (var j = 0u; j < k; j++) {
                 let cand = light_samples[base_row + j];
                 let d = gi_hit_direct(surface, ray.dir, cand, sides);
-                let w = select(0.0, luminance(d.light), d.lit);
+                let w = select(0.0, luminance(d.light) * light_tree_holds(query, light_sample_light(cand)), d.lit);
                 if w > 0.0 {
                     sum_w += w;
                     let u_ris = frame_unit(frame_hash(key ^ (gather.info.y * 0x9e3779b9u) ^ (j * 0x85ebca6bu)));
@@ -1542,9 +1552,11 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // ── The guide ───────────────────────────────────────────────────────────────
 
-fn guide_met(row: u32) -> vec4<f32> {
-    let m = met(row);
-    return vec4<f32>(m.point, max(m.t, 0.0));
+fn guide_met(row: u32) -> GuideMet {
+    let ray = rays_in[row];
+    // (No hit, and sent: the sky.)
+    let far = select(max(met(row).t, 0.0), GUIDE_SKY, hits[row].t == 0.0 && ray.t_max > 0.0);
+    return GuideMet(ray.origin, ray.dir, far, luminance(hit_radiance(row, 1.0)));
 }
 
 // A cell of the guide: what this frame's rays taught it (`guide_learn`).

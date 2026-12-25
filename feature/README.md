@@ -28,8 +28,9 @@ changes as the world is dug and built.
 - **A probe** (`gi_probes`, 72 words) holds:
   - its irradiance / pi as L1 spherical harmonics (RGB, half floats);
   - its state (active, updates taken);
-  - its visibility as an 8x8 octahedral map of ray distance moments (mean,
-    mean^2; half floats), as in DDGI.
+  - its visibility as an 8x8 octahedral map of moments (mean, mean^2; half
+    floats), as DDGI's, but of how near its rays' hits are (the spacing over
+    their distance) rather than how far: see "Which probes light a point".
 
   A probe whose rays mostly meet insides (a quarter or more: the tracer's
   `SceneHit` says the ray met a surface from its inside) is inside the
@@ -135,6 +136,13 @@ phase, and holds the whole update:
    sun through the air and the clouds' transmittance,
    `helio-pass-light-sampler`). GI reads no light kind's rows: the sun is one
    more sample; nothing in the cache depends on how the light was chosen.
+   The tree cannot see what is between: each query says how much of the lights'
+   light its cell knows to arrive (`light_query_known`: the cell's `direct` and
+   the updates it is the mean of; the density question about the cell's point
+   says the same), and no sun is held to bring more. Without it a closed room
+   under a strong sun had 1.16 times its light and 1.74 times its noise (now 1.00
+   and 1.13): nearly every sample asked for the hidden sun, and a lamp drawn once
+   in a thousand times counted for as many.
 6. **`GiShadowPass`** (`gi_shadow`, a workgroup a probe, then a lane a cache
    ray): a hit's sample off its surface on the sides that take it
    (`gi_hit_direct`: `base * radiance * cos / pi` on the side its ray met;
@@ -171,7 +179,7 @@ phase, and holds the whole update:
    plus 2: a ray meeting a surface centimetres from a point light (its
    fitting) would otherwise dominate its probe for many updates
    (fireflies). Projected on L1 harmonics and blended into the probe; its
-   distances into the moments.
+   hits' nearness into the moments.
 9. **`RadianceCacheFold`** (below): the cache rays' light into their cells.
 
 The probes take this frame's rays in this frame: every tracer runs where
@@ -229,15 +237,43 @@ and how much the probes hold it. It reads the finest level whose grid holds
 the point. The 8 probes around the point are weighted by:
 
 - trilinear position;
-- facing;
-- a Chebyshev test of the point's distance against each probe's moments
-  toward it.
+- facing, and none for a probe behind the plane of the point's face;
+- a Chebyshev test of the point's nearness against each probe's moments
+  toward it (`gi_probe_sees`).
 
 Near its grid's edge, the level blends into the next one. Its debug views
 show each pixel's nearest probe (36) and the radiance cache's cell a
 pixel-wide read finds at each pixel's surface (39, `RADIANCE_CACHE_VIEW`:
 its irradiance / pi, dark purple where none holds a value, cell edges
 darker); deferred lighting shows both as it shows `gi_irradiance`.
+
+### Which probes light a point
+
+The finest probes stand 0.5 m apart and walls are thinner than that, so some
+of the 8 around a point near a wall stand on its other side. Two rules keep
+their light there:
+
+- **A probe behind the point's own face gives it nothing.** The surface is
+  between them, however thin it is. The visibility test alone let such a probe
+  through where the wall lies within the spread of its moments, and the facing
+  weight kept a fifth of it: daylight over a ceiling lit the ceiling from below.
+  A probe counts in full from a fifth of a spacing before the face on. A point
+  of the air has no face and takes probes from all sides.
+- **Moments of nearness.** What a probe remembers of a direction is the mean of
+  spacing / distance over the rays mostly within 10 degrees of it, and the mean
+  of its square. Over those rays the distance to a flat wall met at a slant
+  runs to infinity, so its mean lies behind the wall and its spread is as large
+  as the room behind it, and the test passes what the wall hides. The nearness
+  changes linearly across a flat wall: its mean is the wall's own along the
+  middle ray and its spread stays small. A miss is 0, so nothing needs a cap.
+  The rays are weighed by their cosine to the texel's direction to the power 50
+  (DDGI's own choice), and a texel an update brings few rays near moves less.
+
+Measured by `tests/thin_walls.rs` on closed rooms in a world of radiance 1 (a
+face of theirs would take 1 if the wall were not there), the mean light on their
+insides, before and after: 5 cm walls 0.037 and 0.032 to 0.008 and 0.005; 12 cm 0.014 to
+0.0008; 25 cm 0.0003 to none. What is left is within 10 cm of the edges of
+rooms with 5 cm walls. The outsides keep their light.
 
 ## The air
 
@@ -505,6 +541,19 @@ the integral's whatever the guide holds, wrong or old; a place's ray brings at
 most `S + 1/2` times the mean, and a cosine ray counts at most `1 + 2S`, 3
 times, what it would alone.
 
+A place is where the rays that find it cross, not where they end
+(`guide_off`): a street through a window lies at many distances, and the mean
+of its hits is a point in the air between its houses, with a spread as wide as
+the street is deep. A new place's width follows from its find: a source of
+radiance `L` that brings the irradiance `E` fills `E / L` of the solid angle
+(`guide_first_spread`; `E` is what no place of the cell brought). So a window
+is one place from its first find on, and a sunlit spot is a narrow one. The
+sky is a place too, all of it at one distance (`GUIDE_SKY`); an open sky is
+not, being even light. With one ray for each of
+1024 texels, a dark room with a window on a sunlit street has 82% of its light in
+frames 9 to 16 and one under an open sky 86% (53% and 27% with places where rays
+end and no place for the sky).
+
 What a cell finds goes on a *board* too, the cell of the same table and side
 four times as wide: the cells under it try it the next frame, and a new cell
 starts from all it holds. Without it each cell found each place for itself, a
@@ -579,7 +628,8 @@ an atomic read costs 2.4 times a plain one on Vulkan and 3.5 times on DirectX 12
 Memory: 408 bytes a cell, 816 KiB, whatever the scene. A frame: up to 8 cones
 a density (a texel's ray, and each lamps' hit it weighs), the atomics of what
 a ray tells its cell, and three passes over the 8192 cells. Checked against the
-integral for the sun through a hole 10 cm wide: `tests/pixel_gather.rs`.
+integral for the sun through a hole 10 cm wide, and for a street and the sky
+through a window: `tests/pixel_gather.rs`.
 
 ## Reflections
 

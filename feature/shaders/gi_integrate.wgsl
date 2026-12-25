@@ -8,8 +8,8 @@
 // where the cache has no light for it (the probes' irradiance there and its
 // own light sample through its shadow ray), or the sky; nothing from an
 // inside. Every ray is projected, on L1 harmonics over the whole sphere, and
-// blended into the probe; its distances into the probe's moments (a lane a
-// texel). The one hold is readiness: a probe never updated more than 1/32
+// blended into the probe; how near its hits are into the probe's moments (a
+// lane a texel). The one hold is readiness: a probe never updated more than 1/32
 // of whose hits met cells still new (a scene loading, the eye somewhere
 // new) holds once: the schedule updates it again once the cache has lit
 // those cells (`READY_FRAMES`), so its first update does not take the
@@ -28,11 +28,18 @@
 @group(0) @binding(5) var<storage, read> gi_answered: array<u32, 4>;
 
 const PI: f32 = 3.14159265;
+// How closely a ray must follow a texel's direction for the texel's moments
+// (the cosine's power): half its weight within 10 degrees of a texel some 25
+// across (DDGI's own depth sharpness).
+const GI_MOMENTS_LOBE: f32 = 50.0;
+// The nearest a hit is told apart (in spacings over its distance): its square
+// still fits a half float.
+const GI_NEAREST: f32 = 100.0;
 const LUMINANCE: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
 var<workgroup> w_radiance: array<vec3<f32>, 64>;
 var<workgroup> w_dir: array<vec3<f32>, 64>;
-var<workgroup> w_t: array<f32, 64>;
+var<workgroup> w_near: array<f32, 64>;
 var<workgroup> w_inside: atomic<u32>;
 var<workgroup> w_hits: atomic<u32>;
 var<workgroup> w_waiting: atomic<u32>;
@@ -53,8 +60,6 @@ fn gi_integrate(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     if workgroupUniformLoad(&w_answered) == 0u { return; }
     let index = gi_lists[wg.x];
     let spacing = frame_gi.levels[gi_probe_cell(index).w].origin.w;
-    // Moments past a few spacings tell nothing more.
-    let far = 3.5 * spacing;
     let dir = gi_ray_dir(li, frame_gi.rotation);
     let pending = gi_pending[wg.x * GI_RAYS + li];
     // A hit lit on the spot: its own light sample's light through its shadow
@@ -76,12 +81,9 @@ fn gi_integrate(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     }
     if workgroupUniformLoad(&w_hold) != 0u { return; }
     var radiance = vec3<f32>(0.0);
-    var t = far;
     if pending.t < 0.0 {
         atomicAdd(&w_inside, 1u);
-        t = min(-pending.t, far);
     } else {
-        if pending.t > 0.0 { t = min(pending.t, far); }
         radiance = scene_unpack_radiance(pending.rest);
         if spot && (pending.row & GI_ROW_INDEX) != GI_ROW_INDEX {
             radiance += scene_unpack_radiance(pending.light) * scene_occlusion_through(shadow_hits[pending.row & GI_ROW_INDEX]);
@@ -101,23 +103,26 @@ fn gi_integrate(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     }
     w_radiance[li] = radiance;
     w_dir[li] = dir;
-    w_t[li] = t;
+    w_near[li] = select(min(spacing / abs(pending.t), GI_NEAREST), 0.0, pending.t == 0.0);
     workgroupBarrier();
-    // Moments: a lane a texel, its nearby rays' distances.
+    // Moments: a lane a texel, how near its rays' hits are. A ray counts by
+    // how close it passes to the texel's direction, and the texel moves by the
+    // rays it had of those it is due.
     {
         let texel = vec2<f32>(f32(li % GI_MOMENTS_SIDE), f32(li / GI_MOMENTS_SIDE));
         let d = gi_oct_decode((texel + 0.5) / f32(GI_MOMENTS_SIDE));
         var sum = vec2<f32>(0.0);
         var weights = 0.0;
         for (var k = 0u; k < GI_RAYS; k++) {
-            let w = pow(max(dot(d, w_dir[k]), 0.0), 16.0);
-            sum += vec2<f32>(w_t[k], w_t[k] * w_t[k]) * w;
+            let w = pow(max(dot(d, w_dir[k]), 0.0), GI_MOMENTS_LOBE);
+            sum += vec2<f32>(w_near[k], w_near[k] * w_near[k]) * w;
             weights += w;
         }
         if weights > 1e-6 {
             let fresh = sum / weights;
             let old = gi_half2(gi_probes[at + GI_MOMENTS_WORD + li]);
-            let alpha = select(max(1.0 / f32(updates + 1u), 0.05), 1.0, updates == 0u);
+            let due = f32(GI_RAYS) / (2.0 * (GI_MOMENTS_LOBE + 1.0));
+            let alpha = select(min(max(1.0 / f32(updates + 1u), 0.05) * weights / due, 1.0), 1.0, updates == 0u);
             gi_probes[at + GI_MOMENTS_WORD + li] = pack2x16float(mix(old, fresh, alpha));
         }
     }

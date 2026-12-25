@@ -438,10 +438,9 @@ impl RenderPass for GiLightPass {
             },
         );
         let mut cmds = ctx.graphics_cmds();
-        // The batch's count, from 0, and no samples yet; no densities yet.
+        // The batch's count, from 0; no densities yet.
         cmds.clear_buffer(&lights.header, 0, None);
         cmds.clear_buffer(&pdfs.header, 0, None);
-        lights.clear(&mut cmds);
         pdfs.clear(&mut cmds);
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("GI light"),

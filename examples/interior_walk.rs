@@ -9,8 +9,8 @@
 //! Example switches (as the cathedral's, `common.rs`): `HELIO_GI_<KEY>`,
 //! `HELIO_DIRECT_<KEY>`, `HELIO_CAPTURE` and its kin, `HELIO_DEBUG_MODE`,
 //! `HELIO_REFERENCE_<KEY>`, `HELIO_WINDOW_WIDTH`, `HELIO_WINDOW_HEIGHT`,
-//! `HELIO_TSR` (`native`, `quality`, `balanced`, `performance`; none without
-//! it); and `HELIO_STAND_AT=<frame>`: the camera stands from the first frame
+//! `HELIO_TSR` (a preset of `TsrQuality`, such as `native` or `performance`; none
+//! without it), `HELIO_FPS` (the frame rate `dynamic` holds, 165); and `HELIO_STAND_AT=<frame>`: the camera stands from the first frame
 //! where the walk is on that one, so its settled picture (or the path
 //! tracer's) is what the walk's frame should show.
 //! `HELIO_STOP_AT=<frame>`: the camera walks and stands from that frame on,
@@ -266,13 +266,15 @@ fn number(key: &str) -> Option<u32> {
 /// The temporal resolve asked for (`HELIO_TSR`).
 fn tsr() -> Option<helio::TsrQuality> {
     let name = std::env::var("HELIO_TSR").ok()?;
-    Some(match name.as_str() {
-        "native" => helio::TsrQuality::Native,
-        "quality" => helio::TsrQuality::Quality,
-        "balanced" => helio::TsrQuality::Balanced,
-        "performance" => helio::TsrQuality::Performance,
-        _ => panic!("HELIO_TSR={name}: not native, quality, balanced or performance"),
-    })
+    let known = helio::TsrQuality::ALL
+        .into_iter()
+        .find(|quality| quality.name() == name);
+    assert!(
+        known.is_some(),
+        "HELIO_TSR={name}: not one of {:?}",
+        helio::TsrQuality::ALL.map(helio::TsrQuality::name)
+    );
+    known
 }
 
 impl ApplicationHandler for App {
@@ -369,6 +371,8 @@ impl ApplicationHandler for App {
             .expect("Helio renderer");
         architectural_materials::configure_sampler(&mut renderer);
         capture.configure(&mut renderer);
+        let fps = number("HELIO_FPS").unwrap_or(165).max(1);
+        renderer.set_frame_budget(Some(std::time::Duration::from_secs(1) / fps));
         if let Some(mode) = number("HELIO_DEBUG_MODE") {
             renderer.set_debug_mode(mode);
         }
