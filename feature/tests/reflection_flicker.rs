@@ -231,7 +231,10 @@ impl Room {
                 .reflection_config()
                 .expect("reflections are on")
                 .signal();
-            let traced = self.renderer.view_of(signal.input(0)).expect("the traced signal");
+            let traced = self
+                .renderer
+                .view_of(signal.input(0))
+                .expect("the traced signal");
             let light = read_texture(&self.device, &self.queue, traced.texture());
             sum.resize(light.len() / 4, 0.0);
             for (sum, t) in sum.iter_mut().zip(light.chunks(4)) {

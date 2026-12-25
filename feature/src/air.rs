@@ -13,11 +13,11 @@ use helio_frame_api::air_light::{self, Readers, SIZE};
 use helio_frame_api::media;
 use helio_frame_api::rays::stream;
 
+use crate::written;
 use crate::{
     compute, entry, pipeline_layout, storage, uniform, FRAME_BYTES, GI_COMMON_SNIPPET, GI_FRAME,
     GI_PROBES, GI_SAMPLE_SNIPPET,
 };
-use crate::written;
 
 /// The snippets `gi_air.wgsl` is built with.
 pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
@@ -30,7 +30,8 @@ pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
 
 /// Graph key of the source's volume.
 pub const GI_AIR: Contract<Texture> = {
-    let mut ty = TextureType::internal(air_light::FORMAT).extent(Extent::Absolute(SIZE[0], SIZE[1]));
+    let mut ty =
+        TextureType::internal(air_light::FORMAT).extent(Extent::Absolute(SIZE[0], SIZE[1]));
     ty.dim = wgpu::TextureViewDimension::D3;
     ty.layers = Layers::Setting("air_light");
     Contract::texture("gi_air", ty)
