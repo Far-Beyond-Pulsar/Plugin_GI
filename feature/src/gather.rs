@@ -239,15 +239,15 @@ pub(crate) fn depth_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-/// The drawn faces ([`history::FACE`], 46).
-pub(crate) fn face_texture() -> wgpu::BindGroupLayoutEntry {
+/// The drawn faces ([`history::FACE`]).
+pub(crate) fn face_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Uint,
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         },
-        ..texture(46)
+        ..texture(binding)
     }
 }
 
@@ -424,7 +424,7 @@ impl GiGatherPass {
             texture(14),
             storage(38, false),
             storage(40, false),
-            face_texture(),
+            face_texture(46),
             storage(47, false),
             storage(48, false),
             storage(52, false),
@@ -444,7 +444,7 @@ impl GiGatherPass {
         near.extend([
             texture(5),
             storage_texture(6, wgpu::TextureFormat::Rgba16Float),
-            face_texture(),
+            face_texture(46),
         ]);
         let near_layout = layout(device, "GI gather near", &near);
         let rays_layout = layout(device, "GI gather rays", &Self::rays_entries());
@@ -1408,7 +1408,7 @@ impl GiGatherShadowPass {
             storage(38, false),
             storage(43, true),
             storage(44, false),
-            face_texture(),
+            face_texture(46),
             storage(52, false),
         ]
     }
@@ -1593,6 +1593,7 @@ impl RenderPass for GiGatherShadowPass {
 #[derive(Clone, Copy)]
 struct SignalPorts {
     gbuffer: GBufferIn,
+    face: Port<Texture>,
     frame: Port<Buffer>,
     previous: Port<Buffer>,
     kept: Port<Buffer>,
@@ -1644,6 +1645,7 @@ impl GiGatherSignalPass {
             storage(26, true),
             storage(30, false),
             storage(34, true),
+            face_texture(46),
             storage(52, false),
         ]);
         entries.extend(HitLighting::entries());
@@ -1655,6 +1657,7 @@ impl GiGatherSignalPass {
         let written = Access::StorageReadWrite;
         let ports = SignalPorts {
             gbuffer: GBufferIn::declare(&mut io),
+            face: io.read(history::FACE.name, history::FACE),
             frame: io.optional("gi_gather_frame", GATHER_FRAME),
             previous: io.optional("gi_gather_previous", GATHER_PREVIOUS),
             kept: io.modify("gi_gather_kept", GATHER_KEPT, written),
@@ -1730,6 +1733,7 @@ impl RenderPass for GiGatherSignalPass {
             self.outputs = None;
             return Ok(());
         };
+        let face = ctx.view(self.io.face);
         let g = gbuffer_views(ctx, &self.io.gbuffer);
         let traced = traced_of(&self.signal, ctx);
         if self.outputs.as_ref().is_none_or(|(_, _, s)| *s != traced) {
@@ -1776,6 +1780,7 @@ impl RenderPass for GiGatherSignalPass {
             entry(26, &rays),
             entry(30, &hit_light),
             entry(34, &shadow_answers),
+            view_entry(46, &face),
             entry(52, &guide),
         ];
         entries.extend(self.lighting.bind(&lit));

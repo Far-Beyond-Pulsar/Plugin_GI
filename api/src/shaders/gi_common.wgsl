@@ -98,6 +98,8 @@ fn gi_oct_decode(e: vec2<f32>) -> vec3<f32> {
     return normalize(n);
 }
 
+const GI_PI: f32 = 3.14159265;
+
 // L1 spherical harmonics basis at unit direction `d`.
 fn gi_sh_basis(d: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(0.282095, 0.488603 * d.y, 0.488603 * d.z, 0.488603 * d.x);

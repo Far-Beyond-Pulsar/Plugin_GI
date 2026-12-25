@@ -381,7 +381,7 @@ impl GiReflectRaysPass {
         batch: LightBatch,
     ) -> Self {
         let mut entries = surface_entries().to_vec();
-        entries.push(face_texture());
+        entries.push(face_texture(46));
         entries.extend([7, 8, 9, 32, 42].map(|binding| storage(binding, false)));
         let (layout, pipeline) = kernel(device, "reflect_rays", &entries, &[]);
         let finish = Finish::new(device, &out);

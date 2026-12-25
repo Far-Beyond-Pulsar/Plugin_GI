@@ -219,7 +219,7 @@ fn reflect_traced_share(roughness: f32) -> f32 {
 fn reflect_probes(at: vec3<f32>, v: vec3<f32>, n: vec3<f32>, roughness: f32, own: vec4<f32>) -> vec4<f32> {
     let dominant = normalize(mix(reflect(-v, n), n, roughness * roughness));
     if own.w < 1.0 { return gi_irradiance_filled(at, dominant); }
-    let probes = gi_irradiance_turned(at, n, dominant, true);
+    let probes = gi_irradiance_turned(at, n, n, dominant, true);
     let here = light_luminance(own.rgb);
     let theirs = light_luminance(probes.irradiance.rgb);
     var share = 1.0;

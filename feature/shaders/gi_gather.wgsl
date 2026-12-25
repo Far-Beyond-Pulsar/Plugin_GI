@@ -1405,7 +1405,7 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
             }
             let most = max(now.x, k.cache.x);
             if now.y > 0.0 && most > 0.0 {
-                let gets = luminance(gi_irradiance(k.at - gi_trace.eye.xyz, k.normal).rgb) / PI;
+                let gets = luminance(gi_irradiance(k.at - gi_trace.eye.xyz, k.normal).rgb);
                 let weight = most / (most + max(gets, 0.0));
                 found = vec2<f32>(select(0.0, weight * abs(now.x - k.cache.x) / most, changed), weight);
             }
@@ -1472,7 +1472,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         // No light sampled this frame: the probes' irradiance at the traced
         // pixel (a sample of no light would be taken as dark), the
         // denoiser's history kept.
-        input = denoise_irradiance_add(input, PI * gi_irradiance(at.xyz - gi_trace.eye.xyz, n).rgb, n);
+        input = denoise_irradiance_add(input, PI * gi_irradiance_on(at.xyz - gi_trace.eye.xyz, n, face_at(p), true).rgb, n);
         input.signal0.w = f32(side()) * footprint;
     } else {
         // Its ray and its further ones, all drawn alike: their mean.

@@ -70,8 +70,7 @@ pub use air::{GiAirPass, GI_AIR};
 pub use cache::{CacheConfig, RadianceCache, RadianceCacheFold};
 pub use feature::GiFeature;
 pub use gather::{
-    GatherConfig, GiGatherHitsPass, GiGatherPass, GiGatherShadowPass,
-    GiGatherSignalPass,
+    GatherConfig, GiGatherHitsPass, GiGatherPass, GiGatherShadowPass, GiGatherSignalPass,
 };
 pub use integrate::GiIntegratePass;
 pub use light::{GiLightPass, GiShadowPass};
@@ -166,9 +165,10 @@ const TRACE_BYTES: u64 = std::mem::size_of::<GpuTrace>() as u64;
 const PENDING_BYTES: u64 = 16;
 
 /// The snippets `gi_resolve.wgsl` is built with.
-const RESOLVE_SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
+const RESOLVE_SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
     stream::SNIPPET,
     radiance_cache::SNIPPET,
+    helio_frame_api::history::SNIPPET,
     helio_frame_api::history::SURFACE_STOPS_SNIPPET,
     GI_COMMON_SNIPPET,
     GI_SAMPLE_SNIPPET,
@@ -899,8 +899,8 @@ struct ResolveGather {
     uniform: wgpu::Buffer,
     values: [u32; 4],
     written: Option<[u32; 4]>,
-    /// The filtered signal's two textures and the near field.
-    inputs: [Opt<Texture>; 3],
+    /// The filtered signal's two textures, the near field and the drawn faces.
+    inputs: [Opt<Texture>; 4],
 }
 
 impl GiResolvePass {
@@ -934,6 +934,10 @@ impl GiResolvePass {
             io.maybe("gathered0", filtered.textures[0]),
             io.maybe("gathered1", filtered.textures[1]),
             io.maybe("near_field", gather::near_field()),
+            io.maybe(
+                helio_frame_api::history::FACE.name,
+                helio_frame_api::history::FACE,
+            ),
         ];
         pass.decls = io.into_ports();
         pass.gather = Some(ResolveGather {
@@ -953,8 +957,14 @@ impl GiResolvePass {
         pass
     }
 
-    fn gather_extra_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
-        [uniform(13, 16), texture(14), texture(15), texture(16)]
+    fn gather_extra_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
+        [
+            uniform(13, 16),
+            texture(14),
+            texture(15),
+            texture(16),
+            gather::face_texture(18),
+        ]
     }
 
     /// The probes' resolve's bindings (0..12 and 17 of `gi_resolve.wgsl`).
@@ -1073,7 +1083,7 @@ impl GiResolvePass {
         size: [u32; 2],
         remaps: Option<(&wgpu::TextureView, &wgpu::Buffer, &wgpu::Buffer)>,
         cache: Option<[&wgpu::Buffer; 3]>,
-        gathered: Option<[&wgpu::TextureView; 3]>,
+        gathered: Option<[&wgpu::TextureView; 4]>,
         extra: Option<&wgpu::TextureView>,
     ) {
         let size = [size[0].max(1), size[1].max(1)];
@@ -1155,7 +1165,7 @@ impl GiResolvePass {
             resource: wgpu::BindingResource::TextureView(view),
         };
         let (group, pipeline) = match gather {
-            Some((g, [a, b, near])) => {
+            Some((g, [a, b, near, face])) => {
                 let [e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e17] = common;
                 let entries = [
                     e0,
@@ -1176,6 +1186,7 @@ impl GiResolvePass {
                     texture_entry(15, b),
                     texture_entry(16, near),
                     e17,
+                    texture_entry(18, face),
                 ];
                 let group = self.cache.bind_group(
                     device,
@@ -1253,9 +1264,12 @@ impl RenderPass for GiResolvePass {
             [Some(frame), Some(slots), Some(entries)] => Some([frame, slots, entries]),
             _ => None,
         };
-        let gathered = self.gather.as_ref().map(|g| g.inputs.map(|h| ctx.try_view(h)));
+        let gathered = self
+            .gather
+            .as_ref()
+            .map(|g| g.inputs.map(|h| ctx.try_view(h)));
         let gathered = match &gathered {
-            Some([Some(a), Some(b), Some(near)]) => Some([a, b, near]),
+            Some([Some(a), Some(b), Some(near), Some(face)]) => Some([a, b, near, face]),
             _ => None,
         };
         let extra = ctx.try_view(self.io.extra);
@@ -1679,7 +1693,12 @@ mod shader_tests {
             &gather::SNIPPETS,
         );
         let gather_rays_entries = gather::GiGatherPass::rays_entries();
-        for entry in ["gather_rays", "gather_more_header", "gather_more", "gather_lamps"] {
+        for entry in [
+            "gather_rays",
+            "gather_more_header",
+            "gather_more",
+            "gather_lamps",
+        ] {
             helio_core::shader::verify_entry_layout(
                 &gather_src,
                 entry,
