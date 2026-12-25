@@ -488,16 +488,20 @@ fn guide_mean(cell: u32, rays: f32, light: f32, over: vec3<f32>) {
     for (var k = 0u; k < 3u; k++) { guide[cell].rest[k] += (over[k] - guide[cell].rest[k] * rays) / held; }
 }
 
-// What cell `cell` tells its board of a frame's rays.
-fn guide_tell_board(cell: u32, rays: u32, most: f32, light: f32, over: vec3<f32>) {
+// What cell `cell` tells its board of a frame's rays (`frame`: this one). The
+// board's steps are the brightest find's thousandth, more than all the light
+// of a dim cell: rounded by a draw, or all such cells would tell nothing, or
+// twice what they hold.
+fn guide_tell_board(cell: u32, frame: u32, rays: u32, most: f32, light: f32, over: vec3<f32>) {
     let board = guide_find(atomicLoad(&guide[cell].board));
     if board == GUIDE_NONE { return; }
     atomicMax(&guide[board].most, bitcast<u32>(most));
     let unit = guide[board].unit;
     if unit <= 0.0 { return; }
     atomicAdd(&guide[board].rays, rays);
-    atomicAdd(&guide[board].light, u32(min(light / unit * GUIDE_BOARD_UNIT, 4e9) + 0.5));
-    for (var k = 0u; k < 3u; k++) { atomicAdd(&guide[board].over[k], u32(min(over[k] / unit * GUIDE_BOARD_UNIT, 4e9) + 0.5)); }
+    let u = frame_unit(frame_hash(frame_hash(cell) ^ frame));
+    atomicAdd(&guide[board].light, u32(min(light / unit * GUIDE_BOARD_UNIT, 4e9) + u));
+    for (var k = 0u; k < 3u; k++) { atomicAdd(&guide[board].over[k], u32(min(over[k] / unit * GUIDE_BOARD_UNIT, 4e9) + u)); }
 }
 
 // Cell `cell`'s frame: what its texels' rays brought into its places, from
@@ -552,7 +556,7 @@ fn guide_learn(cell: u32, frame: u32) {
     let find = atomicExchange(&guide[cell].find, 0u);
     let bright = one * f32(atomicExchange(&guide[cell].bright, 0u));
     let all = light + one * f32(atomicExchange(&guide[cell].beside, 0u));
-    guide_tell_board(cell, rays, most, all, over);
+    guide_tell_board(cell, frame, rays, most, all, over);
     // The next frame's unit: the brightest of late, a little less each frame.
     guide[cell].unit = max(most, unit * (1.0 - 1.0 / GUIDE_FRAMES));
     if unit <= 0.0 { return; }
