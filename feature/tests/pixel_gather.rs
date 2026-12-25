@@ -748,6 +748,7 @@ fn a_sunlit_spot_lights_the_floor_as_the_integral_says_and_evenly() {
     // Until 32 frames' samples are even: a cell of the guide learns the spot
     // from its own rays or its neighbours'.
     let start = Instant::now();
+    let mut brightest = 0.0f32;
     loop {
         assert!(start.elapsed() < GUARD, "the floor's samples stay uneven");
         let mut samples = Vec::new();
@@ -762,11 +763,14 @@ fn a_sunlit_spot_lights_the_floor_as_the_integral_says_and_evenly() {
         let spread =
             (samples.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / count).sqrt() / mean;
         let most = samples.iter().copied().fold(0.0, f32::max) / mean;
+        brightest = brightest.max(most * mean);
         eprintln!("sunlit spot: {} frames, a sample spreads by {spread:.3} of the mean, {most:.1} of it at most", run.frames);
         if spread < 3.0 {
             break;
         }
     }
+    // What was taken from the first finds goes back over the next frames.
+    run.signal_mean(224);
     let image = run.signal_mean(256);
     let width = (image.len() as f64).sqrt() as usize;
     let reach = 1.4 * (0.8f32).tan();
@@ -794,6 +798,12 @@ fn a_sunlit_spot_lights_the_floor_as_the_integral_says_and_evenly() {
     let share = image.iter().sum::<f32>() / truth.iter().sum::<f32>();
     eprintln!("sunlit spot: {share:.4} of the integral");
     assert!((share - 1.0).abs() < 0.05, "{share}");
+    // From the first frame on, when every place is new to the guide (on the move
+    // some are each frame), no find was a dot: one alone brings 4200 times the
+    // mean, and what the guide limits 70 at most.
+    let most = brightest * truth.len() as f32 / truth.iter().sum::<f32>();
+    eprintln!("sunlit spot: a sample brings {most:.0} times the mean at most");
+    assert!(most < 256.0, "{most}");
 }
 
 /// A light switched off: the re-traced samples find their light gone and

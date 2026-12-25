@@ -793,11 +793,7 @@ fn texel_guide(i: u32, x: vec3<f32>, n: vec3<f32>) -> TexelGuide {
     let at = guide_cell_at(x, n, distance(x, gather.eye.xyz), gather.info.w, i ^ frame_hash(gather.info.y ^ 0x632be5abu));
     let cell = guide_find(at.key);
     if cell != GUIDE_NONE && guide[cell].frames > 0u { return TexelGuide(cell, true, at, guide_of(cell, at.middle, x, n)); }
-    // (What the board gives back is its cells' to give: they account for it.)
-    var board = guide_of(guide_find(at.board), at.board_middle, x, n);
-    board.by_own = vec3<f32>(0.0);
-    board.alike = vec3<f32>(0.0);
-    return TexelGuide(cell, false, at, board);
+    return TexelGuide(cell, false, at, guide_of(guide_find(at.board), at.board_middle, x, n));
 }
 
 // Texel `i`'s ray in frame `frame`'s direction (its traced pixel's surface
@@ -1483,9 +1479,14 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         // Its ray and its further ones, all drawn alike: their mean.
         let more = u32(t.z);
         let share = 1.0 / f32(more + 1u);
-        let own = texel_guide(i, at.xyz, n);
+        var own = texel_guide(i, at.xyz, n);
+        // (A place new to the guide goes by the probes for a frame or two, and
+        // what is taken there is lost.)
+        if own.guide.even < 0.0 { own.guide.even = luminance(PI * gi_irradiance_on(at.xyz - gi_trace.eye.xyz, n, face_at(p), true).rgb); }
         var cell = own.cell;
         if cell == GUIDE_NONE { cell = guide_claim(own.at.key); }
+        var counter = cell;
+        if cell == GUIDE_NONE || guide[cell].unit <= 0.0 { counter = guide_counter(cell, guide_find(own.at.board)); }
         // What it got of late, as far as its light still holds
         // (`gather_validate`).
         var was = 0.0;
@@ -1502,8 +1503,8 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
             let dir = rays_in[row].dir;
             let brings = ray_brings(row, own.guide, n);
             let y = luminance(brings);
-            let keeps = guide_keeps(cell, most, y);
-            guide_tell(cell, own.at, own.guide, own.own, dir, y, brings * (1.0 - keeps), share, k == 0u, row, vec2<f32>(choice(i, 80u + 2u * k), choice(i, 81u + 2u * k)), gather.info.y);
+            let keeps = guide_keeps(most, y);
+            guide_tell(cell, counter, own.at, own.guide, own.own, dir, y, brings * (1.0 - keeps), share, k == 0u, row, vec2<f32>(choice(i, 80u + 2u * k), choice(i, 81u + 2u * k)), gather.info.y);
             input = denoise_irradiance_add(input, share * guide_given(own.guide, keeps * brings), dir);
             got += share * keeps * y;
         }
@@ -1516,8 +1517,8 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
             let brings = scene_unpack_radiance(lamps.lamps) * through;
             let dir = scene_unpack_unit(lamps.lamps_dir);
             let y = luminance(brings);
-            let keeps = guide_keeps(cell, most, y);
-            guide_tell_beside(cell, y, brings * (1.0 - keeps), choice(i, 78u));
+            let keeps = guide_keeps(most, y);
+            guide_tell_beside(cell, counter, y, brings * (1.0 - keeps), choice(i, 78u));
             input = denoise_irradiance_add(input, guide_given(own.guide, keeps * brings), dir);
             got += keeps * y;
         }

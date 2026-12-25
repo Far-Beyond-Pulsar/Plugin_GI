@@ -532,6 +532,12 @@ lost. Its board's means count as 4096 rays beside the cell's own, or a cell of
 few rays (a pillar far down a nave) would take one find for its light; the two
 owe what is taken in the same shares.
 
+On the move some places are new to the guide every frame. A texel whose cell has
+nothing to count in yet goes by its board and is counted there
+(`guide_counter`); where the board is new too, for a frame or two, by the
+probes, and what is taken then is lost. (Unlimited, one such find in some
+thousand rays was a big soft dot, seen most right after a move.)
+
 A place that brings less than twice what even light all round would from there
 is dropped: the cosine's rays serve even light without noise.
 

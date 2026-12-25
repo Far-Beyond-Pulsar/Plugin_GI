@@ -268,7 +268,7 @@ fn guide_of(cell: u32, middle: vec3<f32>, x: vec3<f32>, n: vec3<f32>) -> Guide {
     var g: Guide;
     g.even = -1.0;
     if cell == GUIDE_NONE { return g; }
-    if guide[cell].held > 0.0 { g.even = guide[cell].even; }
+    if guide[cell].frames > 0u { g.even = guide[cell].even; }
     g.by_own = vec3<f32>(guide[cell].by_own[0], guide[cell].by_own[1], guide[cell].by_own[2]);
     g.alike = vec3<f32>(guide[cell].alike[0], guide[cell].alike[1], guide[cell].alike[2]);
     for (var k = 0u; k < GUIDE_PLACES; k++) {
@@ -295,20 +295,28 @@ fn guide_in_cone(cone: vec4<f32>, dir: vec3<f32>) -> bool {
     return cone.w > 0.0 && dot(off, off) <= 2.0 * cone.w;
 }
 
-// The most one sample of a texel brings (below 0: no limit), which got `level`
+// The most one sample of a texel brings, which got `level`
 // a frame in the mean of its last `frames`: GUIDE_MOST times that, the cell's
 // mean counting for GUIDE_OWN frames more. A texel that gets more than its
 // surroundings raises its own limit within a few frames.
 fn guide_most(g: Guide, level: f32, frames: f32) -> f32 {
-    if g.even < 0.0 { return -1.0; }
     return GUIDE_MOST * mix(g.even, level, frames / (frames + GUIDE_OWN));
 }
 
-// The share of a sample's light it keeps where cell `cell` is told the rest
-// (`guide_tell_over`): `brings`, its luminance, `most` its texel's limit.
-fn guide_keeps(cell: u32, most: f32, brings: f32) -> f32 {
-    if most < 0.0 || brings <= most || cell == GUIDE_NONE || guide[cell].unit <= 0.0 { return 1.0; }
-    return most / brings;
+// The share of a sample's light it keeps (the rest is counted:
+// `guide_tell_over`): `brings`, its luminance, `most` its texel's limit.
+fn guide_keeps(most: f32, brings: f32) -> f32 {
+    return select(1.0, most / brings, brings > most);
+}
+
+// Which cell counts the light of a texel of cell `cell` this frame: it, or its
+// board `board` while it has no steps to count in (its first frame, or nothing
+// but dark so far: a texel on the move meets new cells every frame, and a find
+// not counted would be a dot). GUIDE_NONE: neither.
+fn guide_counter(cell: u32, board: u32) -> u32 {
+    if cell != GUIDE_NONE && guide[cell].unit > 0.0 { return cell; }
+    if board != GUIDE_NONE && guide[board].unit > 0.0 { return board; }
+    return GUIDE_NONE;
 }
 
 // Light a texel kept, with its part of what was taken from the cell's.
@@ -406,32 +414,45 @@ fn guide_tell_over(cell: u32, unit: f32, brings: f32, over: vec3<f32>, u: f32) -
 // What a texel of cell `cell` got beside its rays (`brings`, a luminance, of
 // which `over` was taken; the lamps' rays' part of the light): the cell's mean
 // holds it, by which a ray brings too much, though no place is found by it.
-// `u`: a draw.
-fn guide_tell_beside(cell: u32, brings: f32, over: vec3<f32>, u: f32) {
-    if cell == GUIDE_NONE || !(brings > 0.0) || brings > 3e38 { return; }
-    guide_tell_most(cell, brings);
-    let unit = guide[cell].unit;
-    if unit > 0.0 { atomicAdd(&guide_told[cell].beside, u32(guide_tell_over(cell, unit, brings, over, u) * GUIDE_UNIT + u)); }
+// `counter`: `guide_counter`'s; `u`: a draw.
+fn guide_tell_beside(cell: u32, counter: u32, brings: f32, over: vec3<f32>, u: f32) {
+    if !(brings > 0.0) || brings > 3e38 { return; }
+    if cell != GUIDE_NONE { guide_tell_most(cell, brings); }
+    if counter == GUIDE_NONE { return; }
+    let light = u32(guide_tell_over(counter, guide[counter].unit, brings, over, u) * GUIDE_UNIT + u);
+    if counter == cell {
+        atomicAdd(&guide_told[cell].beside, light);
+    } else {
+        guide_tell_most(counter, brings);
+        atomicAdd(&guide_told[counter].light, light);
+    }
 }
 
 // What a ray of row `row` along `dir` brought (`brings`, a luminance; `over`,
 // the light taken from it), one of a texel's that is `part` of its light
 // (`first`: the first of them, which counts the texel), told to cell `cell`, the
-// one `at` names; `g`, the guide it was sent by, `own` whether that was the
-// cell's (its board's otherwise); `u`: two draws; `frame`: this one.
-fn guide_tell(cell: u32, at: GuideAt, g: Guide, own: bool, dir: vec3<f32>, brings: f32, over: vec3<f32>, part: f32, first: bool, row: u32, u: vec2<f32>, frame: u32) {
-    if cell == GUIDE_NONE || !(brings >= 0.0) || brings > 3e38 { return; }
-    guide_tell_most(cell, brings);
-    if first && atomicAdd(&guide_told[cell].rays, 1u) == 0u {
-        atomicStore(&guide_told[cell].used, frame);
-        guide_set_middle(cell, at.middle);
-        atomicStore(&guide_told[cell].board, at.board);
+// one `at` names, and counted by `counter` (`guide_counter`); `g`, the guide it
+// was sent by, `own` whether that was the cell's (its board's otherwise); `u`:
+// two draws; `frame`: this one.
+fn guide_tell(cell: u32, counter: u32, at: GuideAt, g: Guide, own: bool, dir: vec3<f32>, brings: f32, over: vec3<f32>, part: f32, first: bool, row: u32, u: vec2<f32>, frame: u32) {
+    if !(brings >= 0.0) || brings > 3e38 { return; }
+    if cell != GUIDE_NONE {
+        guide_tell_most(cell, brings);
+        if first && atomicAdd(&guide_told[cell].rays, 1u) == 0u {
+            atomicStore(&guide_told[cell].used, frame);
+            guide_set_middle(cell, at.middle);
+            atomicStore(&guide_told[cell].board, at.board);
+        }
     }
-    let unit = guide[cell].unit;
-    if unit <= 0.0 { return; }
-    let w = guide_tell_over(cell, unit, part * brings, part * over, u.x);
+    if counter == GUIDE_NONE { return; }
+    let w = guide_tell_over(counter, guide[counter].unit, part * brings, part * over, u.x);
     let light = u32(w * GUIDE_UNIT + u.x);
-    atomicAdd(&guide_told[cell].light, light);
+    atomicAdd(&guide_told[counter].light, light);
+    if counter != cell {
+        guide_tell_most(counter, brings);
+        if first { atomicAdd(&guide_told[counter].rays, u32(GUIDE_BOARD_RAY)); }
+        return;
+    }
     var cones = g.cones;
     for (var k = 0u; k < GUIDE_PLACES; k++) {
         if guide_in_cone(cones[k], dir) {
@@ -442,7 +463,7 @@ fn guide_tell(cell: u32, at: GuideAt, g: Guide, own: bool, dir: vec3<f32>, bring
             return;
         }
     }
-    if guide[cell].frames == 0u || brings * (1.0 - g.part) <= GUIDE_BRIGHT * guide[cell].even { return; }
+    if guide[cell].even < 0.0 || brings * (1.0 - g.part) <= GUIDE_BRIGHT * guide[cell].even { return; }
     atomicAdd(&guide_told[cell].bright, light);
     atomicMax(&guide_told[cell].find, guide_draw_word(w, u.y, row));
     let board = guide_claim(at.board);
@@ -538,7 +559,8 @@ fn guide_blend(cell: u32, board: u32) {
         back.by_own = mix(back.by_own, all.by_own, share);
         back.alike = mix(back.alike, all.alike, share);
     }
-    guide[cell].even = even;
+    // (Below 0: neither has seen a ray.)
+    guide[cell].even = select(even, -1.0, share <= 0.0 && guide[cell].held <= 0.0);
     for (var k = 0u; k < 3u; k++) {
         guide[cell].by_own[k] = back.by_own[k];
         guide[cell].alike[k] = back.alike[k];
