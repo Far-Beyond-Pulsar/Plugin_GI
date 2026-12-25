@@ -64,6 +64,25 @@ pub fn spawn_surface_box(
     roughness: f32,
     metallic: f32,
 ) {
+    let row = helio_mats::MaterialRow::new(
+        [colour[0], colour[1], colour[2], 1.0],
+        roughness,
+        metallic,
+        [1.0; 3],
+        glow,
+    );
+    spawn_box_shaded(world, centre, half, row, |n| n);
+}
+
+/// A box of material `row` whose faces of normal `n` are shaded as if theirs
+/// were `shaded(n)`, as a normal map does.
+pub fn spawn_box_shaded(
+    world: &mut pulsar_scenedb::World,
+    centre: Vec3,
+    half: Vec3,
+    row: helio_mats::MaterialRow,
+    shaded: impl Fn(Vec3) -> Vec3,
+) {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     for axis in 0..3 {
@@ -79,7 +98,7 @@ pub fn spawn_surface_box(
                 let p = (n + u * a + v * b) * half;
                 vertices.push(helio_mesh_api::PackedVertex::from_components(
                     p.to_array(),
-                    n.to_array(),
+                    shaded(n).to_array(),
                     [0.0; 2],
                     u.to_array(),
                     1.0,
@@ -89,14 +108,7 @@ pub fn spawn_surface_box(
         }
     }
     let material = world.spawn();
-    let row = MaterialComponent::from(helio_mats::MaterialRow::new(
-        [colour[0], colour[1], colour[2], 1.0],
-        roughness,
-        metallic,
-        [1.0; 3],
-        glow,
-    ));
-    world.insert(material, row);
+    world.insert(material, MaterialComponent::from(row));
     let mesh = MeshComponent { vertices, indices };
     spawn_mesh(world, mesh, material, centre, half.length());
 }

@@ -396,8 +396,9 @@ resolve the probes). Frame contracts only (`gather.rs`, `gi_gather.wgsl`):
    which counted again the light a ray brings back from a near occluder; no
    floor). (`gather_rays`, a traced texel): its traced pixel
    (`denoise_traced_pixel`, the denoiser's rotation) sends one ray,
-   cosine-distributed about the G-buffer normal (Roberts' R2 over frames,
-   shifted by a hash of the texel), into the stream `gi_pixels`; one texel
+   drawn by the guide ("The guide" below) or cosine-distributed about the
+   G-buffer normal (Roberts' R2 over frames, shifted by a hash of the texel),
+   into the stream `gi_pixels`; one texel
    in 4 also sends its previous frame's ray again (`GatherKept`: what the
    ray left from, its direction and length, and the cache's light where it
    ended). (`gather_more`): a texel on a surface no texel saw last frame has
@@ -435,7 +436,9 @@ resolve the probes). Frame contracts only (`gather.rs`, `gi_gather.wgsl`):
    lamps' rays bring it; the probes' irradiance where it has no ray), written
    as the denoiser's irradiance signal (`denoise_irradiance_add`), the hit
    distance no nearer than a block's footprint. No sample passes from one
-   texel or frame to another: averaging is the denoiser's alone.
+   texel or frame to another: averaging is the denoiser's alone. Then
+   `gather_guide` and `gather_guide_take` (a cell of the guide): what the
+   frame's rays taught it.
 6. The frame's denoiser (`denoise::filter`).
 7. **`GiResolvePass`** (`gi_resolve_pixels`): the filtered irradiance at each
    pixel's normal, leaning on the probes' irradiance there where the
@@ -472,7 +475,8 @@ rays a frame leave the scene's lamps, and each texel weighs 4 of their hits
 as samples of its own light, one of them drawn by what it brings and its way
 from the texel traced. Both ways to a point (the texel's ray, the lamp's)
 bring the same light, so each is weighed by the balance heuristic over the
-two densities, `cos cos / (pi d^2)` and `P(lamp) cos / (omega d^2)`: the
+two densities, `p cos / d^2` (`p` the guide's and the cosine's, below) and
+`P(lamp) cos / (omega d^2)`: the
 mean stays the integral's, and the 1/d^2 cancels (the spread is 0.5 of the
 mean). A glowing bulb's mesh does the same from the ball round it: what its
 rays meet is lit by a light sample of it, with a shadow ray of its own, and
@@ -481,6 +485,51 @@ only close to the lamp (`lamp_near`: a patch one ray in 32 finds at most).
 The lamps are drawn by their power as it falls off toward the camera, down
 the frame's light tree. Checked against the integral, for a point's light and
 a bulb's, with a screen in the light's way: `tests/pixel_gather.rs`.
+
+**The guide** (`gi_guide.wgsl`). A small place much brighter than the rest
+(the spot the sun leaves on a room's wall, a glowing mesh's near wall) is
+found by one cosine ray in thousands, each as many times too bright: a dot,
+which the denoiser spreads into a disc and keeps. The rays that leave one
+part of a room see much the same places, so between them they find each
+soon. The guide is a hash table of 2048 cells (a cell of the world on one of
+its six sides, half a radian wide from the eye); each keeps up to 8 places:
+where, how wide, and the share of the cell's light it brings, learned from
+the cell's own rays each frame as a mean over 32. A texel sends its ray into
+the cone of one of them with probability `S / (S + 1/2)` (`S` their shares'
+sum as far as they lie before its surface), and by the cosine otherwise, and
+divides by the density of the whole mixture along the ray, whichever drew
+it. So the mean is the integral's whatever the guide holds, wrong or old; a
+place's ray brings at most `S + 1/2` times the mean, and a cosine ray counts
+at most `1 + 2S`, 3 times, what it would alone.
+
+What a cell finds goes on a *board* too, the cell of the same table four
+times as wide that all sides share: the cells under it try it the next frame,
+and a new cell starts from all it holds. Without it each cell found each
+place for itself, a dot a find, and the cells' edges, which move by a hash
+each frame so none shows, brought new ones all the time. A cell's own places
+serve its rays from the frame after its first (`TexelGuide::own`): in the
+frame another texel makes the cell, this one's ray has already left by the
+board's.
+
+The first finds of a place come before any cone. What a ray outside every
+cone, or a lamps' ray, brings over 8 times the cell's mean is taken from it
+and given to all the cell's rays alike, as a mean over the frames
+(`guide_keeps`, `GuideCell::given`): the light is all there, spread over the
+cell until its rays go to the place, and no texel shows it alone. Its board's
+means count as 4096 rays beside the cell's own, or a cell of few rays (a
+pillar far down a nave) would take one find for its light. A place that
+brings less than twice what even light all round would from there is dropped:
+the cosine's rays serve even light without noise.
+
+A ray drawn past the drawn face, into which a normal map tilts the
+hemisphere, is a sample of no light (`GATHER_LOST`), as in the path tracer:
+traced, it met its own surface from inside and brought that surface's light
+back (bright lines along a floor's joints).
+
+Memory: 356 bytes a cell, 712 KiB, whatever the scene. A frame: up to 8 cones
+a density (a texel's ray, and each lamps' hit it weighs), the atomics of what
+a ray tells its cell, and two passes over the 2048 cells. Checked against the
+integral for the sun through a hole 10 cm wide: `tests/pixel_gather.rs`.
 
 ## Reflections
 

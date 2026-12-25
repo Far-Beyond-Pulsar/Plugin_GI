@@ -19,8 +19,10 @@
 //!use frame_hash
 //!use gi_rays
 //!use gi_hit
+//!use gi_guide
 // Indirect diffuse at a pixel (README.md, "The pixels' gather"): one ray a
-// block of internal pixels, its hit lit as GI lights a hit (`gi_hit`), and
+// block of internal pixels, sent where the light comes from (`gi_guide`), its
+// hit lit as GI lights a hit (`gi_hit`), and
 // what the frame's lamps light close by, found from the lamps, into the
 // frame's denoiser's irradiance signal. The denoiser alone reuses it across
 // frames and neighbours.
@@ -34,8 +36,8 @@
 //   surface whose occlusion is its own (`gbuffer_own_occlusion`: a traced
 //   terrain's short sky rays, a meadow's) brings its V in its material
 //   occlusion, which the lighting multiplies in itself.
-// - `gather_rays` (a texel): its traced pixel's ray (cosine about the
-//   pixel's normal) into the stream `gi_pixels`, for one texel in GATHER
+// - `gather_rays` (a texel): its traced pixel's ray (by the guide, or cosine
+//   about the pixel's normal) into the stream `gi_pixels`, for one texel in GATHER
 //   period its previous ray again, and the previous texel that saw the
 //   surface, if any.
 // - `gather_more_header`, `gather_more` (a further row): a texel with no such
@@ -56,7 +58,10 @@
 // - `gather_validate` (a texel): the re-traced rays' light now, a tile of
 //   texels at once; where it changed, a lower confidence for the denoiser.
 // - `gather_signal` (a texel): its rays' light and the lamps', into the
-//   signal; and its ray, kept for the next frame's re-trace.
+//   signal; its ray, kept for the next frame's re-trace; and what its rays
+//   brought, told to its cell of the guide.
+// - `gather_guide`, `gather_guide_take` (a cell of the guide): what the frame's
+//   rays taught it (`gi_guide`).
 
 // The frame (`GatherFrame`, gather.rs).
 struct GatherFrame {
@@ -247,6 +252,8 @@ const NEAR_SLICES: u32 = 4u;
 @group(0) @binding(49) var<storage, read> light_tree_nodes: array<LightTreeNode>;
 @group(0) @binding(50) var<storage, read> light_tree_leaves: array<u32>;
 @group(0) @binding(51) var<storage, read> light_tree_info: LightTreeInfo;
+// Where the light comes from in each part of the scene (`gi_guide`).
+@group(0) @binding(52) var<storage, read_write> guide: array<GuideCell>;
 
 override GATHER_LIGHTS_MET: u32 = 0u;
 
@@ -691,9 +698,10 @@ fn gather_lamps(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // The density per area at a point (normal `m`) with which a texel's own ray
-// (cosine about `n`) finds it along unit `dir`, `d2` its distance squared.
-fn ray_density(n: vec3<f32>, m: vec3<f32>, dir: vec3<f32>, d2: f32) -> f32 {
-    return max(dot(n, dir), 0.0) * abs(dot(m, dir)) / (PI * max(d2, 1e-12));
+// (the guide's and the cosine's about `n`) finds it along unit `dir`, `d2` its
+// distance squared.
+fn ray_density(g: Guide, n: vec3<f32>, m: vec3<f32>, dir: vec3<f32>, d2: f32) -> f32 {
+    return guide_density(g, n, dir) * abs(dot(m, dir)) / max(d2, 1e-12);
 }
 
 // What the lamps' rays bring a texel: irradiance, the unit way to where it
@@ -707,10 +715,10 @@ struct LampsLight {
 }
 
 // What the lamps' rays bring texel `i`, whose surface is at `x` with normal
-// `n`: of as many of them as `gather.lamps.z`, evenly over the frame's, one
+// `n` and drawn face `face`: of as many of them as `gather.lamps.z`, evenly over the frame's, one
 // drawn by what it brings (`frame_reservoir`), standing for them all, its way
 // from here not traced yet.
-fn lamps_weighed(i: u32, x: vec3<f32>, n: vec3<f32>) -> LampsLight {
+fn lamps_weighed(i: u32, g: Guide, x: vec3<f32>, n: vec3<f32>, face: vec3<f32>) -> LampsLight {
     var kept = LampsLight(vec3<f32>(0.0), n, x, GATHER_NONE);
     var c = reservoir_combine();
     for (var k = 0u; k < gather.lamps.z; k++) {
@@ -728,11 +736,12 @@ fn lamps_weighed(i: u32, x: vec3<f32>, n: vec3<f32>) -> LampsLight {
         let d2 = dot(to, to);
         if d2 < 1e-12 || !lamp_near(leaf, m.point, d2) { continue; }
         let dir = to / sqrt(d2);
-        let own = ray_density(n, m.normal, dir, d2);
+        let own = ray_density(g, n, m.normal, dir, d2);
+        let cosine = max(dot(n, dir), 0.0) * abs(dot(m.normal, dir)) / d2;
         let lit = gi_hit_direct(surfaces[row], dir, light_samples[sampled], GI_SIDE_NEAR | GI_SIDE_FAR);
-        if own <= 0.0 || !lit.lit { continue; }
+        if cosine <= 0.0 || dot(face, dir) <= 0.0 || !lit.lit { continue; }
         // The balance heuristic: this side's share over its density.
-        let brings = lit.light * scene_way_through(hits[row], surfaces[row]) * (PI * own / (own + density));
+        let brings = lit.light * scene_way_through(hits[row], surfaces[row]) * (cosine / (own + density));
         let y = luminance(brings);
         c = reservoir_add(c, k, y, y, 1.0, choice(i, 56u + k));
         if c.chosen == k && y > 0.0 { kept = LampsLight(brings / y, dir, m.point, row); }
@@ -762,8 +771,30 @@ fn row_key(row: u32, ray: SceneRay) -> u32 {
     return frame_hash(bitcast<u32>(ray.dir.x) ^ frame_hash(bitcast<u32>(ray.dir.z)));
 }
 
+// The guide as texel `i` uses it this frame at its surface point `x` (normal
+// `n`): the same for all its rays, so each counts by the same mixture.
+struct TexelGuide {
+    // Its cell (GUIDE_NONE: none yet), and whether the guide is that cell's:
+    // its board's until the cell has learned from a frame. (Not until the cell
+    // is there: another texel makes it between this one's ray and its light.)
+    cell: u32,
+    own: bool,
+    at: GuideAt,
+    guide: Guide,
+}
+
+fn texel_guide(i: u32, x: vec3<f32>, n: vec3<f32>) -> TexelGuide {
+    let at = guide_cell_at(x, n, distance(x, gather.eye.xyz), gather.info.w, i ^ frame_hash(gather.info.y ^ 0x632be5abu));
+    let cell = guide_find(at.key);
+    if cell != GUIDE_NONE && guide[cell].frames > 0u { return TexelGuide(cell, true, at, guide_of(cell, at.middle, x, n)); }
+    return TexelGuide(cell, false, at, guide_of(guide_find(at.board), at.board_middle, x, n));
+}
+
 // Texel `i`'s ray in frame `frame`'s direction (its traced pixel's surface
-// this frame).
+// this frame). A direction past the drawn face (a normal map tilts the
+// hemisphere into it) leads into the surface itself, whose own light it would
+// bring back from a hand's breadth away: it is drawn and not traced, a sample
+// of no light, as a path tracer's path that ends there.
 struct TexelRay {
     ray: SceneRay,
     origin: u32,
@@ -775,8 +806,22 @@ fn texel_ray(i: u32, p: vec2<i32>, frame: u32) -> TexelRay {
     let at = position_at(p);
     if at.w == 0.0 || remapped(p) { return TexelRay(no_ray(), 0u, vec3<f32>(0.0), vec3<f32>(0.0)); }
     let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0).xyz);
-    let dir = cosine_about(n, texel_sample(i, frame, 0u));
-    return TexelRay(leaving(at.xyz, n, block_width(at.xyz), dir), SCENE_ORIGIN_SURFACE, at.xyz, n);
+    let u = texel_sample(i, frame, 0u);
+    let own = texel_guide(i, at.xyz, n);
+    if own.cell != GUIDE_NONE { atomicStore(&guide[own.cell].used, gather.info.y); }
+    let guided = guide_draw(own.guide, frame_unit(frame_hash(i ^ frame_hash(frame ^ 0xd1b54a35u))), u);
+    let dir = select(cosine_about(n, u), guided.xyz, guided.w > 0.0);
+    var ray = leaving(at.xyz, n, block_width(at.xyz), dir);
+    if dot(face_at(p), dir) <= 0.0 { ray.t_max = GATHER_LOST; }
+    return TexelRay(ray, SCENE_ORIGIN_SURFACE, at.xyz, n);
+}
+
+// The reach of a ray drawn into its own surface: no tracer takes it.
+const GATHER_LOST: f32 = -1.0;
+
+// Whether `ray` is a texel's sample, traced or lost.
+fn drawn(ray: SceneRay) -> bool {
+    return ray.t_max > 0.0 || ray.t_max == GATHER_LOST;
 }
 
 // The previous frame's texel, plus 1, that saw the surface at traced pixel
@@ -819,7 +864,7 @@ fn gather_rays(@builtin(global_invocation_id) id: vec3<u32>) {
     rays[i] = own.ray;
     ray_origins[i] = own.origin;
     var served = 0u;
-    if own.ray.t_max > 0.0 {
+    if drawn(own.ray) {
         served = previous_texel(p, own.at, own.normal);
         if served == 0u { new_texels.texels[atomicAdd(&new_texels.count, 1u)] = i; }
     }
@@ -1152,11 +1197,11 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
     var way_ray: SceneRay;
     var want_way = false;
     let traced = traced_size();
-    if i < traced.x * traced.y && gather.lamps.z > 0u && rays_in[i].t_max > 0.0 {
+    if i < traced.x * traced.y && gather.lamps.z > 0u && drawn(rays_in[i]) {
         let q = vec2<i32>(traced_pixel(vec2<u32>(i % traced.x, i / traced.x)));
         let x = position_at(q).xyz;
         let n = helio_gbuffer_normal(textureLoad(gbuf_normal, q, 0).xyz);
-        let lamps = lamps_weighed(i, x, n);
+        let lamps = lamps_weighed(i, texel_guide(i, x, n).guide, x, n, face_at(q));
         if any(lamps.light > vec3<f32>(0.0)) {
             let footprint = footprint_at(x);
             let off = scene_surface_offset(x, footprint);
@@ -1372,9 +1417,14 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
     if inside { texels[i].y = select(1.0, saturate(1.0 - tile.x / tile.y), tile.y > 0.0); }
 }
 
-// What stream row `row`'s ray, sent from a surface of normal `n`, brings it:
-// irradiance (its light over the cosine density is pi times it).
-fn ray_brings(row: u32, n: vec3<f32>) -> vec3<f32> {
+// What stream row `row`'s ray, sent from a surface of normal `n` whose guide
+// is `g`, brings it: irradiance, its light times the cosine over the density
+// the ray was drawn with.
+fn ray_brings(row: u32, g: Guide, n: vec3<f32>) -> vec3<f32> {
+    if rays_in[row].t_max <= 0.0 { return vec3<f32>(0.0); }
+    let dir = rays_in[row].dir;
+    let density = guide_density(g, n, dir);
+    if density <= 0.0 { return vec3<f32>(0.0); }
     let m = met(row);
     // What the lamps' rays find of the same light is theirs ("The lamps'
     // side").
@@ -1382,10 +1432,10 @@ fn ray_brings(row: u32, n: vec3<f32>) -> vec3<f32> {
     var share = 1.0;
     let way = hit_light[row].lamp_way;
     if lamp > 0.0 && (way == GATHER_NONE || any(scene_occlusion_through(shadow_answers[way]) > vec3<f32>(0.0))) {
-        let own = ray_density(n, m.normal, rays_in[row].dir, m.t * m.t);
+        let own = ray_density(g, n, m.normal, dir, m.t * m.t);
         share = own / (own + lamp);
     }
-    return PI * hit_radiance(row, share) * scene_way_through(hits[row], surfaces[row]);
+    return hit_radiance(row, share) * scene_way_through(hits[row], surfaces[row]) * (max(dot(n, dir), 0.0) / density);
 }
 
 // A draw in [0, 1) of texel `i` this frame, `k` telling its draws apart.
@@ -1414,7 +1464,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
     let footprint = footprint_at(at.xyz);
     let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0).xyz);
     let ray = rays_in[i];
-    if gather_answer.x == 0u || gather_answer.y == 0u || ray.t_max <= 0.0 {
+    if gather_answer.x == 0u || gather_answer.y == 0u || !drawn(ray) {
         // No light sampled this frame: the probes' irradiance at the traced
         // pixel (a sample of no light would be taken as dark), the
         // denoiser's history kept.
@@ -1424,32 +1474,62 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         // Its ray and its further ones, all drawn alike: their mean.
         let more = u32(t.z);
         let share = 1.0 / f32(more + 1u);
-        input = denoise_irradiance_add(input, share * ray_brings(i, n), ray.dir);
-        for (var k = 0u; k < more; k++) {
-            let row = gather.more.x + u32(t.x) + k;
-            input = denoise_irradiance_add(input, share * ray_brings(row, n), rays_in[row].dir);
+        let own = texel_guide(i, at.xyz, n);
+        var cell = own.cell;
+        if cell == GUIDE_NONE { cell = guide_claim(own.at.key); }
+        if cell != GUIDE_NONE { atomicStore(&guide[cell].used, gather.info.y); }
+        for (var k = 0u; k <= more; k++) {
+            let row = select(gather.more.x + u32(t.x) + k - 1u, i, k == 0u);
+            let dir = rays_in[row].dir;
+            let brings = ray_brings(row, own.guide, n);
+            let y = luminance(brings);
+            let keeps = guide_keeps(cell, own.guide, dir, y);
+            guide_tell(cell, own.at, own.guide, own.own, dir, y, brings * (1.0 - keeps), row, vec2<f32>(choice(i, 80u + 2u * k), choice(i, 81u + 2u * k)), gather.info.y);
+            input = denoise_irradiance_add(input, share * keeps * brings, dir);
         }
+        // Its part of what its cell's rays brought too much of, from all round
+        // (as a uniformly lit hemisphere's mean way: 2/3 of the normal).
+        input = denoise_irradiance_add(input, own.guide.rest, n * (2.0 / 3.0));
         // What the lamps' rays bring, where its way is free.
         let lamps = hit_light[i];
         if lamps.lamps_row != GATHER_NONE {
             var through = scene_occlusion_through(shadow_answers[lamps.lamps_row]);
             let lit = hit_light[lamps.lamps_from].lamps_row;
             if lit != GATHER_NONE { through *= scene_occlusion_through(shadow_answers[lit]); }
-            input = denoise_irradiance_add(
-                input,
-                scene_unpack_radiance(lamps.lamps) * through,
-                scene_unpack_unit(lamps.lamps_dir),
-            );
+            let brings = scene_unpack_radiance(lamps.lamps) * through;
+            let dir = scene_unpack_unit(lamps.lamps_dir);
+            let keeps = guide_keeps(cell, own.guide, dir, luminance(brings));
+            guide_tell_over(cell, brings * (1.0 - keeps), choice(i, 79u));
+            input = denoise_irradiance_add(input, keeps * brings, dir);
         }
-        let m = met(i);
-        kept_rays[i] = kept_pack(at.xyz, n, ray.dir, m.t, lamps.cache, gather.eye.xyz);
+        // How far its ray went (a lost one: nowhere).
+        let went = select(0.0, met(i).t, ray.t_max > 0.0);
+        kept_rays[i] = kept_pack(at.xyz, n, ray.dir, went, lamps.cache, gather.eye.xyz);
         // The hit distance the denoiser holds a record over: this frame's
         // ray's, no nearer than a block's footprint (what is nearer is the
         // near field's); the confidence of the texel that saw this surface
         // last frame (`gather_validate`).
-        input.signal0.w = max(select(GATHER_NO_HIT, m.t, m.t > 0.0), f32(side()) * footprint);
+        input.signal0.w = max(select(GATHER_NO_HIT, went, went > 0.0), f32(side()) * footprint);
         if t.w > 0.0 { input.signal1.w = saturate(texels[u32(t.w) - 1u].y); }
     }
     textureStore(signal0, b, input.signal0);
     textureStore(signal1, b, input.signal1);
+}
+
+// ── The guide ───────────────────────────────────────────────────────────────
+
+fn guide_met(row: u32) -> vec4<f32> {
+    let m = met(row);
+    return vec4<f32>(m.point, max(m.t, 0.0));
+}
+
+// A cell of the guide: what this frame's rays taught it (`guide_learn`).
+@compute @workgroup_size(64)
+fn gather_guide(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x < GUIDE_CELLS { guide_learn(id.x, gather.info.y); }
+}
+
+@compute @workgroup_size(64)
+fn gather_guide_take(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x < GUIDE_CELLS { guide_take(id.x, gather.info.y); }
 }

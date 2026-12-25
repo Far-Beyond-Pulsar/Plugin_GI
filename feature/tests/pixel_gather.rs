@@ -661,6 +661,136 @@ fn a_lamp_s_patch_lights_the_floor_as_the_integral_says_and_evenly() {
     }
 }
 
+/// The sun's way up through the hole, and the light it sends (an irradiance).
+const SUN_UP: Vec3 = Vec3::new(0.5, 0.75, 0.0);
+const SUN: f32 = 2000.0;
+/// The hole's middle on the floor and its half width.
+const HOLE: Vec3 = Vec3::new(-3.0, 0.0, 0.0);
+const HOLE_HALF: f32 = 0.05;
+
+/// Where light comes from is learned from the rays (`gi_guide.wgsl`): the sun
+/// through a hole 10 cm wide in the floor, out of view, lights a spot of the
+/// white ceiling and nothing else. One ray in some thousand of the black
+/// floor's own finds it, each as many times too bright. The floor's indirect
+/// diffuse is the integral's, and its signal even once the floor's rays go to
+/// the spot.
+#[test]
+fn a_sunlit_spot_lights_the_floor_as_the_integral_says_and_evenly() {
+    let camera = Camera::perspective_look_at(
+        Vec3::new(0.0, 1.4, 0.0),
+        Vec3::ZERO,
+        Vec3::Z,
+        1.6,
+        1.0,
+        0.05,
+        100.0,
+    );
+    let up = SUN_UP.normalize();
+    let Some(mut run) = Run::new(GiQuality::Pixels(TraceBlock::One), camera, |world| {
+        let black = |world: &mut _, centre, half| {
+            mesh_scene::spawn_surface_box(world, centre, half, [0.0; 3], 0.0, 0.8, 1.0);
+        };
+        // The floor round the hole: a slab each side of it, one before and one
+        // behind it.
+        let (west, east) = (HOLE.x - HOLE_HALF, HOLE.x + HOLE_HALF);
+        for (from, to) in [
+            (
+                Vec3::new(-CEILING_HALF, 0.0, -CEILING_HALF),
+                Vec3::new(west, 0.0, CEILING_HALF),
+            ),
+            (
+                Vec3::new(east, 0.0, -CEILING_HALF),
+                Vec3::new(CEILING_HALF, 0.0, CEILING_HALF),
+            ),
+            (
+                Vec3::new(west, 0.0, -CEILING_HALF),
+                Vec3::new(east, 0.0, -HOLE_HALF),
+            ),
+            (
+                Vec3::new(west, 0.0, HOLE_HALF),
+                Vec3::new(east, 0.0, CEILING_HALF),
+            ),
+        ] {
+            let half = 0.5 * (to - from) + Vec3::new(0.0, 0.0005, 0.0);
+            black(world, 0.5 * (from + to) - Vec3::new(0.0, 0.0005, 0.0), half);
+        }
+        for (x, z) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            black(
+                world,
+                Vec3::new(x, 0.0, z) * (CEILING_HALF + 0.05) + Vec3::new(0.0, 0.5 * CEILING, 0.0),
+                Vec3::new(
+                    if x == 0.0 { CEILING_HALF + 0.1 } else { 0.05 },
+                    0.5 * CEILING + 0.1,
+                    if z == 0.0 { CEILING_HALF + 0.1 } else { 0.05 },
+                ),
+            );
+        }
+        spawn_box(
+            world,
+            Vec3::new(0.0, CEILING + 0.05, 0.0),
+            Vec3::new(CEILING_HALF, 0.05, CEILING_HALF),
+            [1.0; 3],
+        );
+        let mut sun = room_light(SUN);
+        sun.light_type = 0;
+        sun.color_intensity = [1.0, 1.0, 1.0, SUN];
+        sun.direction_outer = [up.x, up.y, up.z, 0.0];
+        let entity = world.spawn();
+        world.insert(entity, sun);
+    }) else {
+        return;
+    };
+    // Until 32 frames' samples are even: a cell of the guide learns the spot
+    // from its own rays or its neighbours'.
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < GUARD, "the floor's samples stay uneven");
+        let mut samples = Vec::new();
+        while samples.len() < 32 * (SIZE * SIZE) as usize / 4 {
+            run.frame();
+            if let Some([s0, _]) = run.signal() {
+                samples.extend(s0.chunks(4).map(|t| t[0]));
+            }
+        }
+        let count = samples.len() as f32;
+        let mean = samples.iter().sum::<f32>() / count;
+        let spread =
+            (samples.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / count).sqrt() / mean;
+        let most = samples.iter().copied().fold(0.0, f32::max) / mean;
+        eprintln!("sunlit spot: {} frames, a sample spreads by {spread:.3} of the mean, {most:.1} of it at most", run.frames);
+        if spread < 3.0 {
+            break;
+        }
+    }
+    let image = run.signal_mean(256);
+    let width = (image.len() as f64).sqrt() as usize;
+    let reach = 1.4 * (0.8f32).tan();
+    let across = |x: usize| ((x as f32 + 0.5) / width as f32 * 2.0 - 1.0) * reach;
+    let spot = HOLE + up * (CEILING / up.y);
+    let area = (2.0 * HOLE_HALF).powi(2);
+    // The image's left or right is the scene's by its up.
+    let truth_of = |turned: f32| -> Vec<f32> {
+        (0..image.len())
+            .map(|i| {
+                let at = Vec3::new(across(i % width) * turned, 0.0, across(i / width));
+                let way = spot - at;
+                SUN * up.y / std::f32::consts::PI * area * CEILING * CEILING
+                    / way.length_squared().powi(2)
+            })
+            .collect()
+    };
+    let far =
+        |truth: &Vec<f32>| -> f32 { image.iter().zip(truth).map(|(a, b)| (a - b).powi(2)).sum() };
+    let truth = [1.0, -1.0]
+        .map(truth_of)
+        .into_iter()
+        .min_by(|a, b| far(a).total_cmp(&far(b)))
+        .unwrap();
+    let share = image.iter().sum::<f32>() / truth.iter().sum::<f32>();
+    eprintln!("sunlit spot: {share:.4} of the integral");
+    assert!((share - 1.0).abs() < 0.05, "{share}");
+}
+
 /// A light switched off: the re-traced samples find their light gone and
 /// the confidence the denoiser is given drops, so the indirect diffuse
 /// follows the cache rather than the denoiser's history, and the cache
@@ -878,4 +1008,64 @@ fn the_near_field_shrinks_with_the_block() {
     }
     assert!(shares[0] > shares[1] && shares[1] > shares[2], "{shares:?}");
     assert!(shares[2] < 0.05, "{shares:?}");
+}
+
+/// A normal map does not light a floor by itself: a flat grey floor under a
+/// lamp in a black room, its normals tilted by 45 degrees. A seventh of the
+/// hemisphere about such a normal lies below the floor (`(1 - cos 45) / 2`),
+/// and a ray sent there met the floor from inside, a hand's breadth away, and
+/// brought its light back. Nothing else is lit, so there is no indirect light.
+#[test]
+fn a_tilted_normal_brings_no_light_out_of_its_own_surface() {
+    let camera = Camera::perspective_look_at(
+        Vec3::new(0.0, 1.4, 0.0),
+        Vec3::ZERO,
+        Vec3::Z,
+        1.0,
+        1.0,
+        0.05,
+        100.0,
+    );
+    let Some(mut run) = Run::new(GiQuality::Pixels(TraceBlock::Four), camera, |world| {
+        let grey = helio_mats::MaterialRow::new([0.5, 0.5, 0.5, 1.0], 1.0, 0.0, [1.0; 3], 0.0);
+        mesh_scene::spawn_box_shaded(
+            world,
+            Vec3::new(0.0, -0.05, 0.0),
+            Vec3::new(CEILING_HALF, 0.05, CEILING_HALF),
+            grey,
+            |n| {
+                if n == Vec3::Y {
+                    Vec3::new(1.0, 1.0, 0.0).normalize()
+                } else {
+                    n
+                }
+            },
+        );
+        // Black metal reflects nothing, not even off its gloss.
+        let mut black = |centre, half| {
+            mesh_scene::spawn_surface_box(world, centre, half, [0.0; 3], 0.0, 0.8, 1.0);
+        };
+        for side in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+            black(
+                side * (CEILING_HALF + 0.05) + Vec3::Y * 1.5,
+                side.abs() * 0.05
+                    + (Vec3::ONE - side.abs()) * Vec3::new(CEILING_HALF, 1.6, CEILING_HALF),
+            );
+        }
+        black(
+            Vec3::new(0.0, 3.05, 0.0),
+            Vec3::new(CEILING_HALF, 0.05, CEILING_HALF),
+        );
+        let entity = world.spawn();
+        world.insert(entity, room_light(100.0));
+    }) else {
+        return;
+    };
+    run.settle_means("tilted floor");
+    let image = run.signal_mean(32);
+    let mean = image.iter().sum::<f32>() / image.len() as f32;
+    // The lamp's illuminance under it, times the floor's albedo.
+    let floor = 0.5 * 100.0 / (2.5f32 * 2.5);
+    eprintln!("tilted floor: {mean} of the {floor} it sends out");
+    assert!(mean < 1e-3 * floor, "{mean} of {floor}");
 }

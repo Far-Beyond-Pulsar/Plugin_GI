@@ -18,8 +18,9 @@
 //! The samplers answer; [`GiGatherShadowPass`]: the samples' shadow rays and
 //! the texels' ways to what the lamps light (`gi_pixels_shadow`). The tracers
 //! answer; [`GiGatherSignalPass`]: the re-traced rays' light now (a change
-//! lowers the confidence the denoiser is given), and the texels' light into
-//! the signal.
+//! lowers the confidence the denoiser is given), the texels' light into the
+//! signal, and what their rays teach the guide (`gi_guide.wgsl`: where the
+//! light comes from in each part of the scene), which draws the next frame's.
 
 use std::sync::Arc;
 
@@ -144,6 +145,13 @@ const GATHER_KEPT: Contract<Buffer> = column("gi_gather_kept", KEPT_BYTES);
 const GATHER_TEXELS: Contract<Buffer> = column("gi_gather_texels", 16);
 const GATHER_HIT_LIGHT: Contract<Buffer> = column("gi_gather_hit_light", HIT_LIGHT_BYTES);
 const GATHER_EMISSION: Contract<Buffer> = column("gi_gather_emission", 8);
+/// Where the light comes from in each part of the scene (`gi_guide.wgsl`),
+/// learned from the texels' rays and kept across frames: the scene's, not a
+/// view's (its cells are keyed by their world place).
+const GATHER_GUIDE: Contract<Buffer> = column("gi_gather_guide", GUIDE_CELL_BYTES);
+/// `GuideCell`'s bytes, and the cells the guide holds (`GUIDE_CELLS`).
+const GUIDE_CELL_BYTES: u64 = 356;
+const GUIDE_CELLS: u32 = 2048;
 /// `GatherNew`'s bytes before its texels.
 const NEW_TEXELS_HEAD: u64 = 16;
 
@@ -176,7 +184,7 @@ const TAGS: u32 = 4;
 const PIXELS_SAMPLED: u32 = 8;
 
 /// The snippets `gi_gather.wgsl` is built with.
-pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 21] = [
+pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 22] = [
     HASH_SNIPPET,
     SKY_SNIPPET,
     SKY_RADIANCE_SNIPPET,
@@ -198,7 +206,12 @@ pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 21] = [
     GI_SAMPLE_SNIPPET,
     GI_RAYS_SNIPPET,
     GI_HIT_SNIPPET,
+    GI_GUIDE_SNIPPET,
 ];
+
+/// The guide's WGSL (`gi_guide.wgsl`, `//!use gi_guide`).
+const GI_GUIDE_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use gi_guide", "../shaders/gi_guide.wgsl");
 
 fn module(device: &wgpu::Device) -> wgpu::ShaderModule {
     helio_core::shader::module_with(
@@ -358,6 +371,7 @@ struct GatherPorts {
     kept: Port<Buffer>,
     texels: Port<Buffer>,
     near: Port<Texture>,
+    guide: Port<Buffer>,
     tree: LampPorts,
     rays: StreamPorts,
 }
@@ -391,6 +405,7 @@ pub struct GiGatherPass {
     more_header_pipeline: helio_core::shader::DeferredCompute,
     more_pipeline: helio_core::shader::DeferredCompute,
     lamps_pipeline: helio_core::shader::DeferredCompute,
+    guide: wgpu::Buffer,
     no_tree: wgpu::Buffer,
     stats_buffer: wgpu::Buffer,
     cache: helio_core::gpu_cache::GpuCache,
@@ -412,6 +427,7 @@ impl GiGatherPass {
             face_texture(),
             storage(47, false),
             storage(48, false),
+            storage(52, false),
         ]);
         entries.extend(LampPorts::entries());
         entries
@@ -473,6 +489,7 @@ impl GiGatherPass {
             kept: io.publish("gi_gather_kept", GATHER_KEPT),
             texels: io.publish("gi_gather_texels", GATHER_TEXELS),
             near: io.publish("near_field", near_field()),
+            guide: io.publish("gi_gather_guide", GATHER_GUIDE),
             tree: LampPorts::declare(&mut io),
             rays: stream.declare_owner(&mut io),
         };
@@ -509,6 +526,12 @@ impl GiGatherPass {
             more_header_pipeline,
             more_pipeline,
             lamps_pipeline,
+            guide: buffer(
+                device,
+                "GI gather guide",
+                u64::from(GUIDE_CELLS) * GUIDE_CELL_BYTES,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            ),
             no_tree: no_tree(device),
             stats_buffer: stats.buffer().clone(),
             cache: helio_core::gpu_cache::GpuCache::new(),
@@ -752,6 +775,7 @@ impl RenderPass for GiGatherPass {
                         view_entry(46, &face),
                         entry(47, &view.new_texels),
                         entry(48, &rays.header),
+                        entry(52, &self.guide),
                     ][..],
                     &bind_tree(&tree)[..],
                 ]
@@ -797,6 +821,7 @@ impl RenderPass for GiGatherPass {
         };
         let view = &self.views[index];
         ports.publish_buffer(self.io.frame, &self.frame);
+        ports.publish_buffer(self.io.guide, &self.guide);
         ports.publish_buffer(self.io.previous, &view.kept[view.latest ^ 1]);
         ports.publish_buffer(self.io.kept, &view.kept[view.latest]);
         ports.publish_buffer(self.io.texels, &view.texels);
@@ -1334,6 +1359,8 @@ struct ShadowPorts {
     surfaces: Port<Buffer>,
     samples: Port<Buffer>,
     densities: Port<Buffer>,
+    face: Port<Texture>,
+    guide: Port<Buffer>,
     tree: LampPorts,
     shadows: StreamPorts,
 }
@@ -1358,7 +1385,7 @@ pub struct GiGatherShadowPass {
 }
 
 impl GiGatherShadowPass {
-    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 19] {
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 21] {
         let [nodes, leaves, info] = LampPorts::entries();
         let [frame, cameras, depth, normal, tags] = surface_entries();
         [
@@ -1381,6 +1408,8 @@ impl GiGatherShadowPass {
             storage(38, false),
             storage(43, true),
             storage(44, false),
+            face_texture(),
+            storage(52, false),
         ]
     }
 
@@ -1419,6 +1448,8 @@ impl GiGatherShadowPass {
             surfaces: optional_surfaces(&mut io, &rays),
             samples: io.optional(batch.samples, batch.samples_contract()),
             densities: io.optional(pdf_batch.densities, pdf_batch.densities_contract()),
+            face: io.read(history::FACE.name, history::FACE),
+            guide: io.modify("gi_gather_guide", GATHER_GUIDE, Access::StorageReadWrite),
             tree: LampPorts::declare(&mut io),
             shadows: shadows.declare_owner(&mut io),
         };
@@ -1474,6 +1505,7 @@ impl RenderPass for GiGatherShadowPass {
             Some(surfaces),
             Some(samples),
             Some(pdf_densities),
+            Some(guide),
         ) = (
             written(ctx, self.io.frame),
             written(ctx, self.io.hit_light),
@@ -1484,6 +1516,7 @@ impl RenderPass for GiGatherShadowPass {
             written(ctx, self.io.surfaces),
             written(ctx, self.io.samples),
             written(ctx, self.io.densities),
+            written(ctx, self.io.guide),
         )
         else {
             return Ok(());
@@ -1498,6 +1531,7 @@ impl RenderPass for GiGatherShadowPass {
             &self.io.shadows,
             &self.shadow_header,
         ));
+        let face = ctx.view(self.io.face);
         let g = gbuffer_views(ctx, &self.io.gbuffer);
         let tree = self.io.tree.read(ctx, &self.no_tree);
         let [nodes, leaves, info] = bind_tree(&tree);
@@ -1527,6 +1561,8 @@ impl RenderPass for GiGatherShadowPass {
                     entry(38, &self.stats),
                     entry(43, &pdf_densities),
                     entry(44, &emission),
+                    view_entry(46, &face),
+                    entry(52, &guide),
                 ],
             },
         );
@@ -1562,6 +1598,7 @@ struct SignalPorts {
     kept: Port<Buffer>,
     texels: Port<Buffer>,
     hit_light: Port<Buffer>,
+    guide: Port<Buffer>,
     rays: Port<Buffer>,
     hits: Port<Buffer>,
     surfaces: Port<Buffer>,
@@ -1582,6 +1619,7 @@ pub struct GiGatherSignalPass {
     layout: wgpu::BindGroupLayout,
     validate: helio_core::shader::DeferredCompute,
     write: helio_core::shader::DeferredCompute,
+    guide: [helio_core::shader::DeferredCompute; 2],
     cache: helio_core::gpu_cache::GpuCache,
 }
 
@@ -1606,6 +1644,7 @@ impl GiGatherSignalPass {
             storage(26, true),
             storage(30, false),
             storage(34, true),
+            storage(52, false),
         ]);
         entries.extend(HitLighting::entries());
         let layout = layout(device, "GI gather signal", &entries);
@@ -1621,6 +1660,7 @@ impl GiGatherSignalPass {
             kept: io.modify("gi_gather_kept", GATHER_KEPT, written),
             texels: io.modify("gi_gather_texels", GATHER_TEXELS, written),
             hit_light: io.optional("gi_gather_hit_light", GATHER_HIT_LIGHT),
+            guide: io.modify("gi_gather_guide", GATHER_GUIDE, written),
             rays: io.optional(stream.rays, stream.rays_contract()),
             hits: io.optional(stream.hits, stream.hits_contract()),
             surfaces: optional_surfaces(&mut io, &stream),
@@ -1633,6 +1673,7 @@ impl GiGatherSignalPass {
             io: ports,
             validate: pipeline("gather_validate"),
             write: pipeline("gather_signal"),
+            guide: [pipeline("gather_guide"), pipeline("gather_guide_take")],
             layout,
             outputs: None,
             lighting: HitLighting::new(device),
@@ -1666,6 +1707,7 @@ impl RenderPass for GiGatherSignalPass {
             Some(kept),
             Some(texels),
             Some(hit_light),
+            Some(guide),
             Some(rays),
             Some(hits),
             Some(surfaces),
@@ -1677,6 +1719,7 @@ impl RenderPass for GiGatherSignalPass {
             written(ctx, self.io.kept),
             written(ctx, self.io.texels),
             written(ctx, self.io.hit_light),
+            written(ctx, self.io.guide),
             written(ctx, self.io.rays),
             written(ctx, self.io.hits),
             written(ctx, self.io.surfaces),
@@ -1733,6 +1776,7 @@ impl RenderPass for GiGatherSignalPass {
             entry(26, &rays),
             entry(30, &hit_light),
             entry(34, &shadow_answers),
+            entry(52, &guide),
         ];
         entries.extend(self.lighting.bind(&lit));
         self.cache.end_frame();
@@ -1748,11 +1792,16 @@ impl RenderPass for GiGatherSignalPass {
         let groups = Groups::Of([traced[0].div_ceil(8), traced[1].div_ceil(8)]);
         // The tiles of the re-traced rays, moved by up to a tile less a texel.
         let tiles = Groups::Of([(traced[0] + 7).div_ceil(8), (traced[1] + 7).div_ceil(8)]);
-        for (scope, pipeline, groups) in [
-            ("GI gather: validate", &self.validate, tiles),
-            ("GI gather: signal", &self.write, groups),
+        let cells = Groups::Of(stream_rows(GUIDE_CELLS));
+        for (scope, stages) in [
+            ("GI gather: validate", &[(&self.validate, tiles)][..]),
+            ("GI gather: signal", &[(&self.write, groups)]),
+            (
+                "GI gather: guide",
+                &[(&self.guide[0], cells), (&self.guide[1], cells)],
+            ),
         ] {
-            dispatch(ctx, &mut cmds, scope, &group, &[(pipeline, groups)]);
+            dispatch(ctx, &mut cmds, scope, &group, stages);
         }
         Ok(())
     }
@@ -1912,6 +1961,7 @@ mod tests {
             ("GatherFrame", GATHER_FRAME_BYTES),
             ("GatherKept", KEPT_BYTES),
             ("GatherHitLight", HIT_LIGHT_BYTES),
+            ("GuideCell", GUIDE_CELL_BYTES),
         ] {
             let (handle, _) = module
                 .types
@@ -1921,7 +1971,9 @@ mod tests {
             assert_eq!(u64::from(layouter[handle].size), bytes, "{name}");
         }
         // The flags and constants the shader shares with this file.
+        let cells = format!("const GUIDE_CELLS: u32 = {GUIDE_CELLS}u;");
         for line in [
+            cells.as_str(),
             "const GATHER_HAS_PREVIOUS: u32 = 1u;",
             "const GATHER_TAGS: u32 = 4u;",
             "const GATHER_PIXELS_SAMPLED: u32 = 8u;",
