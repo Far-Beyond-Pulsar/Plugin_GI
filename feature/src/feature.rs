@@ -104,7 +104,7 @@ fn occlusion_distance(env: &mut BuildEnv<'_>) -> Option<f32> {
 
 /// The pixels' gather a graph built in `env` runs, if its setting asks: the
 /// primary view's (a capture or another view resolves the probes, as
-/// before; the gather's reservoirs and the denoiser's history are one
+/// before; the gather's kept rays and the denoiser's history are one
 /// view's each, and a capture's cost would be the gather's again).
 fn gathers(env: &BuildEnv<'_>) -> Option<crate::GatherConfig> {
     settings(env)

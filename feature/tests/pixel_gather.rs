@@ -1,9 +1,10 @@
 //! The pixels' gather (`helio_pass_gi::gather`) in a mesh scene's default
 //! graph, traced by the meshes' tracer (ray queries): a glowing closed box
-//! whose irradiance is known everywhere, the reservoirs against one plain
-//! ray a pixel, the confidence a light switched off leaves, and the near
-//! field's reach. Every wait is on a signal (the image settling, a
-//! confidence dropping) under a wall-clock guard, never a count of frames.
+//! whose irradiance is known everywhere, a lamp close under a ceiling (what
+//! its rays find) against the integral, a screen in that light's way, the
+//! confidence a light switched off leaves, and the near field's reach. Every
+//! wait is on a signal (the image settling, a confidence dropping) under a
+//! wall-clock guard, never a count of frames.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,17 +49,15 @@ impl Run {
     /// none without ray queries.
     fn new(
         quality: GiQuality,
-        reuse: bool,
         camera: Camera,
         fill: impl FnOnce(&mut pulsar_scenedb::World),
     ) -> Option<Self> {
-        Self::with_direct(quality, reuse, DirectSettings::default(), camera, fill)
+        Self::with_direct(quality, DirectSettings::default(), camera, fill)
     }
 
     /// [`Self::new`] with the direct pass as `direct` asks.
     fn with_direct(
         quality: GiQuality,
-        reuse: bool,
         direct: DirectSettings,
         camera: Camera,
         fill: impl FnOnce(&mut pulsar_scenedb::World),
@@ -82,7 +81,6 @@ impl Run {
         let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
             .with_feature(GiSettings {
                 quality,
-                pixel_reuse: reuse,
                 ..Default::default()
             })
             .with_feature(direct);
@@ -121,7 +119,6 @@ impl Run {
         Some(Self {
             signal: GiSettings {
                 quality,
-                pixel_reuse: reuse,
                 ..Default::default()
             }
             .config()
@@ -252,12 +249,17 @@ impl Run {
     /// frames moves by less than 0.5% from the 64 before (a scene whose
     /// frames are noisy and whose cache warms slowly, one plain ray a block
     /// in a mostly dark room lit by bounces, settles on its means rather than
-    /// on single frames).
-    fn settle_means(&mut self, what: &str) -> f32 {
+    /// on single frames). Less than `least` counts as that much: light that is to
+    /// be none has no level of its own to settle on.
+    fn settle_means(&mut self, what: &str, least: f32) -> f32 {
         let start = Instant::now();
         let mut history: Vec<f32> = Vec::new();
         loop {
-            assert!(start.elapsed() < GUARD, "{what}: did not settle");
+            assert!(
+                start.elapsed() < GUARD,
+                "{what}: did not settle ({:?})",
+                &history[history.len().saturating_sub(8)..]
+            );
             self.frame();
             let Some(image) = self.indirect() else {
                 continue;
@@ -272,7 +274,8 @@ impl Run {
                 let n = history.len();
                 let last = history[n - 64..].iter().sum::<f32>() / 64.0;
                 let before = history[n - 128..n - 64].iter().sum::<f32>() / 64.0;
-                if last > 0.0 && (last - before).abs() <= 0.005 * last {
+                let within = 0.005 * last.max(least);
+                if within > 0.0 && (last - before).abs() <= within {
                     eprintln!("{what}: settled after {} frames at {last}", self.frames);
                     return last;
                 }
@@ -365,9 +368,9 @@ fn a_glowing_box_s_indirect_diffuse_is_its_radiance_at_every_quality() {
         (GiQuality::Pixels(TraceBlock::Four), analytic, 2.0),
         (GiQuality::Pixels(TraceBlock::Four), off, 2.0),
     ] {
-        let Some(mut run) = Run::with_direct(quality, true, direct, furnace_camera(), |w| {
-            furnace(w, 0.5, 1.0)
-        }) else {
+        let Some(mut run) =
+            Run::with_direct(quality, direct, furnace_camera(), |w| furnace(w, 0.5, 1.0))
+        else {
             return;
         };
         run.settle(&format!("{quality:?} {truth}"));
@@ -420,9 +423,7 @@ fn a_glowing_box_s_indirect_diffuse_is_its_radiance_at_every_quality() {
 /// A box that glows with radiance 1 and reflects nothing diffusely, a pane of
 /// coloured glass 5 cm over its whole floor: the floor sees the walls' glow
 /// through the pane whichever way it looks, so its indirect diffuse is the
-/// pane's tint, from its own rays and from reused ones alike (a neighbour's
-/// sample is seen through this receiver's glass, once), and so is what it
-/// reflects.
+/// pane's tint, and so is what it reflects.
 #[test]
 fn a_pane_tints_what_the_floor_under_it_gathers_and_reflects() {
     let tint = Vec3::new(1.0, 0.5, 0.25);
@@ -430,367 +431,441 @@ fn a_pane_tints_what_the_floor_under_it_gathers_and_reflects() {
         enabled: false,
         ..Default::default()
     };
-    for reuse in [false, true] {
-        let quality = GiQuality::Pixels(TraceBlock::Four);
-        let Some(mut run) = Run::with_direct(quality, reuse, direct, floor_camera(), |world| {
-            mesh_scene::furnace_of(world, 0.0, 1.0, 0.2, 0.0);
-            mesh_scene::spawn_pane(world, Vec3::new(0.0, 0.05, 0.0), 5.0, tint);
-        }) else {
-            return;
-        };
-        run.settle(&format!("the floor under the pane, reuse {reuse}"));
-        let image = run.mean(32);
-        let gathered = image
-            .iter()
-            .map(|p| Vec3::new(p[0], p[1], p[2]))
-            .sum::<Vec3>()
-            / image.len() as f32;
-        let reflected = run.reflections().unwrap();
-        eprintln!("reuse {reuse}: gathered {gathered}, reflected {reflected} for {tint}");
-        for (what, got) in [("gathered", gathered), ("reflected", reflected)] {
-            assert!(
-                ((got - tint) / tint).abs().max_element() < 0.10,
-                "reuse {reuse}: {what} {got} for {tint}"
-            );
-        }
-    }
-}
-
-/// The reservoirs (temporal and spatial reuse, a visibility ray to a sample
-/// another receiver took) against one plain cosine-distributed ray a pixel, both
-/// accumulated over many frames at a ray a pixel, in a lit room with a
-/// pillar: their means agree (the reuse's bias), tile by tile.
-#[test]
-fn the_reservoirs_agree_with_one_plain_ray_a_pixel() {
-    let mut means = Vec::new();
-    for reuse in [false, true] {
-        let Some(mut run) = Run::new(
-            GiQuality::Pixels(TraceBlock::One),
-            reuse,
-            room_camera(),
-            |w| {
-                room(w);
-            },
-        ) else {
-            return;
-        };
-        run.settle(if reuse { "reuse" } else { "plain" });
-        means.push(run.mean(128));
-    }
-    let tile = 8usize;
-    let width = (means[0].len() as f64).sqrt() as usize;
-    let side = width / tile;
-    let mut worst = 0.0f32;
-    let (mut a_all, mut b_all) = (0.0, 0.0);
-    for ty in 0..side {
-        for tx in 0..side {
-            let (mut a, mut b) = (0.0, 0.0);
-            for y in 0..tile {
-                for x in 0..tile {
-                    let i = (ty * tile + y) * width + tx * tile + x;
-                    a += means[0][i][0] + means[0][i][1] + means[0][i][2];
-                    b += means[1][i][0] + means[1][i][1] + means[1][i][2];
-                }
-            }
-            a_all += a;
-            b_all += b;
-            if a > 1e-3 {
-                worst = worst.max((b / a - 1.0).abs());
-            }
-        }
-    }
-    let ratio = b_all / a_all;
-    eprintln!("reuse / plain: whole image {ratio:.4}, worst 8x8 tile {worst:.4}");
-    assert!((ratio - 1.0).abs() < 0.05, "{ratio}");
-    assert!(worst < 0.15, "{worst}");
-}
-
-/// Reuse across an occluder: a room halved by a wall to half its height, a
-/// glowing panel on one side, the camera above the wall seeing the floor on
-/// both sides of it. The floor's pixels on the far side neighbour pixels
-/// that see the panel, on the same plane: reuse without visibility would
-/// hand them samples of the panel. With reuse they take no more light than
-/// one plain ray a pixel gives them (what reaches them over the wall, off
-/// the ceiling), and the near side the same as it does.
-#[test]
-fn reuse_does_not_carry_light_through_an_occluder() {
-    occluded_reuse(None);
-}
-
-/// The same with the camera swaying across the wall (a quarter of a metre
-/// each way, about two pixels, around a place that puts the wall inside a
-/// block rather than on a block's edge): every frame's history is
-/// reprojected, and a block of the previous frame whose traced pixel lay
-/// across the wall's foot is on the same plane within a block's reach. The temporal
-/// stage rejects it (the depth buffer shows the wall between the two
-/// receivers), as the history's reprojection rejects a depth break; with
-/// that rejection off, the far side takes the near side's samples.
-#[test]
-fn a_moving_camera_carries_no_history_across_an_occluder() {
-    occluded_reuse(Some(|frame| {
-        occluded_camera(-0.25 + 0.25 * (frame as f32 * 0.3).sin())
-    }));
-}
-
-fn occluded_camera(x: f32) -> Camera {
-    Camera::perspective_look_at(
-        Vec3::new(x, 4.5, 4.0),
-        Vec3::new(x, 0.0, -1.5),
-        Vec3::Y,
-        1.2,
-        1.0,
-        0.1,
-        100.0,
-    )
-}
-
-fn occluded_reuse(motion: Option<fn(u64) -> Camera>) {
-    let mut means = Vec::new();
-    let mut signals = Vec::new();
-    for reuse in [false, true] {
-        let Some(mut run) = Run::new(
-            GiQuality::Pixels(TraceBlock::Four),
-            reuse,
-            occluded_camera(0.0),
-            |w| {
-                let dark = [0.05; 3];
-                for (centre, half, colour) in [
-                    (
-                        Vec3::new(0.0, -0.25, 0.0),
-                        Vec3::new(5.0, 0.25, 5.0),
-                        [0.7; 3],
-                    ),
-                    (Vec3::new(0.0, 5.25, 0.0), Vec3::new(5.0, 0.25, 5.0), dark),
-                    (Vec3::new(-5.25, 2.5, 0.0), Vec3::new(0.25, 2.5, 5.0), dark),
-                    (Vec3::new(5.25, 2.5, 0.0), Vec3::new(0.25, 2.5, 5.0), dark),
-                    (Vec3::new(0.0, 2.5, -5.25), Vec3::new(5.0, 2.5, 0.25), dark),
-                    (Vec3::new(0.0, 2.5, 5.25), Vec3::new(5.0, 2.5, 0.25), dark),
-                    // The occluder: the wall at x = 0, half the room's height.
-                    (
-                        Vec3::new(0.0, 1.25, 0.0),
-                        Vec3::new(0.05, 1.25, 5.0),
-                        [0.7; 3],
-                    ),
-                ] {
-                    spawn_box(w, centre, half, colour);
-                }
-                // A glowing panel low on the far wall of one side: below the
-                // occluder's top seen from the other side's floor, and wide
-                // (a small emitter's few hits a frame keep the image from
-                // settling).
-                spawn_glowing_box(
-                    w,
-                    Vec3::new(-4.9, 1.25, -1.0),
-                    Vec3::new(0.05, 1.0, 3.0),
-                    [0.5; 3],
-                    5.0,
-                );
-            },
-        ) else {
-            return;
-        };
-        run.motion = motion;
-        run.settle_means(if reuse { "reuse" } else { "plain" });
-        means.push(run.mean(512));
-        signals.push(run.signal_mean(512));
-    }
-    // Which side a pixel is on, from the plain rays' image: the far side is
-    // the pixels the plain rays leave under a twentieth of the lit floor's
-    // level that have a lit pixel within three blocks along their row (the
-    // spatial reuse's reach: where a reservoir from across the wall would
-    // land), the near side's those over half of it.
-    let luminance = |p: &[f32; 4]| p[0] + p[1] + p[2];
-    let mut levels: Vec<f32> = means[0].iter().map(luminance).collect();
-    levels.sort_by(f32::total_cmp);
-    let lit_level = levels[levels.len() * 3 / 4..].iter().sum::<f32>()
-        / (levels.len() - levels.len() * 3 / 4) as f32;
-    let width = (means[0].len() as f64).sqrt() as usize;
-    let classify = |i: usize, dark: bool| -> bool {
-        let l = luminance(&means[0][i]);
-        if !dark {
-            return l > 0.5 * lit_level;
-        }
-        let (x, y) = (i % width, i / width);
-        l < 0.05 * lit_level
-            && (x.saturating_sub(12)..(x + 13).min(width))
-                .any(|k| luminance(&means[0][y * width + k]) > 0.5 * lit_level)
+    let quality = GiQuality::Pixels(TraceBlock::Four);
+    let Some(mut run) = Run::with_direct(quality, direct, floor_camera(), |world| {
+        mesh_scene::furnace_of(world, 0.0, 1.0, 0.2, 0.0);
+        mesh_scene::spawn_pane(world, Vec3::new(0.0, 0.05, 0.0), 5.0, tint);
+    }) else {
+        return;
     };
-    let band = |dark: bool| -> [f32; 2] {
-        let mut sums = [0.0f32; 2];
-        for (i, plain) in means[0].iter().enumerate() {
-            let l = luminance(plain);
-            let take = classify(i, dark);
-            if take {
-                sums[0] += l;
-                sums[1] += luminance(&means[1][i]);
-            }
-        }
-        sums
-    };
-
-    let [dark_plain, dark_reuse] = band(true);
-    let [lit_plain, lit_reuse] = band(false);
-    // The gather's own signal (before the denoiser) on the same sides: a
-    // traced texel by its block's middle pixel.
-    let texels = (signals[0].len() as f64).sqrt() as usize;
-    let side = width / texels;
-    let raw = |dark: bool| -> [f32; 2] {
-        let mut sums = [0.0f32; 2];
-        for (t, (plain, reused)) in signals[0].iter().zip(&signals[1]).enumerate() {
-            let (tx, ty) = (t % texels, t / texels);
-            if classify((ty * side + side / 2) * width + tx * side + side / 2, dark) {
-                sums[0] += plain;
-                sums[1] += reused;
-            }
-        }
-        sums
-    };
-    // The denoiser's output against its input over the whole image: the
-    // resolved indirect diffuse (irradiance / pi, summed over rgb) against
-    // the signal's luminance (irradiance), 3 / pi for grey light where the
-    // denoiser keeps the mean.
-    let whole = |k: usize| -> f32 {
-        let out = means[k].iter().map(luminance).sum::<f32>() / means[k].len() as f32;
-        let input = signals[k].iter().sum::<f32>() / signals[k].len() as f32;
-        out / input * std::f32::consts::PI / 3.0
-    };
-    let (whole_plain, whole_reuse) = (whole(0), whole(1));
-    eprintln!(
-        "the denoiser's output over its input (1: the mean kept): plain {whole_plain:.4}, reuse {whole_reuse:.4}"
-    );
-    let [raw_dark_plain, raw_dark_reuse] = raw(true);
-    let [raw_lit_plain, raw_lit_reuse] = raw(false);
-    eprintln!(
-        "dark side: plain {dark_plain:.3}, reuse {dark_reuse:.3} ({:.4}), before the denoiser ({:.4}); lit side: plain {lit_plain:.3}, reuse {lit_reuse:.3} ({:.4}), before the denoiser ({:.4})",
-        dark_reuse / dark_plain,
-        raw_dark_reuse / raw_dark_plain,
-        lit_reuse / lit_plain,
-        raw_lit_reuse / raw_lit_plain,
-    );
-    // Reuse carries none of the near side's light to the far side and
-    // leaves the near side's light as the plain rays find it, in the
-    // gather's own estimate (before the denoiser). The denoiser keeps both
-    // signals' means (`helio-pass-denoise`: no weight depends on the light
-    // it filters): its output over its input within 3% for the plain rays
-    // (one a block, the noisier) and the resampled signal alike, where a
-    // variance-weighted denoiser kept 0.77-0.85 of the plain rays' and so
-    // set the two apart after it.
-    assert!(
-        raw_dark_reuse < 1.15 * raw_dark_plain,
-        "before the denoiser {raw_dark_reuse} {raw_dark_plain}"
-    );
-    assert!(
-        (raw_lit_reuse / raw_lit_plain - 1.0).abs() < 0.05,
-        "{raw_lit_reuse} {raw_lit_plain}"
-    );
-    for (what, ratio) in [("plain", whole_plain), ("reuse", whole_reuse)] {
+    run.settle("the floor under the pane");
+    let image = run.mean(32);
+    let gathered = image
+        .iter()
+        .map(|p| Vec3::new(p[0], p[1], p[2]))
+        .sum::<Vec3>()
+        / image.len() as f32;
+    let reflected = run.reflections().unwrap();
+    eprintln!("gathered {gathered}, reflected {reflected} for {tint}");
+    for (what, got) in [("gathered", gathered), ("reflected", reflected)] {
         assert!(
-            (ratio - 1.0).abs() < 0.03,
-            "the denoiser's output over its input, {what}: {ratio}"
+            ((got - tint) / tint).abs().max_element() < 0.10,
+            "{what} {got} for {tint}"
         );
     }
 }
 
-/// Reuse among receivers that do not see the same light: a floor in the
-/// dapple of a grille of bars before a glowing panel, so that a pixel's
-/// neighbours, on its plane and with nothing between them, miss the part of
-/// the panel its own sample found. A neighbour's sample the pixel does not
-/// see is worth nothing, and its own sample takes back the share the
-/// neighbours could not have found: the floor is as light as one plain ray a
-/// pixel finds it. (Discarding the hidden samples alone left it at 0.97, and
-/// Sponza's vaults, lit past an arch's edge, at 0.76.)
+/// The ceiling over a lamp: its height and its half width; and the lamp's
+/// distance under it and its intensity. The ceiling is white (what its gloss
+/// does not reflect its diffuse lobe does: it sends on all it gets).
+const CEILING: f32 = 3.0;
+const CEILING_HALF: f32 = 4.0;
+const LAMP_UNDER: f32 = 0.1;
+const LAMP: f32 = 10.0;
+/// The screen in the light's way: its height, and the x its edge is at (it
+/// goes on to +x).
+const SCREEN: f32 = 1.6;
+const SCREEN_EDGE: f32 = 0.2;
+
+/// Half the width of the glowing cube that stands for a bulb, and the radiance
+/// of its faces.
+const BULB: f32 = 0.01;
+const BULB_GLOW: f32 = 10000.0;
+
+/// The light on the ceiling at `(x, z)` from the lamp: a point's `I cos / d^2`,
+/// or a cube's, over its faces in patches a quarter of them wide.
+fn on_the_ceiling(x: f32, z: f32, bulb: bool) -> f32 {
+    let at = Vec3::new(x, LAMP_UNDER, z);
+    if !bulb {
+        return LAMP * LAMP_UNDER / at.length().powi(3);
+    }
+    let mut sum = 0.0;
+    for face in [Vec3::X, -Vec3::X, Vec3::Y, Vec3::Z, -Vec3::Z] {
+        let (u, v) = face.any_orthonormal_pair();
+        for k in 0..16 {
+            let (a, b) = ((k % 4) as f32 * 0.5 - 0.75, (k / 4) as f32 * 0.5 - 0.75);
+            let way = at - BULB * (face + a * u + b * v);
+            let d2 = way.length_squared();
+            let leaves = face.dot(way).max(0.0);
+            sum += BULB_GLOW * leaves * way.y / (d2 * d2) * (0.5 * BULB).powi(2);
+        }
+    }
+    sum
+}
+
+/// The ceiling in patches round the lamp, fine enough for what it lights
+/// close by: where each is and the light it gets.
+fn ceiling(bulb: bool) -> Vec<(f32, f32, f32)> {
+    use std::f32::consts::TAU;
+    let (rings, spokes) = (256, 64);
+    let mut patches = Vec::new();
+    for ring in 0..rings {
+        // Even in the angle at the lamp: r = h tan(angle).
+        let step = (CEILING_HALF / LAMP_UNDER).atan() / rings as f32;
+        let angle = (ring as f32 + 0.5) * step;
+        let r = LAMP_UNDER * angle.tan();
+        let area = r * LAMP_UNDER / angle.cos().powi(2) * step * TAU / spokes as f32;
+        for spoke in 0..spokes {
+            let round = (spoke as f32 + 0.5) / spokes as f32 * TAU;
+            let (x, z) = (r * round.cos(), r * round.sin());
+            patches.push((x, z, on_the_ceiling(x, z, bulb) * area));
+        }
+    }
+    patches
+}
+
+/// What `ceiling` sends floor point `(x, 0, z)`, over pi (the indirect diffuse
+/// there): a white patch's radiance is the light it gets over pi. The screen
+/// hides what lies past its edge.
+fn off_the_ceiling(ceiling: &[(f32, f32, f32)], x: f32, z: f32) -> f32 {
+    use std::f32::consts::PI;
+    ceiling
+        .iter()
+        .filter(|(cx, _, _)| x + (cx - x) * SCREEN / CEILING <= SCREEN_EDGE)
+        .map(|(cx, cz, gets)| {
+            let d2 = (cx - x).powi(2) + (cz - z).powi(2) + CEILING * CEILING;
+            gets / PI * CEILING * CEILING / (d2 * d2)
+        })
+        .sum::<f32>()
+        / PI
+}
+
+/// What a lamp lights close by, found from the lamp: a lamp 10 cm under a
+/// white ceiling lights a patch of it a hand wide so brightly that it holds
+/// most of the light the black floor gets, and one ray in some 500 of the
+/// floor's own finds it (a bright dot a hit). The floor's indirect diffuse is
+/// the integral's, over the open floor and behind a screen that hides the
+/// patch from half of it, and its signal is even: one texel's, frame by
+/// frame, spreads by about its mean (0.71 measured for a point's light, 0.95
+/// for a glowing bulb's, whose sample on it is one more draw), where the open
+/// floor's own rays alone spread it by 12.5 times. The shade behind the screen
+/// holds a hundredth of the open floor's light: what is taken there for
+/// bringing too much goes back in proportion to what each texel kept
+/// (`guide_given`), so where a cell spans the shadow's edge the lit side takes
+/// some of the shade's (0.70 and 0.81 of the integral measured, 0.3 and 0.2
+/// percent of the open floor's), and never the other way.
 #[test]
-fn reuse_keeps_the_light_only_some_neighbours_see() {
+fn a_lamp_s_patch_lights_the_floor_as_the_integral_says_and_evenly() {
     let camera = Camera::perspective_look_at(
-        Vec3::new(1.0, 4.5, 1.0),
-        Vec3::new(1.0, 0.0, 0.0),
-        Vec3::Y,
-        1.2,
+        Vec3::new(0.0, 1.4, 0.0),
+        Vec3::ZERO,
+        Vec3::Z,
+        1.6,
         1.0,
-        0.1,
+        0.05,
         100.0,
     );
-    let mut means = Vec::new();
-    for reuse in [false, true] {
+    for bulb in [false, true] {
         let Some(mut run) = Run::new(
             GiQuality::Pixels(TraceBlock::Four),
-            reuse,
             camera.clone(),
-            |w| {
-                let dark = [0.05; 3];
-                spawn_box(
-                    w,
-                    Vec3::new(0.0, -0.25, 0.0),
-                    Vec3::new(5.0, 0.25, 5.0),
-                    [0.7; 3],
-                );
-                for bar in 0..12 {
-                    spawn_box(
-                        w,
-                        Vec3::new(-2.0, 1.5, -4.4 + 0.8 * bar as f32),
-                        Vec3::new(0.05, 1.5, 0.25),
-                        dark,
+            |world| {
+                // Black metal reflects nothing, not even off its gloss.
+                let black = |world: &mut _, centre, half| {
+                    mesh_scene::spawn_surface_box(world, centre, half, [0.0; 3], 0.0, 0.8, 1.0);
+                };
+                let side = Vec3::new(CEILING_HALF, 0.05, CEILING_HALF);
+                black(world, Vec3::new(0.0, -0.05, 0.0), side);
+                // Walls, or the rays past the ceiling's edge bring the ambient
+                // light of a scene without a sky.
+                for (x, z) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    black(
+                        world,
+                        Vec3::new(x, 0.0, z) * (CEILING_HALF + 0.05)
+                            + Vec3::new(0.0, 0.5 * CEILING, 0.0),
+                        Vec3::new(
+                            if x == 0.0 { CEILING_HALF } else { 0.05 },
+                            0.5 * CEILING + 0.1,
+                            if z == 0.0 { CEILING_HALF } else { 0.05 },
+                        ),
                     );
                 }
-                spawn_glowing_box(
-                    w,
-                    Vec3::new(-4.9, 1.0, 0.0),
-                    Vec3::new(0.05, 0.75, 0.5),
-                    [0.5; 3],
-                    20.0,
+                spawn_box(world, Vec3::new(0.0, CEILING + 0.05, 0.0), side, [1.0; 3]);
+                black(
+                    world,
+                    Vec3::new(SCREEN_EDGE + 2.0, SCREEN, 0.0),
+                    Vec3::new(2.0, 0.001, CEILING_HALF),
                 );
+                if bulb {
+                    mesh_scene::spawn_surface_box(
+                        world,
+                        Vec3::new(0.0, CEILING - LAMP_UNDER, 0.0),
+                        Vec3::splat(BULB),
+                        [0.0; 3],
+                        BULB_GLOW,
+                        0.8,
+                        1.0,
+                    );
+                    return;
+                }
+                let mut lamp = room_light(LAMP);
+                lamp.position_range = [0.0, CEILING - LAMP_UNDER, 0.0, 1000.0];
+                lamp.color_intensity = [1.0, 1.0, 1.0, LAMP];
+                let entity = world.spawn();
+                world.insert(entity, lamp);
             },
         ) else {
             return;
         };
-        run.settle_means(if reuse { "reuse" } else { "plain" });
-        means.push(run.signal_mean(1024));
+        run.settle_means(&format!("bulb {bulb}"), 0.0);
+        let ceiling = ceiling(bulb);
+        // The gather's own estimate: the denoiser carries light a few texels
+        // over the screen's shadow edge, which no surface marks.
+        let image = run.signal_mean(256);
+        let width = (image.len() as f64).sqrt() as usize;
+        // The floor the camera sees: `reach` each way, x to the image's left
+        // or right by its up, which the screen tells apart.
+        let reach = 1.4 * (0.8f32).tan();
+        let across = |x: usize| ((x as f32 + 0.5) / width as f32 * 2.0 - 1.0) * reach;
+        let column =
+            |k: usize| (0..width).map(|y| image[y * width + k]).sum::<f32>() / width as f32;
+        let turned = column(0) < column(width - 1);
+        let (mut got, mut truth) = ([0.0f32; 2], [0.0f32; 2]);
+        for (i, p) in image.iter().enumerate() {
+            let x = across(i % width) * if turned { -1.0 } else { 1.0 };
+            let z = across(i / width);
+            // The patch's own light: whole on one side of the screen's edge,
+            // gone on the other, and neither in between.
+            let edge = SCREEN_EDGE * CEILING / (CEILING - SCREEN);
+            let side = if x < edge - 0.25 {
+                0
+            } else if x > edge + 0.25 {
+                1
+            } else {
+                continue;
+            };
+            got[side] += p;
+            truth[side] += std::f32::consts::PI * off_the_ceiling(&ceiling, x, z);
+        }
+        let mut frames = Vec::new();
+        for _ in 0..64 {
+            run.frame();
+            frames.push(
+                run.signal().unwrap()[0]
+                    .chunks(4)
+                    .map(|t| t[0])
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let texels = frames[0].len();
+        let mean = frames.iter().flatten().sum::<f32>() / (64 * texels) as f32;
+        let spread = (0..texels)
+            .map(|t| {
+                let own = frames.iter().map(|f| f[t]).sum::<f32>() / 64.0;
+                frames.iter().map(|f| (f[t] - own).powi(2)).sum::<f32>() / 64.0
+            })
+            .sum::<f32>()
+            / texels as f32;
+        let spread = spread.sqrt() / mean;
+        eprintln!(
+            "bulb {bulb}: open {:.4} of the integral, hidden {:.4} of it ({:.4} of the open's light), a texel spreads by {spread:.3} of the mean",
+            got[0] / truth[0],
+            got[1] / truth[1],
+            got[1] / got[0],
+        );
+        assert!(
+            (got[0] / truth[0] - 1.0).abs() < 0.05,
+            "bulb {bulb}: {got:?} {truth:?}"
+        );
+        assert!(got[1] <= 1.15 * truth[1], "bulb {bulb}: {got:?} {truth:?}");
+        assert!(spread < 1.5, "bulb {bulb}: {spread}");
     }
-    let [plain, reused] = [0, 1].map(|k: usize| means[k].iter().sum::<f32>());
-    let ratio = reused / plain;
-    eprintln!("the dappled floor, reuse / plain: {ratio:.4}");
-    assert!((ratio - 1.0).abs() < 0.02, "{ratio}");
 }
 
-/// A light switched off: the re-traced samples find their light gone and
-/// the confidence the denoiser is given drops, so the indirect diffuse
-/// follows the cache rather than the denoiser's history, and the cache
-/// notices in cells whose light is noisy too: the room is dark within
-/// `DARK` frames (121 measured; 631 while a noisy cell could only forget).
+/// The sun's way up through the hole, and the light it sends (an irradiance).
+const SUN_UP: Vec3 = Vec3::new(0.5, 0.75, 0.0);
+const SUN: f32 = 2000.0;
+/// The hole's middle on the floor and its half width.
+const HOLE: Vec3 = Vec3::new(-3.0, 0.0, 0.0);
+const HOLE_HALF: f32 = 0.05;
+
+/// Where light comes from is learned from the rays (`gi_guide.wgsl`): the sun
+/// through a hole 10 cm wide in the floor, out of view, lights a spot of the
+/// white ceiling and nothing else. One ray in some thousand of the black
+/// floor's own finds it, each as many times too bright. The floor's indirect
+/// diffuse is the integral's, and its signal even once the floor's rays go to
+/// the spot.
+#[test]
+fn a_sunlit_spot_lights_the_floor_as_the_integral_says_and_evenly() {
+    let camera = Camera::perspective_look_at(
+        Vec3::new(0.0, 1.4, 0.0),
+        Vec3::ZERO,
+        Vec3::Z,
+        1.6,
+        1.0,
+        0.05,
+        100.0,
+    );
+    let up = SUN_UP.normalize();
+    let Some(mut run) = Run::new(GiQuality::Pixels(TraceBlock::One), camera, |world| {
+        let black = |world: &mut _, centre, half| {
+            mesh_scene::spawn_surface_box(world, centre, half, [0.0; 3], 0.0, 0.8, 1.0);
+        };
+        // The floor round the hole: a slab each side of it, one before and one
+        // behind it.
+        let (west, east) = (HOLE.x - HOLE_HALF, HOLE.x + HOLE_HALF);
+        for (from, to) in [
+            (
+                Vec3::new(-CEILING_HALF, 0.0, -CEILING_HALF),
+                Vec3::new(west, 0.0, CEILING_HALF),
+            ),
+            (
+                Vec3::new(east, 0.0, -CEILING_HALF),
+                Vec3::new(CEILING_HALF, 0.0, CEILING_HALF),
+            ),
+            (
+                Vec3::new(west, 0.0, -CEILING_HALF),
+                Vec3::new(east, 0.0, -HOLE_HALF),
+            ),
+            (
+                Vec3::new(west, 0.0, HOLE_HALF),
+                Vec3::new(east, 0.0, CEILING_HALF),
+            ),
+        ] {
+            let half = 0.5 * (to - from) + Vec3::new(0.0, 0.0005, 0.0);
+            black(world, 0.5 * (from + to) - Vec3::new(0.0, 0.0005, 0.0), half);
+        }
+        for (x, z) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            black(
+                world,
+                Vec3::new(x, 0.0, z) * (CEILING_HALF + 0.05) + Vec3::new(0.0, 0.5 * CEILING, 0.0),
+                Vec3::new(
+                    if x == 0.0 { CEILING_HALF + 0.1 } else { 0.05 },
+                    0.5 * CEILING + 0.1,
+                    if z == 0.0 { CEILING_HALF + 0.1 } else { 0.05 },
+                ),
+            );
+        }
+        spawn_box(
+            world,
+            Vec3::new(0.0, CEILING + 0.05, 0.0),
+            Vec3::new(CEILING_HALF, 0.05, CEILING_HALF),
+            [1.0; 3],
+        );
+        let mut sun = room_light(SUN);
+        sun.light_type = 0;
+        sun.color_intensity = [1.0, 1.0, 1.0, SUN];
+        sun.direction_outer = [up.x, up.y, up.z, 0.0];
+        let entity = world.spawn();
+        world.insert(entity, sun);
+    }) else {
+        return;
+    };
+    // Until 32 frames' samples are even: a cell of the guide learns the spot
+    // from its own rays or its neighbours'.
+    let start = Instant::now();
+    let mut brightest = 0.0f32;
+    loop {
+        assert!(start.elapsed() < GUARD, "the floor's samples stay uneven");
+        let mut samples = Vec::new();
+        while samples.len() < 32 * (SIZE * SIZE) as usize / 4 {
+            run.frame();
+            if let Some([s0, _]) = run.signal() {
+                samples.extend(s0.chunks(4).map(|t| t[0]));
+            }
+        }
+        let count = samples.len() as f32;
+        let mean = samples.iter().sum::<f32>() / count;
+        let spread =
+            (samples.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / count).sqrt() / mean;
+        let most = samples.iter().copied().fold(0.0, f32::max) / mean;
+        brightest = brightest.max(most * mean);
+        eprintln!(
+            "sunlit spot: {} frames, a sample spreads by {spread:.3} of the mean, {most:.1} of it at most",
+            run.frames
+        );
+        if spread < 3.0 {
+            break;
+        }
+    }
+    // What was taken from the first finds goes back over the next frames.
+    run.signal_mean(224);
+    let image = run.signal_mean(256);
+    let width = (image.len() as f64).sqrt() as usize;
+    let reach = 1.4 * (0.8f32).tan();
+    let across = |x: usize| ((x as f32 + 0.5) / width as f32 * 2.0 - 1.0) * reach;
+    let spot = HOLE + up * (CEILING / up.y);
+    let area = (2.0 * HOLE_HALF).powi(2);
+    // The image's left or right is the scene's by its up.
+    let truth_of = |turned: f32| -> Vec<f32> {
+        (0..image.len())
+            .map(|i| {
+                let at = Vec3::new(across(i % width) * turned, 0.0, across(i / width));
+                let way = spot - at;
+                SUN * up.y / std::f32::consts::PI * area * CEILING * CEILING
+                    / way.length_squared().powi(2)
+            })
+            .collect()
+    };
+    let far =
+        |truth: &Vec<f32>| -> f32 { image.iter().zip(truth).map(|(a, b)| (a - b).powi(2)).sum() };
+    let truth = [1.0, -1.0]
+        .map(truth_of)
+        .into_iter()
+        .min_by(|a, b| far(a).total_cmp(&far(b)))
+        .unwrap();
+    let share = image.iter().sum::<f32>() / truth.iter().sum::<f32>();
+    eprintln!("sunlit spot: {share:.4} of the integral");
+    assert!((share - 1.0).abs() < 0.05, "{share}");
+    // From the first frame on, when every place is new to the guide (on the move
+    // some are each frame), no find was a dot: one alone brings 4200 times the
+    // mean, and what the guide limits 70 at most.
+    let most = brightest * truth.len() as f32 / truth.iter().sum::<f32>();
+    eprintln!("sunlit spot: a sample brings {most:.0} times the mean at most");
+    assert!(most < 256.0, "{most}");
+}
+
+/// A light switched off: the re-traced rays find their light gone and the
+/// confidence the denoiser is given drops, so the indirect diffuse follows the
+/// cache rather than the denoiser's history, and the cache notices in cells
+/// whose light is noisy too: the room is dark within `DARK` frames (121
+/// measured; 631 while a noisy cell could only forget). A history is cut by each
+/// frame's confidence (`denoise_history_kept`), and the cache's cells lose the
+/// light one by one, over some ten frames: no single frame need say much, so
+/// the test holds what all of them leave of it, their product. By the time the
+/// light is down to a tenth that is under a half in the mean texel; in 32
+/// frames of steady light it stays over nine tenths.
 #[test]
 fn a_light_switched_off_lowers_the_confidence() {
     const DARK: u64 = 240;
     let mut light = None;
-    let Some(mut run) = Run::new(
-        GiQuality::Pixels(TraceBlock::Four),
-        true,
-        room_camera(),
-        |w| {
-            light = Some(room(w));
-        },
-    ) else {
+    let Some(mut run) = Run::new(GiQuality::Pixels(TraceBlock::Four), room_camera(), |w| {
+        light = Some(room(w));
+    }) else {
         return;
     };
     let lit = run.settle("lit");
     let light = light.unwrap();
+    // What is left of a history, by the texels that met something.
+    let mut left: Vec<f32> = Vec::new();
+    fn holds(run: &Run, left: &mut Vec<f32>) -> f32 {
+        let [s0, s1] = run.signal().unwrap();
+        left.resize(s0.len() / 4, 1.0);
+        let (mut sum, mut texels) = (0.0, 0.0f32);
+        for ((left, a), b) in left.iter_mut().zip(s0.chunks(4)).zip(s1.chunks(4)) {
+            if a[3] < 60000.0 {
+                *left *= b[3];
+                sum += *left;
+                texels += 1.0;
+            }
+        }
+        sum / texels.max(1.0)
+    }
+    let mut steady = 1.0;
+    for _ in 0..32 {
+        run.frame();
+        steady = holds(&run, &mut left);
+    }
+    eprintln!("lit: {steady:.3} of a history left after 32 frames");
+    assert!(steady > 0.9, "{steady} of a history left in steady light");
     run.scene.world.insert(light, room_light(0.0));
     let start = Instant::now();
     let switched = run.frames;
-    let mut dropped = None;
+    left.clear();
     loop {
-        assert!(start.elapsed() < GUARD, "no confidence dropped");
+        assert!(start.elapsed() < GUARD, "the light stays");
         run.frame();
-        let Some([s0, s1]) = run.signal() else {
-            continue;
-        };
-        let low = s0
-            .chunks(4)
-            .zip(s1.chunks(4))
-            .filter(|(a, b)| a[3] < 60000.0 && b[3] < 0.5)
-            .count();
-        if low > 0 && dropped.is_none() {
-            dropped = Some(run.frames - switched);
-        }
+        let kept = holds(&run, &mut left);
         let Some(image) = run.indirect() else {
             continue;
         };
@@ -806,11 +881,11 @@ fn a_light_switched_off_lowers_the_confidence() {
             "{:.3} of the light left after {frames} frames",
             mean / lit
         );
-        if let Some(dropped) = dropped.filter(|_| mean < 0.1 * lit) {
+        if mean < 0.1 * lit {
             eprintln!(
-                "confidence below 1/2 {dropped} frames after the switch; the indirect diffuse under 10% of its light after {}",
-                run.frames - switched
+                "under 10% of the light {frames} frames after the switch, {kept:.3} of a history left"
             );
+            assert!(kept < 0.5, "{kept} of a history left");
             return;
         }
     }
@@ -869,7 +944,6 @@ fn a_short_history_leans_on_the_probes_and_a_settled_one_shows_its_own() {
     );
     let Some(mut run) = Run::new(
         GiQuality::Pixels(TraceBlock::Sixteen),
-        true,
         room_camera(),
         clutter,
     ) else {
@@ -899,7 +973,7 @@ fn a_short_history_leans_on_the_probes_and_a_settled_one_shows_its_own() {
         images.windows(2).map(|w| apart(&w[1], &w[0])).sum::<f32>() / 8.0
     };
     let young = changes(&mut run);
-    run.settle_means("after the cut");
+    run.settle_means("after the cut", 0.0);
     // A full history at every pixel: at a sixteenth a pixel's own samples
     // add about a sixteenth of one a frame, the history holds 32.
     for _ in 0..640 {
@@ -928,7 +1002,7 @@ fn a_short_history_leans_on_the_probes_and_a_settled_one_shows_its_own() {
 fn the_near_field_shrinks_with_the_block() {
     let mut shares = Vec::new();
     for block in [TraceBlock::Sixteen, TraceBlock::Four, TraceBlock::One] {
-        let Some(mut run) = Run::new(GiQuality::Pixels(block), true, room_camera(), |w| {
+        let Some(mut run) = Run::new(GiQuality::Pixels(block), room_camera(), |w| {
             room(w);
         }) else {
             return;
@@ -975,4 +1049,94 @@ fn the_near_field_shrinks_with_the_block() {
     }
     assert!(shares[0] > shares[1] && shares[1] > shares[2], "{shares:?}");
     assert!(shares[2] < 0.05, "{shares:?}");
+}
+
+/// The lamp's illuminance on the floor of [`tilted_floor`] under it, times the
+/// floor's albedo: what the floor sends out.
+const TILTED_FLOOR: f32 = 0.5 * 100.0 / (2.5 * 2.5);
+
+/// How much of its own light a tilted floor may show at most: none, but for
+/// what the numbers' formats round.
+const TILTED_LEAST: f32 = 1e-3 * TILTED_FLOOR;
+
+/// A flat grey floor of roughness `roughness` under a lamp in a black room,
+/// seen from above through a field of view `view` radians wide, its normals
+/// tilted by `tilt`. Nothing else is lit, so nothing but the lamp lights the
+/// floor.
+fn tilted_floor(tilt: f32, roughness: f32, view: f32) -> Option<Run> {
+    let camera = Camera::perspective_look_at(
+        Vec3::new(0.0, 1.4, 0.0),
+        Vec3::ZERO,
+        Vec3::Z,
+        view,
+        1.0,
+        0.05,
+        100.0,
+    );
+    Run::new(GiQuality::Pixels(TraceBlock::Four), camera, move |world| {
+        let grey =
+            helio_mats::MaterialRow::new([0.5, 0.5, 0.5, 1.0], roughness, 0.0, [1.0; 3], 0.0);
+        mesh_scene::spawn_box_shaded(
+            world,
+            Vec3::new(0.0, -0.05, 0.0),
+            Vec3::new(CEILING_HALF, 0.05, CEILING_HALF),
+            grey,
+            move |n| {
+                if n == Vec3::Y {
+                    Vec3::new(tilt.sin(), tilt.cos(), 0.0)
+                } else {
+                    n
+                }
+            },
+        );
+        // Black metal reflects nothing, not even off its gloss.
+        let mut black = |centre, half| {
+            mesh_scene::spawn_surface_box(world, centre, half, [0.0; 3], 0.0, 0.8, 1.0);
+        };
+        for side in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+            black(
+                side * (CEILING_HALF + 0.05) + Vec3::Y * 1.5,
+                side.abs() * 0.05
+                    + (Vec3::ONE - side.abs()) * Vec3::new(CEILING_HALF, 1.6, CEILING_HALF),
+            );
+        }
+        black(
+            Vec3::new(0.0, 3.05, 0.0),
+            Vec3::new(CEILING_HALF, 0.05, CEILING_HALF),
+        );
+        let entity = world.spawn();
+        world.insert(entity, room_light(100.0));
+    })
+}
+
+/// A normal map does not light a floor by itself: a rough floor, its normals
+/// tilted by 45 degrees. A seventh of the hemisphere about such a normal lies
+/// below the floor (`(1 - cos 45) / 2`), and a ray sent there met the floor
+/// from inside, a hand's breadth away, and brought its light back.
+#[test]
+fn a_tilted_normal_brings_no_light_out_of_its_own_surface() {
+    let Some(mut run) = tilted_floor(std::f32::consts::FRAC_PI_4, 1.0, 1.0) else {
+        return;
+    };
+    run.settle_means("tilted floor", TILTED_LEAST);
+    let image = run.signal_mean(32);
+    let mean = image.iter().sum::<f32>() / image.len() as f32;
+    eprintln!("tilted floor: {mean} of the {TILTED_FLOOR} it sends out");
+    assert!(mean < TILTED_LEAST, "{mean} of {TILTED_FLOOR}");
+}
+
+/// Nor does a floor show its own light in its gloss: a smooth one, its
+/// normals tilted by 55 degrees (past 60 the history takes a face for another
+/// surface's). A view up to 20 degrees from the vertical is mirrored into the
+/// floor, and the camera's half angle is 17: a ray sent there met the floor
+/// it left.
+#[test]
+fn a_tilted_normal_reflects_no_light_of_its_own_surface() {
+    let Some(mut run) = tilted_floor(55f32.to_radians(), 0.05, 0.6) else {
+        return;
+    };
+    run.settle_means("tilted glossy floor", TILTED_LEAST);
+    let mean = run.reflections().unwrap().max_element();
+    eprintln!("tilted glossy floor: reflects {mean} of the {TILTED_FLOOR} it sends out");
+    assert!(mean < TILTED_LEAST, "{mean} of {TILTED_FLOOR}");
 }

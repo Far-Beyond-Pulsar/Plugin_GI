@@ -1,6 +1,7 @@
 //!use helio_prelude
 //!use frame_ray_stream
 //!use frame_radiance_cache
+//!use frame_history
 //!use frame_surface_stops
 //!use gi_common
 //!use gi_sample
@@ -54,6 +55,8 @@
 // The G-buffer's surface flags in its alpha (`gbuffer_extra`); a stand-in
 // while `resolve_view.z` is 0.
 @group(0) @binding(17) var surface_extra: texture_2d<f32>;
+// The drawn face at a pixel (`history::FACE`; `gi_resolve_pixels` only).
+@group(0) @binding(18) var guide_face: texture_2d<u32>;
 
 // `SURFACE_FLAG_TWO_SIDED` of `frame_surface` (a test holds them equal).
 const GI_SURFACE_TWO_SIDED: u32 = 8u;
@@ -112,6 +115,8 @@ fn probe_view(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
 struct Pixel {
     position: vec3<f32>,
     normal: vec3<f32>,
+    // The drawn face's normal (`on_face`; `normal` until it is asked).
+    face: vec3<f32>,
     remapped: bool,
     lit: bool,
 }
@@ -140,13 +145,22 @@ fn pixel_at(id: vec2<u32>, size: vec2<u32>) -> Pixel {
             px.normal = normalize((unmap * vec4<f32>(px.normal, 0.0)).xyz);
         }
     }
+    px.face = px.normal;
     return px;
+}
+
+// Pixel `id`'s surface `px` with its drawn face. A remapped one keeps its
+// normal: the face is the drawn world's.
+fn on_face(id: vec2<u32>, px: Pixel) -> Pixel {
+    var out = px;
+    if px.lit && !px.remapped { out.face = history_face(textureLoad(guide_face, vec2<i32>(id), 0).r); }
+    return out;
 }
 
 // The probes' irradiance / pi at a pixel, or its debug views'.
 fn probes_at(px: Pixel) -> vec4<f32> {
     let p = px.position - cameras[0].position_near.xyz;
-    var e = gi_irradiance(p, px.normal);
+    var e = gi_irradiance_on(p, px.normal, px.face, true);
     // What the probes cannot hold (a crease, the foot of a wall: every probe
     // around it is inside the geometry or behind it) is the cache's: its cells
     // lie on the surfaces themselves, so no light crosses a wall to reach
@@ -160,7 +174,7 @@ fn probes_at(px: Pixel) -> vec4<f32> {
         else {
             // Hidden from the probes and unknown to the cache: the probes' light
             // without their visibility stands in, not the open sky's ambient.
-            let open = gi_irradiance_with(p, px.normal, false);
+            let open = gi_irradiance_on(p, px.normal, px.face, false);
             if open.w > 0.0 { e = vec4<f32>(mix(open.rgb, e.rgb, e.w), 1.0); }
         }
     }
@@ -181,6 +195,7 @@ fn store_behind(id: vec2<u32>, size: vec2<u32>, px: Pixel) {
     if (flags & GI_SURFACE_TWO_SIDED) == 0u { return; }
     var back = px;
     back.normal = -px.normal;
+    back.face = -px.face;
     var e = vec4<f32>(0.0);
     if px.lit { e = probes_at(back); }
     store(size.x * size.y + id.y * size.x + id.x, e);
@@ -218,7 +233,7 @@ fn gathered_at(id: vec2<u32>, size: vec2<u32>, px: Pixel, block_near: f32) -> ve
         let o1 = textureLoad(gathered1, vec2<i32>(id), 0);
         var prior = vec4<f32>(0.0);
         if denoise_irradiance_samples(o0) < DENOISE_SETTLED_SAMPLES {
-            prior = gi_irradiance(px.position - cameras[0].position_near.xyz, n);
+            prior = gi_irradiance_on(px.position - cameras[0].position_near.xyz, n, px.face, true);
         }
         return vec4<f32>(denoise_irradiance_with_prior(o0, o1, n, prior.rgb * (PI * block_near), prior.a), 1.0);
     }
@@ -237,7 +252,7 @@ fn gi_resolve_pixels(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(gbuf_depth);
     if id.x >= size.x || id.y >= size.y { return; }
     let at = id.y * size.x + id.x;
-    let px = pixel_at(id.xy, size);
+    let px = on_face(id.xy, pixel_at(id.xy, size));
     store_behind(id.xy, size, px);
     if !px.lit {
         out_irradiance[at] = vec2<u32>(0u);
