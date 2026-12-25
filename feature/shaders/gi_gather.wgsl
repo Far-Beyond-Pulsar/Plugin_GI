@@ -1131,7 +1131,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
                 let p = ray.origin + ray.dir * t;
                 let footprint = scene_ray_footprint(ray, t);
                 let ris_light = chosen_direct.light * (sum_w / (f32(k) * chosen_w));
-                shadow = gi_shadow_ray(p + chosen_direct.side * scene_surface_offset(p, footprint), chosen_sample, footprint, scene_ray_space(ray));
+                shadow = gi_shadow_ray(p, chosen_direct.side, chosen_sample, footprint, scene_ray_space(ray));
                 asked = scene_occlusion_ask(chosen_sample.light, scene_hit_origin(hits[i]));
                 light.light = scene_pack_radiance(ris_light);
                 light.lamp = lamp_density(chosen_sample.light, light_sample_dir(chosen_sample), light_sample_distance(chosen_sample), scene_surface_face(surface));
