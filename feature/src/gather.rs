@@ -27,7 +27,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
 use helio_core::graph::ports::{
-    Access, Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture, TextureType,
+    Access, Buffer, Contract, Io, Opt, Port, PortDecl, Texture, TextureType,
 };
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
@@ -1125,7 +1125,6 @@ pub struct GiGatherHitsPass {
     decls: Vec<PortDecl>,
     io: HitsPorts,
     signal: Signal,
-    stream: Stream,
     batch: LightBatch,
     pdf_batch: LightPdfBatch,
     hit_samples: u32,
@@ -1228,7 +1227,6 @@ impl GiGatherHitsPass {
             no_tree: no_tree(device),
             cache: helio_core::gpu_cache::GpuCache::new(),
             signal,
-            stream,
             batch,
             pdf_batch,
             hit_samples: hit_samples.clamp(1, 16),

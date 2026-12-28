@@ -13,8 +13,7 @@ use helio::{
     RendererBuilder, RendererConfig,
 };
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
-use helio_pass_gi::{GiPass, PROBES, PROBE_WORDS};
-use helio_pass_mesh_rays::MeshRayPass;
+use helio_pass_gi::{PROBES, PROBE_WORDS};
 
 mod mesh_scene;
 use mesh_scene::{adapter, read, room, scene_db};

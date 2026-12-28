@@ -22,7 +22,6 @@ use helio_pass_gi::{GiQuality, GiSettings};
 mod mesh_scene;
 use mesh_scene::{
     adapter, furnace, indirect, read, read_texture, room, room_light, scene_db, spawn_box,
-    spawn_glowing_box,
 };
 
 const SIZE: u32 = 64;
@@ -922,7 +921,7 @@ fn leaves_that_move_leave_the_history_and_a_lid_that_shuts_does_not() {
     }) else {
         return;
     };
-    let mut set = |run: &mut Run, shown: &dyn Fn(u32) -> bool| {
+    let set = |run: &mut Run, shown: &dyn Fn(u32) -> bool| {
         for (k, plate) in plates.iter().enumerate() {
             let k = k as u32;
             let at = if shown(k) { there(k) } else { away + there(k) };

@@ -16,7 +16,6 @@ use helio::{
     RendererBuilder, RendererConfig,
 };
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
-use helio_pass_denoise::RadianceDenoisePass;
 use helio_pass_gi::GiSettings;
 
 mod mesh_scene;

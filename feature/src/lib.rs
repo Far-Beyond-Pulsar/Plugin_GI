@@ -39,7 +39,7 @@
 
 use glam::{DVec3, Vec3};
 use helio_core::graph::ports::{
-    Access, Buffer, Contract, Io, Layout, Opt, Port, PortDecl, Ports, Texture, Value,
+    Buffer, Contract, Io, Layout, Opt, Port, PortDecl, Ports, Texture, Value,
 };
 use helio_core::render_environment::ENVIRONMENT;
 use helio_core::{
@@ -892,7 +892,6 @@ pub struct GiResolvePass {
 
 /// What the resolve reads of the pixels' gather.
 struct ResolveGather {
-    filtered: helio_frame_api::denoise::Filtered,
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
     /// `resolve_gather` (gi_resolve.wgsl) and the values last written.
@@ -941,7 +940,6 @@ impl GiResolvePass {
         ];
         pass.decls = io.into_ports();
         pass.gather = Some(ResolveGather {
-            filtered,
             layout,
             pipeline,
             uniform: buffer(
