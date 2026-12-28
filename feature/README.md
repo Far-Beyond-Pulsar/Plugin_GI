@@ -567,14 +567,19 @@ room too bright for a second after each move.) What a texel gets counts what it
 is given back: by what it kept alone, a texel often cut would lower its own
 limit until little but the cut light was left.
 
-What a ray met nearer than the cell is wide lights only a part of the cell, so
-only that part of what is taken is owed (`guide_owed`: how far it is over the cell's
-width), and the rest is lost. The glass posts of a lantern light each other from a
-finger's breadth, with a hundred times what the wall beside them gets. All that was
-taken from them went to whatever faces the same way within the cell, by the gather
-and by the reflections: `lamp_room` had 1.21 of its light without a limit, a
-counter's front 3.6 times its own. Now 1.00 and 1.24 (means of 8 frames, 320x180).
-By the square of the distance the room had 0.95.
+What a ray met nearer than the cell is wide lights only a part of the cell, so the
+cell owes only that part of what is taken (`guide_owed`: how far it is over the
+cell's width). The glass posts of a lantern light each other from a finger's
+breadth, with a hundred times what the wall beside them gets. All that was taken
+from them went to whatever faces the same way within the cell, by the gather and by
+the reflections: in `lamp_room` a counter's end had eight times its light.
+
+The rest is the texel's own. The gather keeps it with the texel's ray
+(`GatherKept::own`) and gives it back as much a frame as the texel gets, for as long
+as a full history: a find by a lamp is a slow rise there. The reflections keep
+nothing of a texel, and lose it. The room's bounced light against the path
+tracer's: 0.97 with no limit, 0.93 so, 0.87 where the gather lost the rest too. Not
+cut at all it was 0.96, with a soft flash beside a lamp (320x180, means of 8 frames).
 
 Three things decide whether that light is seen where it belongs, all three
 found under Bistro's awning, where half of it comes from the sunlit street in

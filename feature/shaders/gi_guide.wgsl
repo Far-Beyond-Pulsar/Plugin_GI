@@ -29,8 +29,8 @@
 // ray's `guide_most`: by what the cosine's would bring) is taken from it and
 // owed to the cell's texels, which have it back as soon as
 // they can carry it, each by what it gets: none is paid twice or is a dot, and
-// what lies in the shade stays there. (What is taken of light from nearer than the
-// cell is wide is owed in part, the rest lost: `guide_owed`.)
+// what lies in the shade stays there. (The cell owes a part of what is taken of
+// light from nearer than it is wide, `guide_owed`; the rest is the texel's own.)
 //
 // What the cells hold and what a frame tells them are two buffers: every texel
 // reads the first and none of it is atomic, or a thousand texels would queue for
