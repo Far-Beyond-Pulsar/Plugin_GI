@@ -28,8 +28,9 @@
 // late frames, so a surface brighter than those round it keeps its light; a
 // ray's `guide_most`: by what the cosine's would bring) is taken from it and
 // owed to the cell's texels, which have it back as soon as
-// they can carry it, each by what it gets: no light is lost or paid twice, none
-// is a dot, and what lies in the shade stays there.
+// they can carry it, each by what it gets: none is paid twice or is a dot, and
+// what lies in the shade stays there. (What is taken of light from nearer than the
+// cell is wide is owed in part, the rest lost: `guide_owed`.)
 //
 // What the cells hold and what a frame tells them are two buffers: every texel
 // reads the first and none of it is atomic, or a thousand texels would queue for
@@ -156,6 +157,8 @@ struct GuideCell {
 struct GuideAt {
     key: u32,
     middle: vec3<f32>,
+    // The cell's width.
+    size: f32,
     board: u32,
     board_middle: vec3<f32>,
 }
@@ -189,6 +192,7 @@ fn guide_cell_at(x: vec3<f32>, n: vec3<f32>, d: f32, texel: f32, space: u32, see
     return GuideAt(
         guide_key(q, level, kind),
         middle,
+        size,
         guide_key(on, level + GUIDE_BOARD, kind + GUIDE_IS_BOARD),
         (vec3<f32>(on) + 0.5) * wide,
     );
@@ -325,6 +329,15 @@ fn guide_most(part: f32, gets: f32) -> f32 {
 // `guide_tell_over`): `brings`, its luminance, `most` its limit.
 fn guide_keeps(most: f32, brings: f32) -> f32 {
     return select(1.0, most / brings, brings > most);
+}
+
+// The part of what is taken from a ray that is owed to the texels of its cell,
+// `at`, where what it met is `far` away: what is near lights as wide a part of
+// the cell as it is far. The glass posts of a lantern light each other from a
+// finger's breadth, with a hundred times what is round them gets, and a wall
+// beside them had it all.
+fn guide_owed(at: GuideAt, far: f32) -> f32 {
+    return min(far / at.size, 1.0);
 }
 
 // The part a texel that gets `gets` has back of what was taken from the cell's.

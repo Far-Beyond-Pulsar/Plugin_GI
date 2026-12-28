@@ -1571,7 +1571,9 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
             let brings = ray_brings(row, went.density, n);
             let y = luminance(brings);
             let keeps = guide_keeps(most, y);
-            guide_tell(cell, counter, own.at, went.place, g.part, own.own, y, brings * (1.0 - keeps), share, k == 0u, gets, row, vec2<f32>(choice(i, 80u + 2u * k), choice(i, 81u + 2u * k)), gather.info.y);
+            let t = met(row).t;
+            let owed = select(1.0, guide_owed(own.at, t), t > 0.0);
+            guide_tell(cell, counter, own.at, went.place, g.part, own.own, y, brings * (owed * (1.0 - keeps)), share, k == 0u, gets, row, vec2<f32>(choice(i, 80u + 2u * k), choice(i, 81u + 2u * k)), gather.info.y);
             input = denoise_irradiance_add(input, share * (keeps * brings + given), dir);
             got += share * keeps * y;
         }
@@ -1585,7 +1587,8 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
             let dir = scene_unpack_unit(lamps.lamps_dir);
             let y = luminance(brings);
             let keeps = guide_keeps(GUIDE_MOST * gets, y);
-            guide_tell_beside(cell, counter, y, brings * (1.0 - keeps), choice(i, 78u));
+            let owed = guide_owed(own.at, distance(at.xyz, met(lamps.lamps_from).point));
+            guide_tell_beside(cell, counter, y, brings * (owed * (1.0 - keeps)), choice(i, 78u));
             input = denoise_irradiance_add(input, keeps * brings, dir);
             got += keeps * y;
         }

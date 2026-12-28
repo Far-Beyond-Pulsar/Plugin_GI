@@ -816,18 +816,18 @@ fn reflect_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let sent = kept[texel].sent;
     if path.distance >= 0.0 && sent != REFLECT_NONE {
         let p = vec2<i32>(denoise_traced_pixel(id.xy, reflect_frame.info.y, reflect_frame.info.x, reflect_frame.size.xy));
-        rgb = reflect_limited(texel, p, sent, rgb);
+        rgb = reflect_limited(texel, p, sent, path.distance, rgb);
     }
     textureStore(signal0, id.xy, vec4<f32>(min(rgb, vec3<f32>(65000.0)), path.distance));
     textureStore(signal1, id.xy, vec4<f32>(scene_unpack_unit(path.direction), 0.0));
 }
 
-// What texel `i` keeps of the light `brings` its ray, `sent`, found, with what
+// What texel `i` keeps of the light `brings` its ray, `sent`, found `far` away, with what
 // it has back of what others lost (`gi_guide`), and the ray told to its cell. Its
 // limit and its part go by what its cell gets, not by its own late frames as the
 // gather's do: a lobe that meets the glass round a lamp (a million times the
 // room's light) let more of it through each time, and stayed a white disc.
-fn reflect_limited(i: u32, p: vec2<i32>, sent: u32, brings: vec3<f32>) -> vec3<f32> {
+fn reflect_limited(i: u32, p: vec2<i32>, sent: u32, far: f32, brings: vec3<f32>) -> vec3<f32> {
     let r = receiver(p);
     let at = texel_cell(i, r.x, r.n);
     let known = sent & 0x3fffu;
@@ -844,7 +844,7 @@ fn reflect_limited(i: u32, p: vec2<i32>, sent: u32, brings: vec3<f32>) -> vec3<f
     let gets = max(mean.even, 0.0);
     let y = light_luminance(brings);
     let keeps = guide_keeps(guide_most(part, gets), y);
-    guide_tell(cell, counter, at, (sent >> 14u) & 0xfu, part, guide_learned(sent_by), y, brings * (1.0 - keeps), 1.0, true, gets, i, vec2<f32>(choice(i, 2u), choice(i, 3u)), reflect_frame.info.y);
+    guide_tell(cell, counter, at, (sent >> 14u) & 0xfu, part, guide_learned(sent_by), y, brings * (guide_owed(at, far) * (1.0 - keeps)), 1.0, true, gets, i, vec2<f32>(choice(i, 2u), choice(i, 3u)), reflect_frame.info.y);
     return keeps * brings + guide_given(mean, gets);
 }
 

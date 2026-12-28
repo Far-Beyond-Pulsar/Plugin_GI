@@ -567,6 +567,15 @@ room too bright for a second after each move.) What a texel gets counts what it
 is given back: by what it kept alone, a texel often cut would lower its own
 limit until little but the cut light was left.
 
+What a ray met nearer than the cell is wide lights only a part of the cell, so
+only that part of what is taken is owed (`guide_owed`: how far it is over the cell's
+width), and the rest is lost. The glass posts of a lantern light each other from a
+finger's breadth, with a hundred times what the wall beside them gets. All that was
+taken from them went to whatever faces the same way within the cell, by the gather
+and by the reflections: `lamp_room` had 1.21 of its light without a limit, a
+counter's front 3.6 times its own. Now 1.00 and 1.24 (means of 8 frames, 320x180).
+By the square of the distance the room had 0.95.
+
 Three things decide whether that light is seen where it belongs, all three
 found under Bistro's awning, where half of it comes from the sunlit street in
 one ray of twenty:
