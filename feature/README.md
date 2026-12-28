@@ -516,7 +516,14 @@ the cell, this one's ray has already left by the board's.
 The first finds of a place come before any cone. What one sample of a texel (a
 ray, or what the lamps' rays bring it) brings over 4 times what the texel gets
 is taken from it (`guide_keeps`): at the end of a history of 32 frames an
-eighth of its light, which no eye finds on a wall. What it gets (`guide_gets`)
+eighth of its light, which no eye finds on a wall. A ray is held to it by what
+it would bring if the cosine alone sent the rays (`guide_most`), the measure by
+which a place is learned: what is cut is what the guide goes on to learn. By
+what the ray counts, up to 3 times that, a wall filling a sixth of a floor's view
+was cut with every ray and never learned, and its colour went to all the floor
+round it: before a red and a green wall in the sun the floor had 0.69 and 0.58 of
+their light; now 1.0 and 0.83 (`gi_bounce_takes_each_material_s_colour`, 320x180,
+against no limit). What it gets (`guide_gets`)
 is the mean of its own late frames, the cell's mean counting for 8 more, so a
 wall in the sun beside a dark room raises its own limit in a few frames and
 keeps its light, and one in the shade has a low one.
@@ -576,7 +583,7 @@ atomics) are two buffers. Every texel looks its cell up in the first, plain:
 an atomic read costs 2.4 times a plain one on Vulkan and 3.5 times on DirectX 12
 (reads scattered over 4 MiB, on an RTX Spark laptop).
 
-Memory: 408 bytes a cell, 816 KiB, whatever the scene. A frame: up to 8 cones
+Memory: 416 bytes a cell, 3.3 MiB, whatever the scene. A frame: up to 8 cones
 a density (a texel's ray, and each lamps' hit it weighs), the atomics of what
 a ray tells its cell, and three passes over the 8192 cells. Checked against the
 integral for the sun through a hole 10 cm wide: `tests/pixel_gather.rs`.

@@ -25,8 +25,9 @@
 //
 // The first finds of a place are still many times too bright. What one sample
 // brings over GUIDE_MOST times what its texel gets (`guide_gets`: by its own
-// late frames, so a surface brighter than those round it keeps its light) is
-// taken from it and owed to the cell's texels, which have it back as soon as
+// late frames, so a surface brighter than those round it keeps its light; a
+// ray's `guide_most`: by what the cosine's would bring) is taken from it and
+// owed to the cell's texels, which have it back as soon as
 // they can carry it, each by what it gets: no light is lost or paid twice, none
 // is a dot, and what lies in the shade stays there.
 //
@@ -87,7 +88,8 @@ const GUIDE_UNIT: f32 = 1024.0;
 // The parts of a ray a board counts in.
 const GUIDE_BOARD_RAY: f32 = 256.0;
 // The most one sample brings, over what its texel gets in the mean: at the end
-// of a full history (GUIDE_FRAMES) an eighth of its light.
+// of a full history (GUIDE_FRAMES) an eighth of its light. GUIDE_BRIGHT's, for a
+// ray by the same measure (`guide_most`): what is cut is what the guide learns.
 const GUIDE_MOST: f32 = 4.0;
 // The frames the cell's mean counts for beside a texel's own.
 const GUIDE_OWN: f32 = 8.0;
@@ -321,8 +323,18 @@ fn guide_gets(g: Guide, level: f32, frames: f32) -> f32 {
     return mix(g.even, level, frames / (frames + GUIDE_OWN));
 }
 
+// The most a ray sent by `g` brings a texel that gets `gets`. The guide leaves
+// the cosine 1 - `part` of the rays, so each counts 1 / (1 - `part`) times what
+// it would alone (3 at most): the limit is on what it would. By what it counts,
+// a wall that fills a sixth of a floor's view, which no cone holds whole, is over
+// it with every ray, and too well found to be learned as a place: its colour went
+// to all the floor round it.
+fn guide_most(g: Guide, gets: f32) -> f32 {
+    return GUIDE_MOST * gets / (1.0 - g.part);
+}
+
 // The share of a sample's light it keeps (the rest is counted:
-// `guide_tell_over`): `brings`, its luminance, `most` its texel's limit.
+// `guide_tell_over`): `brings`, its luminance, `most` its limit.
 fn guide_keeps(most: f32, brings: f32) -> f32 {
     return select(1.0, most / brings, brings > most);
 }

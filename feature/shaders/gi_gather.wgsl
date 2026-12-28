@@ -1496,7 +1496,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
             frames = previous[before].frames * saturate(texels[before].y);
         }
         let gets = guide_gets(own.guide, was, frames);
-        let most = GUIDE_MOST * gets;
+        let most = guide_most(own.guide, gets);
         let given = guide_given(own.guide, gets);
         var got = luminance(given);
         for (var k = 0u; k <= more; k++) {
@@ -1518,7 +1518,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
             let brings = scene_unpack_radiance(lamps.lamps) * through;
             let dir = scene_unpack_unit(lamps.lamps_dir);
             let y = luminance(brings);
-            let keeps = guide_keeps(most, y);
+            let keeps = guide_keeps(GUIDE_MOST * gets, y);
             guide_tell_beside(cell, counter, y, brings * (1.0 - keeps), choice(i, 78u));
             input = denoise_irradiance_add(input, keeps * brings, dir);
             got += keeps * y;
