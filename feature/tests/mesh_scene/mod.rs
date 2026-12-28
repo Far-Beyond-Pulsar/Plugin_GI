@@ -52,7 +52,10 @@ pub fn spawn_box(
 pub fn place(world: &mut pulsar_scenedb::World, object: pulsar_scenedb::Entity, centre: Vec3) {
     let row = *world.get::<StaticObjectComponent>(object).unwrap();
     let bounds = [centre.x, centre.y, centre.z, row.bounds[3]];
-    world.insert(object, row.with_transform(Mat4::from_translation(centre), bounds));
+    world.insert(
+        object,
+        row.with_transform(Mat4::from_translation(centre), bounds),
+    );
 }
 
 /// [`spawn_box`] glowing with radiance `glow` (white) from every face.
