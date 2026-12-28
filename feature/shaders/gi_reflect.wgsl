@@ -172,11 +172,6 @@ struct ReflectPath {
 // (`gi_guide`), and what this frame's rays tell of it.
 @group(0) @binding(47) var<storage, read_write> guide: array<GuideCell>;
 @group(0) @binding(48) var<storage, read_write> guide_told: array<GuideTold>;
-// What each texel got of late (a luminance) and the frames that is the mean of:
-// the last frame's (none in the view's first) and this one's.
-@group(0) @binding(49) var<storage, read> levels_before: array<vec2<f32>>;
-@group(0) @binding(50) var<storage, read_write> levels: array<vec2<f32>>;
-@group(0) @binding(51) var history_pixels: texture_2d<f32>;
 
 // The share of the screen, from its border, over which a hit goes from its
 // own lighting to the screen's colour, so nothing switches at the edge.
@@ -356,14 +351,10 @@ fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
         let lobe = lobe_of(surface_data(vec3<f32>(1.0), r.n, r.roughness, 0.0, vec3<f32>(0.0)), v);
         let u = texel_sample(i, frame, 7u);
         var along = lobe_draw(lobe, u);
-        var reach = GI_RAY_REACH;
         if lobe_is_wide(lobe) {
             let g = texel_lobe(i, r.x, r.n, lobe).guide;
             let guided = guide_draw(g, choice(i, 1u), u);
-            if guided.w > 0.0 {
-                along = guided.xyz;
-                reach = GUIDE_RAY_REACH;
-            }
+            if guided.w > 0.0 { along = guided.xyz; }
             // It counts by the density of the whole mixture, whichever drew it.
             // (The mirror's direction stands for one of no density.)
             let alone = lobe_density(lobe, along);
@@ -373,7 +364,6 @@ fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
             if guided.w > 0.0 && dot(along, face) <= 0.0 { counts = 0.0; }
         }
         ray = reflect_ray(r.x, face, lobe, along, f32(side) * pixel, 0.0, reflect_frame.info.w);
-        ray.t_max = reach;
     }
     // The workgroup's rays in one block of the stream: neighbours' together.
     var slot = 0u;
@@ -551,7 +541,7 @@ fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegm
     }
     // The rest of the way: the hit lit here.
     let own = 1.0 - seen.a;
-    let lit = gi_hit_light(at, ray.dir, footprint, surfaces[i], space, false, true, !guide_sent(ray), true, true);
+    let lit = gi_hit_light(at, ray.dir, footprint, surfaces[i], space, false, true, true, true, true);
     out.light = lit.reflected + lit.emitted;
     let face = scene_surface_face(surfaces[i]);
     let v = -ray.dir;
@@ -794,7 +784,6 @@ fn reflect_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
             node = oh.links.w;
         }
     }
-    levels[texel] = vec2<f32>(0.0);
     let p = vec2<i32>(denoise_traced_pixel(id.xy, reflect_frame.info.y, reflect_frame.info.x, reflect_frame.size.xy));
     let r = receiver(p);
     if path.distance >= 0.0 && r.valid {
@@ -805,24 +794,12 @@ fn reflect_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(signal1, id.xy, vec4<f32>(scene_unpack_unit(path.direction), 0.0));
 }
 
-// What the texel that saw pixel `p`'s surface last frame got of late, and the
-// frames that is the mean of.
-fn level_before(p: vec2<i32>) -> vec2<f32> {
-    let taps = history_taps(history_pixel(textureLoad(history_pixels, p, 0), vec2<u32>(p)));
-    var best = 0u;
-    for (var k = 1u; k < 4u; k++) {
-        if taps.weights[k] > taps.weights[best] { best = k; }
-    }
-    if taps.weights[best] <= 0.0 { return vec2<f32>(0.0); }
-    let q = clamp(history_tap(taps, best), vec2<i32>(0), vec2<i32>(reflect_frame.size.xy) - 1);
-    let was = min(vec2<u32>(q) / reflect_frame.info.x, reflect_frame.size.zw - 1u);
-    return levels_before[was.y * reflect_frame.size.z + was.x];
-}
-
-// What texel `i` keeps of the light `found` its ray along `dir` found, with what
-// it has back of what others lost (`gi_guide`: as the pixels' gather does), and
-// the ray told to its cell.
-fn reflect_limited(i: u32, p: vec2<i32>, r: Receiver, lobe: Lobe, dir: vec3<f32>, found: vec3<f32>) -> vec3<f32> {
+// What texel `i` keeps of the light `brings` its ray along `dir` found, with what
+// it has back of what others lost (`gi_guide`), and the ray told to its cell. Its
+// limit and its part go by what its cell gets, not by its own late frames as the
+// gather's do: a lobe that meets the glass round a lamp (a million times the
+// room's light) let more of it through each time, and stayed a white disc.
+fn reflect_limited(i: u32, p: vec2<i32>, r: Receiver, lobe: Lobe, dir: vec3<f32>, brings: vec3<f32>) -> vec3<f32> {
     let own = texel_lobe(i, r.x, r.n, lobe);
     var g = own.guide;
     // (A place new to the guide goes by the pixel's indirect light.)
@@ -832,17 +809,12 @@ fn reflect_limited(i: u32, p: vec2<i32>, r: Receiver, lobe: Lobe, dir: vec3<f32>
     if cell == GUIDE_NONE { cell = guide_claim(own.at.key); }
     var counter = cell;
     if cell == GUIDE_NONE || guide[cell].unit <= 0.0 { counter = guide_counter(cell, guide_find(own.at.board)); }
-    let was = level_before(p);
-    let gets = guide_gets(g, was.x, was.y);
+    let gets = max(g.even, 0.0);
     let given = guide_given(g, gets);
-    let brings = found * guide_worth(g, gets, light_luminance(found));
     let y = light_luminance(brings);
     let keeps = guide_keeps(guide_most(g, gets), y);
     guide_tell(cell, counter, own.at, g, guide_learned(own.cell), dir, y, brings * (1.0 - keeps), 1.0, true, gets, i, vec2<f32>(choice(i, 2u), choice(i, 3u)), reflect_frame.info.y);
-    let got = keeps * brings + given;
-    let frames = min(was.y + 1.0, GUIDE_FRAMES);
-    levels[i] = vec2<f32>(was.x + (light_luminance(got) - was.x) / frames, frames);
-    return got;
+    return keeps * brings + given;
 }
 
 // Where texel `row`'s own ray ended, and how far that is (the sky: far off).

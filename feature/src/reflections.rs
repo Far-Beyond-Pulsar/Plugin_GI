@@ -29,9 +29,9 @@
 //! surfaces rougher than the
 //! traced limit cost no ray, and a path goes on only from a hit smooth enough
 //! to trace. The rougher lobes' guide (`gi_guide.wgsl`) adds three passes over
-//! its cells, whatever the view. Memory a traced pixel: 32 bytes of path, 16 of
-//! what it got of late, a stream a bounce (80 bytes) and 4 bytes a bounce of its
-//! rows' texels; the guide's cells and what a frame tells them, 3.3 MiB.
+//! its cells, whatever the view. Memory a traced pixel: 32 bytes of path, a
+//! stream a bounce (80 bytes) and 4 bytes a bounce of its rows' texels; the
+//! guide's cells and what a frame tells them, 3.3 MiB.
 
 use std::sync::Arc;
 
@@ -1243,7 +1243,6 @@ impl RenderPass for GiReflectShadowPass {
 #[derive(Clone, Copy)]
 struct ReflectResolvePorts {
     gbuffer: GBufferIn,
-    pixels: Port<Texture>,
     /// The pixels' indirect diffuse, which stands for what a place new to the
     /// guide gets.
     diffuse: Opt<Buffer>,
@@ -1256,15 +1255,6 @@ struct ReflectResolvePorts {
     signal: [Port<Texture>; 2],
 }
 
-/// What each texel of view `id` got of late (`levels`), this frame's `latest`
-/// and the last one's the other.
-struct Levels {
-    id: u32,
-    size: [u32; 2],
-    kept: [wgpu::Buffer; 2],
-    latest: usize,
-}
-
 /// Resolves reflection hits (`paths` + shadowed direct light) into the
 /// denoiser's signal textures (`reflect_resolve`), and what their rays teach the
 /// reflections' guide (`reflect_guide`).
@@ -1275,9 +1265,6 @@ pub struct GiReflectResolvePass {
     shadow_word: AnswerWord,
     answer_buffer: wgpu::Buffer,
     outputs: Option<([wgpu::Texture; 2], [wgpu::TextureView; 2], [u32; 2])>,
-    levels: Option<Levels>,
-    /// The view this frame renders.
-    view: u32,
     /// What the frame's texels tell the guide's cells (`GuideTold`).
     told: wgpu::Buffer,
     /// Stands in for the frame's indirect diffuse where nothing publishes it.
@@ -1314,9 +1301,6 @@ impl GiReflectResolvePass {
             storage(43, true),
             storage(47, false),
             storage(48, false),
-            storage(49, true),
-            storage(50, false),
-            texture(51),
         ]);
         let layout = layout(device, "GI reflect resolve", &entries);
         let module = module(device);
@@ -1325,7 +1309,6 @@ impl GiReflectResolvePass {
         let mut io = Io::default();
         let ports = ReflectResolvePorts {
             gbuffer: GBufferIn::declare(&mut io),
-            pixels: io.read("history_pixels", history::PIXELS),
             diffuse: io.maybe("indirect_diffuse", INDIRECT_DIFFUSE),
             guide: io.modify("gi_reflect_guide", REFLECT_GUIDE, Access::StorageReadWrite),
             frame: io.optional("gi_reflect_frame", REFLECT_FRAME),
@@ -1341,8 +1324,6 @@ impl GiReflectResolvePass {
             shadow_word,
             answer_buffer,
             outputs: None,
-            levels: None,
-            view: 0,
             told: buffer(
                 device,
                 "GI reflect guide told",
@@ -1379,11 +1360,6 @@ impl RenderPass for GiReflectResolvePass {
         &self.decls
     }
 
-    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        self.view = ctx.camera_data.jitter_frame[3].to_bits();
-        Ok(())
-    }
-
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.shadow_word.write(ctx.queue);
         let (
@@ -1402,7 +1378,6 @@ impl RenderPass for GiReflectResolvePass {
             written(ctx, self.io.shadow_hits),
         ) else {
             self.outputs = None;
-            self.levels = None;
             return Ok(());
         };
         let traced = self
@@ -1435,26 +1410,7 @@ impl RenderPass for GiReflectResolvePass {
         let Some((_, [signal0, signal1], _)) = &self.outputs else {
             return Ok(());
         };
-        match &mut self.levels {
-            Some(levels) if levels.id == self.view && levels.size == traced => levels.latest ^= 1,
-            held => {
-                let make = |label| {
-                    let bytes = u64::from(traced[0]) * u64::from(traced[1]) * 8;
-                    buffer(ctx.device, label, bytes, wgpu::BufferUsages::STORAGE)
-                };
-                *held = Some(Levels {
-                    id: self.view,
-                    size: traced,
-                    kept: [make("GI reflect levels 0"), make("GI reflect levels 1")],
-                    latest: 0,
-                });
-            }
-        }
-        let Some(levels) = &self.levels else {
-            return Ok(());
-        };
         let g = gbuffer_views(ctx, &self.io.gbuffer);
-        let pixels = ctx.view(self.io.pixels);
         let diffuse = ctx.try_buffer(self.io.diffuse);
         let mut entries = surface_bindings(&frame, ctx.camera, &g).to_vec();
         entries.extend([
@@ -1468,9 +1424,6 @@ impl RenderPass for GiReflectResolvePass {
             entry(43, diffuse.as_ref().unwrap_or(&self.no_diffuse)),
             entry(47, &guide),
             entry(48, &self.told),
-            entry(49, &levels.kept[levels.latest ^ 1]),
-            entry(50, &levels.kept[levels.latest]),
-            view_entry(51, &pixels),
         ]);
         self.cache.end_frame();
         let group = self.cache.bind_group(

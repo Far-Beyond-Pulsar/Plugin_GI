@@ -31,12 +31,6 @@
 // they can carry it, each by what it gets: no light is lost or paid twice, none
 // is a dot, and what lies in the shade stays there.
 //
-// Some finds are past learning: beside a lamp's own shape a surface is lit a
-// million times as bright as the room, over a millimetre. One such ray in all
-// of a room's, paid back in full, makes its whole neighbourhood white. So a ray
-// counts for no more than an eighth of what all its board's brought of late
-// (`guide_worth`): what is not found again and again is chance.
-//
 // What the cells hold and what a frame tells them are two buffers: every texel
 // reads the first and none of it is atomic, or a thousand texels would queue for
 // one word (DirectX has no atomic load; naga writes one as an exchange).
@@ -154,9 +148,6 @@ struct GuideCell {
     even: f32,
     by_own: array<f32, 3>,
     alike: array<f32, 3>,
-    // The light of all the rays the cell and its board are the means of
-    // (`guide_worth`).
-    all: f32,
     places: array<GuidePlace, GUIDE_PLACES>,
 }
 
@@ -225,7 +216,6 @@ struct Guide {
     even: f32,
     by_own: vec3<f32>,
     alike: vec3<f32>,
-    all: f32,
 }
 
 fn guide_rest(cell: u32) -> vec3<f32> {
@@ -260,7 +250,6 @@ fn guide_of(cell: u32, middle: vec3<f32>, x: vec3<f32>, n: vec3<f32>) -> Guide {
     if guide[cell].frames > 0u { g.even = guide[cell].even; }
     g.by_own = vec3<f32>(guide[cell].by_own[0], guide[cell].by_own[1], guide[cell].by_own[2]);
     g.alike = vec3<f32>(guide[cell].alike[0], guide[cell].alike[1], guide[cell].alike[2]);
-    g.all = guide[cell].all;
     for (var k = 0u; k < GUIDE_PLACES; k++) {
         let share = guide[cell].places[k].share;
         if share <= 0.0 { continue; }
@@ -321,16 +310,6 @@ fn guide_most(g: Guide, gets: f32) -> f32 {
     return GUIDE_MOST * gets / (1.0 - g.part);
 }
 
-// The share of a sample's light that is taken for light at all: `brings`, its
-// luminance, `gets` its texel's (`guide_gets`). One sample is no more of all that
-// its part of the scene had of late than of its own texel's
-// (GUIDE_MOST / GUIDE_FRAMES), and what a texel keeps is never cut. (No light seen
-// yet: any is.)
-fn guide_worth(g: Guide, gets: f32, brings: f32) -> f32 {
-    let most = max(g.all * GUIDE_MOST / GUIDE_FRAMES, guide_most(g, gets));
-    return select(1.0, most / brings, brings > most && most > 0.0);
-}
-
 // The share of a sample's light it keeps (the rest is counted:
 // `guide_tell_over`): `brings`, its luminance, `most` its limit.
 fn guide_keeps(most: f32, brings: f32) -> f32 {
@@ -359,19 +338,6 @@ fn guide_density(g: Guide, alone: f32, dir: vec3<f32>) -> f32 {
 // The density of a ray sent into `cone`.
 fn guide_cone_density(cone: vec4<f32>) -> f32 {
     return 1.0 / (2.0 * PI * cone.w);
-}
-
-// The reach of a ray the guide sent to a place: that of the others
-// (GI_RAY_REACH), but told from theirs where it meets something. The radiance
-// cache measures a cell's direct light at the hits that mark it, which stand
-// for all of the cell where they fall as they may. These fall on its brightest
-// spot: a whole cell beside a lamp had the light of the millimetre at its glass,
-// and what it brought sent the next rays there. They read the cache and mark
-// none of it.
-const GUIDE_RAY_REACH: f32 = 0.5 * GI_RAY_REACH;
-
-fn guide_sent(ray: SceneRay) -> bool {
-    return ray.t_max == GUIDE_RAY_REACH;
 }
 
 // The place of `g` that `pick` (in [0, 1)) sends a ray to, `u` its place in
