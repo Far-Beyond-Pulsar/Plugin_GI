@@ -356,10 +356,14 @@ fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
         let lobe = lobe_of(surface_data(vec3<f32>(1.0), r.n, r.roughness, 0.0, vec3<f32>(0.0)), v);
         let u = texel_sample(i, frame, 7u);
         var along = lobe_draw(lobe, u);
+        var reach = GI_RAY_REACH;
         if lobe_is_wide(lobe) {
             let g = texel_lobe(i, r.x, r.n, lobe).guide;
             let guided = guide_draw(g, choice(i, 1u), u);
-            if guided.w > 0.0 { along = guided.xyz; }
+            if guided.w > 0.0 {
+                along = guided.xyz;
+                reach = GUIDE_RAY_REACH;
+            }
             // It counts by the density of the whole mixture, whichever drew it.
             // (The mirror's direction stands for one of no density.)
             let alone = lobe_density(lobe, along);
@@ -369,6 +373,7 @@ fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
             if guided.w > 0.0 && dot(along, face) <= 0.0 { counts = 0.0; }
         }
         ray = reflect_ray(r.x, face, lobe, along, f32(side) * pixel, 0.0, reflect_frame.info.w);
+        ray.t_max = reach;
     }
     // The workgroup's rays in one block of the stream: neighbours' together.
     var slot = 0u;
@@ -546,7 +551,7 @@ fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegm
     }
     // The rest of the way: the hit lit here.
     let own = 1.0 - seen.a;
-    let lit = gi_hit_light(at, ray.dir, footprint, surfaces[i], space, false, true, true, true, true);
+    let lit = gi_hit_light(at, ray.dir, footprint, surfaces[i], space, false, true, !guide_sent(ray), true, true);
     out.light = lit.reflected + lit.emitted;
     let face = scene_surface_face(surfaces[i]);
     let v = -ray.dir;
@@ -814,10 +819,10 @@ fn level_before(p: vec2<i32>) -> vec2<f32> {
     return levels_before[was.y * reflect_frame.size.z + was.x];
 }
 
-// What texel `i` keeps of the light `brings` its ray along `dir` found, with what
+// What texel `i` keeps of the light `found` its ray along `dir` found, with what
 // it has back of what others lost (`gi_guide`: as the pixels' gather does), and
 // the ray told to its cell.
-fn reflect_limited(i: u32, p: vec2<i32>, r: Receiver, lobe: Lobe, dir: vec3<f32>, brings: vec3<f32>) -> vec3<f32> {
+fn reflect_limited(i: u32, p: vec2<i32>, r: Receiver, lobe: Lobe, dir: vec3<f32>, found: vec3<f32>) -> vec3<f32> {
     let own = texel_lobe(i, r.x, r.n, lobe);
     var g = own.guide;
     // (A place new to the guide goes by the pixel's indirect light.)
@@ -830,6 +835,7 @@ fn reflect_limited(i: u32, p: vec2<i32>, r: Receiver, lobe: Lobe, dir: vec3<f32>
     let was = level_before(p);
     let gets = guide_gets(g, was.x, was.y);
     let given = guide_given(g, gets);
+    let brings = found * guide_worth(g, gets, light_luminance(found));
     let y = light_luminance(brings);
     let keeps = guide_keeps(guide_most(g, gets), y);
     guide_tell(cell, counter, own.at, g, guide_learned(own.cell), dir, y, brings * (1.0 - keeps), 1.0, true, gets, i, vec2<f32>(choice(i, 2u), choice(i, 3u)), reflect_frame.info.y);

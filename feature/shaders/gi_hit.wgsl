@@ -19,6 +19,10 @@ fn gi_sky_radiance(from_camera: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
     return sky_radiance_eval(from_camera, d);
 }
 
+// The least updates a part of a cell's light is the mean of once it has them
+// (`cache::HISTORY_MIN`).
+const CACHE_LEAST: u32 = 16u;
+
 // A side of a hit as the cache holds it (`gi_hit_cell`): its irradiance / pi
 // from the lights (`direct`) and from everything else (`indirect`); `found`
 // where the cache has light for the hit. Elsewhere the hit is lit on the
@@ -50,9 +54,11 @@ struct GiHitCell {
     // The read went to a cell finer than the surface's level (past an
     // occluder the surface's cell met, a surface turned away from it).
     finer: bool,
-    // The ray's footprint is finer than the cache cell that answered it,
-    // so direct light must be sampled at the hit rather than taken from
-    // the coarser cell.
+    // The hit's direct light is a light sample's there, not the cell's: the
+    // ray's footprint is finer than the cell that answered it, or the cell's
+    // is the mean of fewer than CACHE_LEAST updates. Each is taken at one
+    // point: beside a lamp one of the first stood for the whole cell, a
+    // thousand times too bright for every ray that met it.
     fine: bool,
     // The read's mark claimed a new cell.
     claimed: bool,
@@ -77,7 +83,7 @@ fn gi_hit_cell(at: vec3<f32>, side: vec3<f32>, n: vec3<f32>, space: u32, footpri
     if mark { c = radiance_cache_read_mark(p, side, space, footprint, leaf); } else { c = radiance_cache_read(p, side, space, footprint, leaf); }
     if filtered { c = radiance_cache_filtered(p, side, space, leaf, c); }
     let finer = radiance_cache_present() && c.level < radiance_cache_read_level(p, footprint, leaf);
-    let fine = c.found && radiance_cache_footprint_level(footprint) < i32(c.level);
+    let fine = c.found && (radiance_cache_footprint_level(footprint) < i32(c.level) || c.history.x < CACHE_LEAST);
     if c.found { return GiHitCell(c.direct / PI, c.indirect / PI, true, false, RADIANCE_CACHE_MISS_NONE, finer, fine, false); }
     if c.miss == RADIANCE_CACHE_MISS_UNEXPLORED { return GiHitCell(vec3<f32>(0.0), c.indirect / PI, false, false, c.miss, finer, false, false); }
     if radiance_cache_miss_stays(c.miss) { return GiHitCell(vec3<f32>(0.0), vec3<f32>(0.0), false, false, c.miss, finer, false, false); }

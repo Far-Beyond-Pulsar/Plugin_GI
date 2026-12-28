@@ -182,9 +182,6 @@ fn gather_no_light() -> GatherHitLight {
 const GATHER_NO_HIT: f32 = 65504.0;
 // What stands for the sky's (`cache_light`'s y): it starts no part again.
 const SKY_UPDATES: f32 = 1.0;
-// The least updates a part of a cell's light is the mean of once it has them
-// (`cache::HISTORY_MIN`).
-const CACHE_LEAST: u32 = 16u;
 const CACHE_PARTS: u32 = 32u;
 // The horizon search: slices across the pixel (two sides each).
 const NEAR_SLICES: u32 = 4u;
@@ -822,6 +819,7 @@ fn texel_ray(i: u32, p: vec2<i32>, frame: u32) -> TexelRay {
     let guided = guide_draw(own.guide, frame_unit(frame_hash(i ^ frame_hash(frame ^ 0xd1b54a35u))), u);
     let dir = select(cosine_about(n, u), guided.xyz, guided.w > 0.0);
     var ray = leaving(at.xyz, n, block_width(at.xyz), dir);
+    if guided.w > 0.0 { ray.t_max = GUIDE_RAY_REACH; }
     if dot(face_at(p), dir) <= 0.0 { ray.t_max = GATHER_LOST; }
     return TexelRay(ray, SCENE_ORIGIN_SURFACE, at.xyz, n);
 }
@@ -1101,7 +1099,7 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
             let surface = surfaces[i];
             let footprint = scene_ray_footprint(ray, m.t);
             let space = scene_ray_space(ray);
-            let lit = gi_hit_light(m.point - eye, ray.dir, footprint, surface, space, true, false, true, false, false);
+            let lit = gi_hit_light(m.point - eye, ray.dir, footprint, surface, space, true, false, !guide_sent(ray), false, false);
             atomicAdd(&w_states[lit.miss], 1u);
             if lit.finer { atomicAdd(&w_states[GI_HIT_FINER], 1u); }
             if lit.claimed { atomicAdd(&w_states[select(GI_HIT_CLAIMED, GI_HIT_CLAIMED_FINER, lit.finer)], 1u); }
@@ -1557,7 +1555,8 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         for (var k = 0u; k <= more; k++) {
             let row = select(gather.more.x + u32(t.x) + k - 1u, i, k == 0u);
             let dir = rays_in[row].dir;
-            let brings = ray_brings(row, own.guide, n);
+            let found = ray_brings(row, own.guide, n);
+            let brings = found * guide_worth(own.guide, gets, luminance(found));
             let y = luminance(brings);
             let keeps = guide_keeps(most, y);
             guide_tell(cell, counter, own.at, own.guide, own.own, dir, y, brings * (1.0 - keeps), share, k == 0u, gets, row, vec2<f32>(choice(i, 80u + 2u * k), choice(i, 81u + 2u * k)), gather.info.y);
@@ -1570,7 +1569,8 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
             var through = scene_occlusion_through(shadow_answers[lamps.lamps_row]);
             let lit = hit_light[lamps.lamps_from].lamps_row;
             if lit != GATHER_NONE { through *= scene_occlusion_through(shadow_answers[lit]); }
-            let brings = scene_unpack_radiance(lamps.lamps) * through;
+            let found = scene_unpack_radiance(lamps.lamps) * through;
+            let brings = found * guide_worth(own.guide, gets, luminance(found));
             let dir = scene_unpack_unit(lamps.lamps_dir);
             let y = luminance(brings);
             let keeps = guide_keeps(GUIDE_MOST * gets, y);

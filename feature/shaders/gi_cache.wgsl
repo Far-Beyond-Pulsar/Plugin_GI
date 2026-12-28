@@ -696,6 +696,7 @@ fn fold_cell(i: u32) {
     let behind = 4.0 * (scene_surface_offset(p0, 0.0) + radiance_cache_size(e.key.tag & 31u) * 2.65e-5);
     var rays = 0u;
     var bounced_rays = 0u;
+    var brightest = 0.0;
     for (var k = 0u; k < CACHE_RAYS; k++) {
         let r = i * CACHE_RAYS + k;
         let pending = gi_pending[frame_gi.updated * GI_RAYS + r];
@@ -753,6 +754,7 @@ fn fold_cell(i: u32) {
             l += scene_unpack_radiance(pending.light) * scene_occlusion_through(shadow_hits[pending.row]);
         }
         indirect += l;
+        brightest = max(brightest, bsdf_luminance(l));
         let cell = cell_pending[r];
         if cell.unlit == 0u {
             bounced += scene_unpack_radiance(cell.bounced);
@@ -780,6 +782,17 @@ fn fold_cell(i: u32) {
     indirect *= BSDF_PI / f32(rays);
     bounced *= BSDF_PI / f32(max(bounced_rays, 1u));
     direct /= f32(rays);
+    // No ray of a cell brings it more than all else it has had: its other rays'
+    // light, this update's other parts and its history's. One that meets a surface
+    // a centimetre from a lamp brings a thousand times that, and a new cell shone
+    // with it for every ray that met the cell. (A cell that had nothing takes what
+    // comes.)
+    var held = vec3<f32>(0.0);
+    for (var k = 0u; k < 3u; k++) { held[k] = e.direct[k] + e.indirect[k] + e.bounced[k]; }
+    let all = bsdf_luminance(indirect);
+    let one = brightest * BSDF_PI / f32(rays);
+    let others = f32((life.counts >> 8u) & 0xffu) * bsdf_luminance(held) + max(all - one, 0.0) + bsdf_luminance(direct + bounced);
+    if one > others && others > 0.0 { indirect *= (all - one + others) / all; }
     let fresh = life.lit == 0u;
     let counts = select(life.counts, 0u, fresh);
     let middles = unpack2x16float(life.middle);

@@ -98,7 +98,11 @@ phase, and holds the whole update:
      hit yet; the probes' irradiance (DDGI's recursion) where the cell is
      new or not claimed yet; none where every cell that could answer holds
      its light past an occluder (the probes see a thin wall's, a sheet's, a
-     contact's point from both sides, so they cannot stand in there). A two-sided surface's far side:
+     contact's point from both sides, so they cannot stand in there). Its
+     direct light is its own sample's too where the ray's footprint is finer
+     than the cell, or the cell's is the mean of fewer than 16 updates
+     (`GiHitCell::fine`): each is taken at one point, and one of a new cell's
+     first beside a lamp lit all of the cell. A two-sided surface's far side:
      the far side's cell's light where the cache has it, direct and
      indirect, through the frame BSDF's thin lobe (transmission times
      irradiance / pi); where it has none (a far side's cell exists only
@@ -354,7 +358,9 @@ and marked by the readers whose hits make the working set. GI publishes it
   direct (the cell's light samples) and indirect (what the hits send as
   the rays meet them) are stationary: the plain mean of their updates
   since they last restarted, over as many as bring the relative standard
-  error to 3%, 16 to 64. The bounced (what the hits reflect of the
+  error to 3%, 16 to 64. One ray brings the indirect part no more than all
+  else the cell has had: one in a new cell's first few that meets the wall a
+  centimetre from a lamp made the cell a white disc. The bounced (what the hits reflect of the
   cache's light: the later bounces) follows the cells it reads: 16
   updates, so bounces settle in a few dozen updates. A change test (fast
   mean of 4 updates against the history's, of clamped luminance, 4
@@ -592,6 +598,18 @@ has found so far: what is taken of it is counted in wider steps (`GUIDE_TALL`),
 none so small that the scene's brightest light does not fit (`guide_steps`), or
 it would be cut and lost.
 
+One light is not paid back: a sample's past an eighth of all that its board's
+rays brought in the last 32 frames (`guide_worth`; the most one sample is of its
+own texel's history, too). A centimetre from a lamp, a coin of its shade or of the
+wall is lit up to a million times as bright as the room, and one ray in a million
+meets it. Paid back in full, each such ray was a disc of blown-out white: a few in
+every frame of Bistro's bar with the camera still, in the reflections. What is
+found eight times in 32 frames by all of a board's rays, some hundred thousand at
+1080p, keeps all its light. What a cell's rays bring in the mean, by which the next
+are weighed, is no better: with no history yet, in a scene's first frames, one such
+ray set it alone. So a frame's brightest ray counts for no more than all else the
+cell has had (`guide_had`).
+
 On the move some places are new to the guide every frame. A texel whose cell has
 nothing to count in yet goes by its board and is counted there
 (`guide_counter`); where the board is new too, by the probes, and the cell keeps
@@ -608,12 +626,19 @@ hemisphere, is a sample of no light (`GATHER_LOST`), as in the path tracer:
 traced, it met its own surface from inside and brought that surface's light
 back (bright lines along a floor's joints).
 
+A ray the guide sends reads the radiance cache and marks none of it
+(`guide_sent`: it reaches half as far, which tells it at its hit). The cache takes
+a cell's light samples at the hits that mark it, which stand for the whole cell as
+long as they fall as they may; the guide's fall on its brightest spot. A cell of
+half a metre with a lamp's fitting in it had the light of the millimetre at the
+glass, and what it brought sent the next rays there too.
+
 What the cells hold (`GuideCell`) and what a frame tells them (`GuideTold`,
 atomics) are two buffers. Every texel looks its cell up in the first, plain:
 an atomic read costs 2.4 times a plain one on Vulkan and 3.5 times on DirectX 12
 (reads scattered over 4 MiB, on an RTX Spark laptop).
 
-Memory: 416 bytes a cell, 3.3 MiB, whatever the scene. A frame: up to 8 cones
+Memory: 420 bytes a cell, 3.3 MiB, whatever the scene. A frame: up to 8 cones
 a density (a texel's ray, and each lamps' hit it weighs), the atomics of what
 a ray tells its cell, and three passes over the 8192 cells. Checked against the
 integral for the sun through a hole 10 cm wide: `tests/pixel_gather.rs`.

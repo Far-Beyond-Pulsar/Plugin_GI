@@ -26,8 +26,46 @@ const GUARD: Duration = Duration::from_secs(240);
 /// A furnace (a closed box of albedo 1/2 glowing with radiance 1): with the
 /// frame's dielectric specular (`F0 = 0.04`), equilibrium radiance is slightly
 /// above `1 / (1 - 1/2) = 2` (checked directly against `helio-pass-reference`).
-#[allow(dead_code)]
 const RADIANCE: f32 = 2.0;
+
+/// A device with what a renderer with ray queries needs; `None` where there is none.
+fn gpu() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+    let adapter = adapter()?;
+    let features = required_wgpu_features(helio::usable_adapter_features(&adapter));
+    if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+        eprintln!("no ray queries: skipped");
+        return None;
+    }
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: features,
+        required_limits: required_wgpu_limits(adapter.limits()),
+        experimental_features: required_experimental_features(features),
+        ..Default::default()
+    }))
+    .unwrap();
+    Some((Arc::new(device), Arc::new(queue)))
+}
+
+/// What a test's frames are drawn into.
+fn target(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+        .create_view(&Default::default())
+}
 
 /// The mean of the radiance (rgb) of the texels of an `Rgba16Float` image
 /// whose fourth channel `valid` accepts, and how many there are.
@@ -50,22 +88,9 @@ fn furnace_reflects_its_radiance(
     bounces: u32,
     screen_hits: bool,
 ) {
-    let Some(adapter) = adapter() else {
+    let Some((device, queue)) = gpu() else {
         return;
     };
-    let features = required_wgpu_features(helio::usable_adapter_features(&adapter));
-    if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
-        eprintln!("no ray queries: skipped");
-        return;
-    }
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: features,
-        required_limits: required_wgpu_limits(adapter.limits()),
-        experimental_features: required_experimental_features(features),
-        ..Default::default()
-    }))
-    .unwrap();
-    let (device, queue) = (Arc::new(device), Arc::new(queue));
     let mut scene = scene_db(&device, &queue);
     furnace_of(&mut scene.world, 0.5, 1.0, roughness, metallic);
     let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
@@ -95,23 +120,7 @@ fn furnace_reflects_its_radiance(
                 SIZE,
                 config.surface_format,
             );
-    let target = device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: SIZE,
-                height: SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: config.surface_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        })
-        .create_view(&Default::default());
+    let target = target(&device, config.surface_format);
     let camera = Camera::perspective_look_at(
         Vec3::new(-3.5, 1.2, 3.5),
         Vec3::new(4.0, 0.0, -4.0),
@@ -183,7 +192,7 @@ fn furnace_reflects_its_radiance(
 
     let denoised = renderer
         .offered(helio_pass_denoise::radiance_probe("gi_reflections"))
-            .and_then(|probe| probe.textures())
+        .and_then(|probe| probe.textures())
         .unwrap();
     let filtered = read_texture(&device, &queue, &denoised[0]);
     let (value, lit) = mean(&filtered, |w| w > 0.0);
@@ -199,8 +208,12 @@ fn furnace_reflects_its_radiance(
     .reflection_config()
     .expect("reflections are on")
     .signal();
-    let traced = renderer.view_of(signal.input(0)).expect("the traced signal");
-    let (sample, samples) = mean(&read_texture(&device, &queue, traced.texture()), |w| w >= 0.0);
+    let traced = renderer
+        .view_of(signal.input(0))
+        .expect("the traced signal");
+    let (sample, samples) = mean(&read_texture(&device, &queue, traced.texture()), |w| {
+        w >= 0.0
+    });
     // Every path of a closed box of smooth walls goes on at every bounce
     // asked for, and no stream holds more than the paths that do; a path
     // whose hit the screen showed ends there, so with screen hits the first
@@ -332,20 +345,7 @@ fn mirror_room(
     metallic: f32,
     surfaces: u32,
 ) -> Option<MirrorRoom> {
-    let adapter = adapter()?;
-    let features = required_wgpu_features(helio::usable_adapter_features(&adapter));
-    if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
-        eprintln!("no ray queries: skipped");
-        return None;
-    }
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: features,
-        required_limits: required_wgpu_limits(adapter.limits()),
-        experimental_features: required_experimental_features(features),
-        ..Default::default()
-    }))
-    .unwrap();
-    let (device, queue) = (Arc::new(device), Arc::new(queue));
+    let (device, queue) = gpu()?;
     let mut scene = scene_db(&device, &queue);
     // Dark matte floor/ceiling/side enclosure so indirect bounce cannot mask direct-light bugs.
     for (centre, half) in [
@@ -440,23 +440,7 @@ fn mirror_room(
                 SIZE,
                 config.surface_format,
             );
-    let target = device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: SIZE,
-                height: SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: config.surface_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        })
-        .create_view(&Default::default());
+    let target = target(&device, config.surface_format);
     let camera = Camera::perspective_look_at(
         Vec3::new(0.0, 1.5, 0.5),
         Vec3::new(0.0, 1.5, -2.0),
@@ -486,7 +470,7 @@ fn mirror_room(
         renderer.render(&camera, &target).unwrap();
         let Some(img) = renderer
             .offered(helio_pass_reference::REFERENCE_HANDLE)
-                    .and_then(|reference| reference.image())
+            .and_then(|reference| reference.image())
         else {
             continue;
         };
@@ -569,4 +553,104 @@ fn a_rough_metal_seen_in_a_mirror_keeps_its_highlight() {
         }
     }
     assert!(failed.is_empty(), "off: {failed:?}");
+}
+
+/// Nine small lamps a centimetre off a wall light a coin of it each, a million
+/// times as bright as the glowing room. In the glossy wall across, a still
+/// camera's whole view, their images are at most four times the room's light: a
+/// coin's light, spread by the lobe over the wall's width. One rare ray that met a
+/// coin, taken for what a cell of the radiance cache or of the guide gets, or paid
+/// back in full, is a white disc 10 to 40 times the room's (`GiHitCell::fine`,
+/// `fold_cell`, `guide_sent`, `guide_worth`, `guide_had`): in Bistro's bar a few
+/// stood in every frame. Which rays meet one is chance: `shift` metres over, the
+/// lamps give another draw. (The first two each showed one of the causes alone.)
+#[test]
+fn lamps_close_to_a_wall_leave_no_white_discs_in_a_glossy_one() {
+    let Some((device, queue)) = gpu() else {
+        return;
+    };
+    for shift in [0.0, 1.37, 0.548] {
+        let brightest = brightest_beside_lamps(&device, &queue, shift);
+        assert!(
+            brightest < 5.0 * RADIANCE,
+            "lamps {shift} m over: a disc of radiance {brightest} in a room of {RADIANCE}"
+        );
+    }
+}
+
+/// The brightest reflection of the first frames of that room.
+fn brightest_beside_lamps(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>, shift: f32) -> f32 {
+    const HALF: f32 = 12.0;
+    const FRAMES: u32 = 24;
+    let mut scene = scene_db(device, queue);
+    for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+        for side in [-1.0, 1.0] {
+            let half = Vec3::splat(HALF + 0.5) - axis * (HALF + 0.25);
+            let centre = axis * (side * (HALF + 0.25));
+            mesh_scene::spawn_surface_box(&mut scene.world, centre, half, [0.5; 3], 1.0, 0.35, 0.0);
+        }
+    }
+    for i in 0..9 {
+        let at = |k: i32| (k - 1) as f32 * 3.0 + shift;
+        let lamp = scene.world.spawn();
+        scene.world.insert(
+            lamp,
+            helio_light_host::LightComponent::from(helio_light_api::LightRow::from(
+                helio_light_api::GpuLight {
+                    position_range: [at(i % 3), at(i / 3), HALF - 0.01, 0.05],
+                    color_intensity: [1.0, 1.0, 1.0, 1000.0],
+                    shadow_index: u32::MAX,
+                    light_type: 1,
+                    ..Default::default()
+                },
+            )),
+        );
+    }
+    let config =
+        RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(GiSettings {
+            reflections: ReflectionQuality::Full,
+            ..Default::default()
+        });
+    let mut renderer =
+        RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
+            .with_graph(helio_mesh_host::presets::with(
+                helio_presets::Preset::Deferred,
+                &helio_feature_api::FeatureSet::new().with(helio_pass_gi::GiFeature),
+            ))
+            .with_external_device()
+            .build(
+                device.clone(),
+                queue.clone(),
+                SIZE,
+                SIZE,
+                config.surface_format,
+            );
+    let target = target(device, config.surface_format);
+    let camera =
+        Camera::perspective_look_at(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y, 1.2, 1.0, 0.1, 100.0);
+    let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
+    let mut frames = 0;
+    let mut worst = 0.0f32;
+    while frames < FRAMES {
+        scene.world.flush_gpu_mirror(queue);
+        rays.prepare(&scene.world).unwrap();
+        rays.publish(&mut renderer);
+        renderer.render(&camera, &target).unwrap();
+        let Some([radiance, _]) = renderer
+            .offered(helio_pass_denoise::radiance_probe("gi_reflections"))
+            .and_then(|probe| probe.textures())
+        else {
+            continue;
+        };
+        let texels = read_texture(device, queue, &radiance);
+        let most = texels.chunks(4).map(|t| t[1]).fold(0.0, f32::max);
+        if most > 0.0 {
+            frames += 1;
+            worst = worst.max(most);
+        }
+    }
+    eprintln!(
+        "lamps {shift} m over: the brightest reflection is {worst:.2}, the room's {RADIANCE}"
+    );
+    worst
 }

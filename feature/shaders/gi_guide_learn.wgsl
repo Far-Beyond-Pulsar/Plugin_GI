@@ -245,6 +245,24 @@ fn guide_took(cell: u32, one: f32) -> GuideTook {
     return GuideTook(over + tall, light_luminance(tall));
 }
 
+// A frame's light for cell `cell` (`light`, of which `over` was taken from its
+// texels) with its brightest ray's (`most`) cut to all else the cell has had: its
+// other rays' and what its mean is of. A ray is weighed by that mean
+// (`guide_worth`), which one chance find of a cell's first frames set alone.
+struct GuideHad {
+    light: f32,
+    over: vec3<f32>,
+}
+
+fn guide_had(cell: u32, light: f32, over: vec3<f32>, most: f32) -> GuideHad {
+    let one = min(most, light);
+    let others = guide[cell].mean * guide[cell].held + light - one;
+    // (Nothing else: there is no telling it from the light of a dark place.)
+    if one <= others || others <= 0.0 { return GuideHad(light, over); }
+    let taken = light_luminance(over);
+    return GuideHad(light - one + others, over * (max(taken - one + others, 0.0) / max(taken, 1e-30)));
+}
+
 // How what was taken from cell `cell`'s texels goes back (`GuideCell::by_own`,
 // `alike`): by what each gets, as much again at most (more would make dots of
 // what little some get), and the rest to all alike.
@@ -278,13 +296,16 @@ fn guide_shared(cell: u32, board: u32) -> f32 {
 fn guide_blend(cell: u32, board: u32) {
     var back = guide_back(cell);
     var even = guide[cell].mean;
+    var all = guide[cell].mean * guide[cell].held;
     let share = guide_shared(cell, board);
     if share > 0.0 {
         even = mix(even, guide[board].mean, GUIDE_PRIOR / (guide[cell].held + GUIDE_PRIOR));
-        let all = guide_back(board);
-        back.by_own += share * all.by_own;
-        back.alike += share * all.alike;
+        let boards = guide_back(board);
+        back.by_own += share * boards.by_own;
+        back.alike += share * boards.alike;
+        all += guide[board].mean * guide[board].held;
     }
+    guide[cell].all = all;
     // (Below 0: neither has seen a ray.)
     guide[cell].even = select(even, -1.0, share <= 0.0 && guide[cell].held <= 0.0);
     for (var k = 0u; k < 3u; k++) {
@@ -379,14 +400,14 @@ fn guide_learn(cell: u32, frame: u32) {
     let took = guide_took(cell, one);
     let find = atomicExchange(&guide_told[cell].find, 0u);
     let bright = one * f32(atomicExchange(&guide_told[cell].bright, 0u));
-    let all = light + one * f32(atomicExchange(&guide_told[cell].beside, 0u)) + took.past;
+    let had = guide_had(cell, light + one * f32(atomicExchange(&guide_told[cell].beside, 0u)) + took.past, took.over, most);
     let gets = one * f32(atomicExchange(&guide_told[cell].gets, 0u));
     guide[cell].unit = most;
     let board = guide_told_find(atomicLoad(&guide_told[cell].board));
     if known {
         let share = guide_shared(cell, board);
-        guide_mean(cell, f32(rays), all, took.over, gets, 1.0 - share);
-        if share > 0.0 { guide_tell_board(cell, board, frame, rays, all, took.over, gets, share); }
+        guide_mean(cell, f32(rays), had.light, had.over, gets, 1.0 - share);
+        if share > 0.0 { guide_tell_board(cell, board, frame, rays, had.light, had.over, gets, share); }
     } else {
         // Its first frame has its brightest alone to tell, and what was taken.
         guide[cell].frames = 1u;
@@ -450,7 +471,8 @@ fn guide_learn_board(cell: u32, frame: u32) {
     let light = one * f32(atomicExchange(&guide_told[cell].light, 0u));
     let took = guide_took(cell, one);
     let gets = one * f32(atomicExchange(&guide_told[cell].gets, 0u));
-    if rays > 0.0 { guide_mean(cell, rays, light + took.past, took.over, gets, 1.0); }
+    let had = guide_had(cell, light + took.past, took.over, guide[cell].unit);
+    if rays > 0.0 { guide_mean(cell, rays, had.light, had.over, gets, 1.0); }
     guide_blend(cell, GUIDE_NONE);
     let find = atomicExchange(&guide_told[cell].find, 0u);
     if find == 0u { return; }
