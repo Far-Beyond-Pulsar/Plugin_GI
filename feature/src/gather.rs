@@ -151,11 +151,11 @@ const GATHER_EMISSION: Contract<Buffer> = column("gi_gather_emission", 8);
 const GATHER_GUIDE: Contract<Buffer> = column("gi_gather_guide", GUIDE_CELL_BYTES);
 /// `GuideCell`'s bytes, the cells the guide holds (`GUIDE_CELLS`) and its rows:
 /// theirs and the scene's (`GUIDE_SCENE`).
-const GUIDE_CELL_BYTES: u64 = 276;
-const GUIDE_CELLS: u32 = 8192;
-const GUIDE_CELL_ROWS: u64 = GUIDE_CELLS as u64 + 1;
+pub(crate) const GUIDE_CELL_BYTES: u64 = 276;
+pub(crate) const GUIDE_CELLS: u32 = 8192;
+pub(crate) const GUIDE_CELL_ROWS: u64 = GUIDE_CELLS as u64 + 1;
 /// `GuideTold`'s bytes: what a frame's texels tell a cell.
-const GUIDE_TOLD_BYTES: u64 = 140;
+pub(crate) const GUIDE_TOLD_BYTES: u64 = 140;
 /// `GatherNew`'s bytes before its texels.
 const NEW_TEXELS_HEAD: u64 = 16;
 
@@ -188,7 +188,7 @@ const TAGS: u32 = 4;
 const PIXELS_SAMPLED: u32 = 8;
 
 /// The snippets `gi_gather.wgsl` is built with.
-pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 22] = [
+pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 23] = [
     HASH_SNIPPET,
     SKY_SNIPPET,
     SKY_RADIANCE_SNIPPET,
@@ -211,11 +211,15 @@ pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 22] = [
     GI_RAYS_SNIPPET,
     GI_HIT_SNIPPET,
     GI_GUIDE_SNIPPET,
+    GI_GUIDE_LEARN_SNIPPET,
 ];
 
-/// The guide's WGSL (`gi_guide.wgsl`, `//!use gi_guide`).
+/// The guide's WGSL (`gi_guide.wgsl`, `//!use gi_guide`), and what teaches it
+/// (`gi_guide_learn.wgsl`).
 const GI_GUIDE_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use gi_guide", "../shaders/gi_guide.wgsl");
+const GI_GUIDE_LEARN_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use gi_guide_learn", "../shaders/gi_guide_learn.wgsl");
 
 fn module(device: &wgpu::Device) -> wgpu::ShaderModule {
     helio_core::shader::module_with(

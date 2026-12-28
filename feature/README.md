@@ -615,11 +615,25 @@ colour from the frame's history and its path ends there; the hit is as sharp
 and as fully lit as on screen, with the camera's glints on glossy surfaces,
 and every other hit is lit from the cache; Helio's
 `docs/architecture/rendering.md`, r4). Memory a traced pixel: 32
-bytes of path, and 84 a stream (its rows and their texels); work follows the
-rays there are. It claims a specular
+bytes of path, 16 of what it got of late (two frames'), and 84 a stream (its
+rows and their texels); work follows the rays there are. It claims a specular
 layer after screen-space and planar reflections; with both on, none is left
 and it logs that it is off. The design and what is open: Helio
 `docs/architecture/rendering.md`, section 6.
+
+**A rough lobe has a guide too.** A lobe wider than what one find stands for
+(`lobe_is_wide`) meets a small bright place as rarely as the gather's cosine
+does: walking through Bistro's bar its polished wall was full of pale spots, gone
+with traced reflections off. So these rays have the guide's code
+(`gi_guide.wgsl`, `gi_guide_learn.wgsl`) with cells of their own: what brings a
+lobe its light is not what brings the cosine its. A ray goes to a place with the
+same probability, else by the lobe, and counts by the lobe's density over the
+mixture's. A place the lobe finds as often by itself gets none (`texel_lobe`: a
+mirror's image keeps every ray). What a sample brings past 4 times what its texel
+gets is taken, owed and given back as the gather's is; a texel's level follows its
+surface from frame to frame (`level_before`). A narrower lobe finds the same as
+its neighbours each time and has none of this. It costs three passes over 8192
+cells and their 3.3 MiB, where reflections are traced.
 
 ## Costs
 

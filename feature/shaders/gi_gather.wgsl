@@ -20,6 +20,7 @@
 //!use gi_rays
 //!use gi_hit
 //!use gi_guide
+//!use gi_guide_learn
 // Indirect diffuse at a pixel (README.md, "The pixels' gather"): one ray a
 // block of internal pixels, sent where the light comes from (`gi_guide`), its
 // hit lit as GI lights a hit (`gi_hit`), and
@@ -707,7 +708,7 @@ fn gather_lamps(@builtin(global_invocation_id) id: vec3<u32>) {
 // (the guide's and the cosine's about `n`) finds it along unit `dir`, `d2` its
 // distance squared.
 fn ray_density(g: Guide, n: vec3<f32>, m: vec3<f32>, dir: vec3<f32>, d2: f32) -> f32 {
-    return guide_density(g, n, dir) * abs(dot(m, dir)) / max(d2, 1e-12);
+    return guide_density(g, max(dot(n, dir), 0.0) / PI, dir) * abs(dot(m, dir)) / max(d2, 1e-12);
 }
 
 // What the lamps' rays bring a texel: irradiance, the unit way to where it
@@ -792,8 +793,7 @@ struct TexelGuide {
 fn texel_guide(i: u32, x: vec3<f32>, n: vec3<f32>) -> TexelGuide {
     let at = guide_cell_at(x, n, distance(x, gather.eye.xyz), gather.forward.w * f32(side()), gather.info.w, i ^ frame_hash(gather.info.y ^ 0x632be5abu));
     let cell = guide_find(at.key);
-    if cell != GUIDE_NONE && guide[cell].frames > 0u { return TexelGuide(cell, true, at, guide_of(cell, at.middle, x, n)); }
-    return TexelGuide(cell, false, at, guide_of(guide_find(at.board), at.board_middle, x, n));
+    return TexelGuide(cell, guide_learned(cell), at, guide_at(at, cell, x, n));
 }
 
 // Texel `i`'s ray in frame `frame`'s direction (its traced pixel's surface
@@ -1428,7 +1428,7 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
 fn ray_brings(row: u32, g: Guide, n: vec3<f32>) -> vec3<f32> {
     if rays_in[row].t_max <= 0.0 { return vec3<f32>(0.0); }
     let dir = rays_in[row].dir;
-    let density = guide_density(g, n, dir);
+    let density = guide_density(g, max(dot(n, dir), 0.0) / PI, dir);
     if density <= 0.0 { return vec3<f32>(0.0); }
     let m = met(row);
     // What the lamps' rays find of the same light is theirs ("The lamps'
