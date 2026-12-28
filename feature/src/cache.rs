@@ -156,11 +156,11 @@ use helio_frame_api::rays::radiance_cache::{
 use helio_frame_api::rays::stream::{self, Stream};
 use helio_frame_api::sampling::HASH_SNIPPET;
 
+use crate::gather::optional_surfaces;
 use crate::{
     buffer, compute, entry, pipeline_layout, storage, uniform, FRAME_BYTES, GI_ANSWERED,
     GI_COMMON_SNIPPET, GI_FRAME, GI_PENDING, GI_RAYS_SNIPPET,
 };
-use crate::gather::optional_surfaces;
 use crate::{column, written};
 
 /// Rays a lit cell traces a frame (module docs).
