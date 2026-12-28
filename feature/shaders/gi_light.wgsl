@@ -231,9 +231,8 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
             } else {
                 pending.t = t;
                 // The hit's surface: the frame's `SurfaceData`, as a G-buffer
-                // texel holds it. GI's stream asks for
-                // `SurfaceDetail::Diffuse`: lit as Lambertian (`gi_hit`), on
-                // the side the ray met.
+                // texel holds it (GI's stream asks for
+                // `SurfaceDetail::Diffuse`), lit on the side the ray met.
                 let n = s.normal;
                 let footprint = width + spread * hit.t;
                 let through = surface_transmission(s);

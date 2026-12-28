@@ -1,8 +1,9 @@
-//! What the probes stand in for on a device (skipped without one). A reflection (`reflect_probes`): a
+//! Functions of GI's shaders on a device (skipped without one). What the probes stand in for: a reflection (`reflect_probes`): a
 //! surface's own light turned toward the lobe as the probes' light changes, or, where that is not known,
 //! the probes' (without the visibility test for a point hidden from them), and only the outer edge of
 //! the grids is left to the sky. A ray's hit the cache has no light for yet (`gi_hit_probes`): their
-//! light as far as they hold it. Runs on a software adapter only: it never takes the machine's GPU.
+//! light as far as they hold it. And what a lamp's light on a ray's hit sends back along the ray
+//! (`gi_hit_direct`). Runs on a software adapter only: it never takes the machine's GPU.
 
 use glam::Vec3;
 
@@ -257,5 +258,117 @@ fn a_bumped_surface_takes_no_light_of_the_probes_from_under_its_face() {
         let want = sum as f32 * 4.0 / (2 * STEPS * STEPS) as f32;
         let have: f32 = basis.iter().zip(light).map(|(b, l)| b * l).sum();
         assert!((have - want).abs() < 2e-3, "normal {n}: {have}, not {want}");
+    }
+}
+
+/// What a hit sends back of a lamp's light goes where its surface throws it. The specular lobe's part
+/// was sent out evenly: the metal shade that holds a lamp gave a third of a bar's first bounce to corners
+/// that see it from the side. Over every way the light may come from it is still all of the surface's
+/// reflectance (however smooth: a mirror's lobe is widened, not dimmed), and a rough surface's is the
+/// frame's BSDF, which the path tracer goes by.
+#[test]
+fn a_hit_throws_a_lamp_s_light_where_its_surface_does() {
+    let Some(gpu) = device() else {
+        eprintln!("no software adapter: skipped");
+        return;
+    };
+    use helio_frame_api::gbuffer::{BSDF_SNIPPET, SURFACE_SNIPPET};
+    use helio_frame_api::rays::{light_samples, stream};
+    let hit = include_str!("../shaders/gi_hit.wgsl").replace("\r\n", "\n");
+    let line = |start: &str| {
+        let from = hit.find(start).expect("gi_hit has it");
+        hit[from..from + hit[from..].find('\n').unwrap()].to_string()
+    };
+    let kernel = [
+        "//!use frame_hash\n//!use frame_ray_stream\n//!use frame_ray_surface\n//!use frame_surface\n\
+         //!use frame_bsdf\n//!use frame_light_samples\n"
+            .to_string(),
+        line("const PI:"),
+        line("const GI_SIDE_NEAR:"),
+        line("const GI_SIDE_FAR:"),
+        line("const GI_SIDE_LOBE:"),
+        line("const GI_PATH_ROUGHNESS:"),
+        "struct GiHitDirect { light: vec3<f32>, side: vec3<f32>, lit: bool }".to_string(),
+        function(&hit, "gi_hit_direct"),
+        function(&hit, "gi_hit_direct_with"),
+        r#"
+@group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
+
+// A copper's, a varnish's and a plaster's: metalness and roughness.
+const SURFACES = array<vec2<f32>, 4>(vec2<f32>(1.0, 0.05), vec2<f32>(1.0, 0.8), vec2<f32>(0.0, 0.1), vec2<f32>(0.0, 0.9));
+
+fn lamp(way: vec3<f32>) -> LightSample {
+    return LightSample(vec3<f32>(1.0), 1.0, scene_pack_unit(way), 0.0, 0u, 1u);
+}
+
+@compute @workgroup_size(1)
+fn main() {
+    let n = vec3<f32>(0.0, 0.0, 1.0);
+    for (var k = 0u; k < 4u; k++) {
+        let s = surface_data(vec3<f32>(0.8), n, SURFACES[k].y, SURFACES[k].x, vec3<f32>(0.0));
+        let row = scene_surface_pack(s, n);
+        // Seen from 45 degrees, the light from every way above.
+        let v = normalize(vec3<f32>(1.0, 0.0, 1.0));
+        var sum = 0.0;
+        for (var i = 0u; i < 128u * 256u; i++) {
+            let z = (f32(i / 256u) + 0.5) / 128.0;
+            let a = 2.0 * PI * (f32(i % 256u) + 0.5) / 256.0;
+            let l = vec3<f32>(sqrt(1.0 - z * z) * vec2<f32>(cos(a), sin(a)), z);
+            sum += gi_hit_direct(row, -v, lamp(l), GI_SIDE_NEAR).light.x;
+        }
+        out[4u * k] = vec4<f32>(sum * 2.0 * PI / (128.0 * 256.0), bsdf_directional_albedo(s, v.z).x, 0.0, 0.0);
+        // A lamp straight above it, seen from 10, 40 and 75 degrees.
+        let angles = array<f32, 3>(0.1745, 0.6981, 1.309);
+        for (var j = 0u; j < 3u; j++) {
+            let w = vec3<f32>(sin(angles[j]), 0.0, cos(angles[j]));
+            out[4u * k + 1u + j] = vec4<f32>(gi_hit_direct(row, -w, lamp(n), GI_SIDE_NEAR).light.x, bsdf_eval(s, w, n).x, 0.0, 0.0);
+        }
+    }
+}
+"#
+        .to_string(),
+    ]
+    .join("\n");
+    let source = helio_core::shader::resolve_with(
+        &kernel,
+        &[
+            helio_frame_api::sampling::HASH_SNIPPET,
+            stream::SNIPPET,
+            stream::SURFACE_SNIPPET,
+            SURFACE_SNIPPET,
+            BSDF_SNIPPET,
+            light_samples::SNIPPET,
+        ],
+    );
+    let v = run(gpu, source.into_owned(), 16);
+    for (k, name) in ["polished metal", "rough metal", "varnish", "plaster"]
+        .iter()
+        .enumerate()
+    {
+        // (A widened metal reflects some of it twice, and keeps a little more: a twentieth here.)
+        let [all, albedo, ..] = v[4 * k];
+        assert!(
+            (all / albedo - 1.0).abs() < 0.08,
+            "{name}: {all} of all the light, not {albedo}"
+        );
+        let [near, middle, side] = [1, 2, 3].map(|j| v[4 * k + j]);
+        // A polished metal's light goes back to the lamp.
+        if k == 0 {
+            assert!(
+                side[0] < 0.5 * near[0],
+                "{name}: {} from the side, {} from the lamp",
+                side[0],
+                near[0]
+            );
+        }
+        // Rougher than the least a path ends on: the path tracer's.
+        if k % 2 == 1 {
+            for [have, want, ..] in [near, middle, side] {
+                assert!(
+                    (have / want - 1.0).abs() < 0.1,
+                    "{name}: {have}, not {want}"
+                );
+            }
+        }
     }
 }

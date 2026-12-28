@@ -23,7 +23,7 @@
 //! that met an emitter some sampler samples).
 //!
 //! [`GiShadowPass`]: each sample's light, a hit's off its surface on the
-//! sides that take it (`gi_hit_direct`: Lambertian on the side its ray met,
+//! sides that take it (`gi_hit_direct`: by its BSDF on the side its ray met,
 //! through it by its transmission share from behind) into `gi_pending` and
 //! a cell's as the irradiance at the cell into `gi_cell_pending`, each
 //! waiting on a shadow ray that starts off its surface (on the side it leaves
