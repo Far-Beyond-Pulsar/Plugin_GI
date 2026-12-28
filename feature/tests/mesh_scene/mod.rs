@@ -38,9 +38,21 @@ pub fn scene_db(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) -> pulsar_
     scene_db
 }
 
-/// An axis-aligned box of half extent `half` at `centre` in `colour`.
-pub fn spawn_box(world: &mut pulsar_scenedb::World, centre: Vec3, half: Vec3, colour: [f32; 3]) {
-    spawn_glowing_box(world, centre, half, colour, 0.0);
+/// An axis-aligned box of half extent `half` at `centre` in `colour`: its object.
+pub fn spawn_box(
+    world: &mut pulsar_scenedb::World,
+    centre: Vec3,
+    half: Vec3,
+    colour: [f32; 3],
+) -> pulsar_scenedb::Entity {
+    spawn_glowing_box(world, centre, half, colour, 0.0)
+}
+
+/// Moves `object` (what a `spawn_*` returned) to `centre`.
+pub fn place(world: &mut pulsar_scenedb::World, object: pulsar_scenedb::Entity, centre: Vec3) {
+    let row = *world.get::<StaticObjectComponent>(object).unwrap();
+    let bounds = [centre.x, centre.y, centre.z, row.bounds[3]];
+    world.insert(object, row.with_transform(Mat4::from_translation(centre), bounds));
 }
 
 /// [`spawn_box`] glowing with radiance `glow` (white) from every face.
@@ -50,8 +62,8 @@ pub fn spawn_glowing_box(
     half: Vec3,
     colour: [f32; 3],
     glow: f32,
-) {
-    spawn_surface_box(world, centre, half, colour, glow, 0.8, 0.0);
+) -> pulsar_scenedb::Entity {
+    spawn_surface_box(world, centre, half, colour, glow, 0.8, 0.0)
 }
 
 /// [`spawn_glowing_box`] of roughness `roughness` and metalness `metallic`.
@@ -63,7 +75,26 @@ pub fn spawn_surface_box(
     glow: f32,
     roughness: f32,
     metallic: f32,
-) {
+) -> pulsar_scenedb::Entity {
+    let row = helio_mats::MaterialRow::new(
+        [colour[0], colour[1], colour[2], 1.0],
+        roughness,
+        metallic,
+        [1.0; 3],
+        glow,
+    );
+    spawn_box_shaded(world, centre, half, row, |n| n)
+}
+
+/// A box of material `row` whose faces of normal `n` are shaded as if theirs
+/// were `shaded(n)`, as a normal map does.
+pub fn spawn_box_shaded(
+    world: &mut pulsar_scenedb::World,
+    centre: Vec3,
+    half: Vec3,
+    row: helio_mats::MaterialRow,
+    shaded: impl Fn(Vec3) -> Vec3,
+) -> pulsar_scenedb::Entity {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     for axis in 0..3 {
@@ -79,7 +110,7 @@ pub fn spawn_surface_box(
                 let p = (n + u * a + v * b) * half;
                 vertices.push(helio_mesh_api::PackedVertex::from_components(
                     p.to_array(),
-                    n.to_array(),
+                    shaded(n).to_array(),
                     [0.0; 2],
                     u.to_array(),
                     1.0,
@@ -89,16 +120,9 @@ pub fn spawn_surface_box(
         }
     }
     let material = world.spawn();
-    let row = MaterialComponent::from(helio_mats::MaterialRow::new(
-        [colour[0], colour[1], colour[2], 1.0],
-        roughness,
-        metallic,
-        [1.0; 3],
-        glow,
-    ));
-    world.insert(material, row);
+    world.insert(material, MaterialComponent::from(row));
     let mesh = MeshComponent { vertices, indices };
-    spawn_mesh(world, mesh, material, centre, half.length());
+    spawn_mesh(world, mesh, material, centre, half.length())
 }
 
 /// A horizontal pane of glass about `centre`, `half` metres to each side,
@@ -143,7 +167,7 @@ fn spawn_mesh(
     material: pulsar_scenedb::Entity,
     centre: Vec3,
     radius: f32,
-) {
+) -> pulsar_scenedb::Entity {
     let mesh = world.spawn();
     world.insert(mesh, data);
     let class = world
@@ -170,6 +194,7 @@ fn spawn_mesh(
     ));
     let entity = world.spawn();
     world.insert(entity, object);
+    entity
 }
 
 /// The room's point light at `intensity`.

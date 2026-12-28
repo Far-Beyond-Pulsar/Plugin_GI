@@ -28,8 +28,10 @@
 //! four reads of the last frame in the cache's place, no further ray);
 //! surfaces rougher than the
 //! traced limit cost no ray, and a path goes on only from a hit smooth enough
-//! to trace. Memory a traced pixel: 32 bytes of path, a stream a bounce (80
-//! bytes) and 4 bytes a bounce of its rows' texels.
+//! to trace. The rougher lobes' guide (`gi_guide.wgsl`) adds three passes over
+//! its cells, whatever the view. Memory a traced pixel: 32 bytes of path, a
+//! stream a bounce (80 bytes) and 4 bytes a bounce of its rows' texels; the
+//! guide's cells and what a frame tells them, 3.3 MiB.
 
 use std::sync::Arc;
 
@@ -38,19 +40,18 @@ use helio_core::graph::ports::{
     Access, Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture,
 };
 use helio_core::{PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult};
-use helio_frame_api::gbuffer;
 use helio_frame_api::lighting::{INDIRECT_DIFFUSE, INDIRECT_SPECULAR_LAYERS};
 use helio_frame_api::denoise::{self, Filtered, Signal, TraceBlock};
 use helio_frame_api::history::{self, Need};
 use helio_frame_api::rays::light_samples::{self, LightBatch, LightBatchBuffers, LightBatchPorts};
-use helio_frame_api::rays::radiance_cache;
 use helio_frame_api::rays::stream::{
     self, RayClass, Stream, StreamBuffers, StreamPorts, SurfaceDetail,
 };
 
 use crate::gather::{
-    depth_texture, dispatch, gbuffer_views, layout, optional_surfaces, storage_texture,
-    stream_rows, view_entry, AnswerWord, GBuffer, GBufferIn, HitLighting, HitPorts, SNIPPETS,
+    depth_texture, dispatch, face_texture, gbuffer_views, layout, optional_surfaces, storage_texture,
+    stream_rows, view_entry, AnswerWord, GBuffer, GBufferIn, Groups, HitLighting, HitPorts, GUIDE_CELLS, GUIDE_CELL_BYTES, GUIDE_CELL_ROWS,
+    GUIDE_TOLD_BYTES, SNIPPETS,
 };
 use crate::{buffer, column, compute, entry, storage, texture, uniform, written};
 
@@ -137,6 +138,9 @@ const DENOISED: u32 = 2;
 
 /// Graph key of the frame's `ReflectFrame` between the passes.
 const REFLECT_FRAME: Contract<Buffer> = column("gi_reflect_frame", FRAME_BYTES);
+/// Where the reflections' light comes from in each part of the scene
+/// (`gi_guide.wgsl`), learned from their rays and kept across frames.
+const REFLECT_GUIDE: Contract<Buffer> = column("gi_reflect_guide", GUIDE_CELL_BYTES);
 const REFLECT_HIT_LIGHT: Contract<Buffer> = column("gi_reflect_hit_light", HIT_LIGHT_BYTES);
 const REFLECT_HIT_HEAD: Contract<Buffer> = column("gi_reflect_hit_head", 4);
 /// `ReflectOwnHit`'s bytes (`gi_reflect.wgsl`).
@@ -343,6 +347,8 @@ impl Finish {
 #[derive(Clone, Copy)]
 struct RaysPorts {
     gbuffer: GBufferIn,
+    face: Port<Texture>,
+    guide: Port<Buffer>,
     frame: Port<Buffer>,
     paths: Port<Buffer>,
     hit_light: Port<Buffer>,
@@ -361,6 +367,7 @@ pub struct GiReflectRaysPass {
     out: PathRays,
     batch: LightBatch,
     light_header: wgpu::Buffer,
+    guide: wgpu::Buffer,
     /// This frame's rows.
     rows: Option<ReflectRows>,
     frame: wgpu::Buffer,
@@ -380,12 +387,16 @@ impl GiReflectRaysPass {
         batch: LightBatch,
     ) -> Self {
         let mut entries = surface_entries().to_vec();
+        entries.push(face_texture(46));
+        entries.push(storage(47, false));
         entries.extend([7, 8, 9, 32, 42].map(|binding| storage(binding, false)));
         let (layout, pipeline) = kernel(device, "reflect_rays", &entries, &[]);
         let finish = Finish::new(device, &out);
         let mut io = Io::default();
         let ports = RaysPorts {
             gbuffer: GBufferIn::declare(&mut io),
+            face: io.read(history::FACE.name, history::FACE),
+            guide: io.publish("gi_reflect_guide", REFLECT_GUIDE),
             frame: io.publish("gi_reflect_frame", REFLECT_FRAME),
             paths: io.publish("gi_reflect_paths", REFLECT_PATHS),
             hit_light: io.publish("gi_reflect_hit_light", REFLECT_HIT_LIGHT),
@@ -401,6 +412,12 @@ impl GiReflectRaysPass {
             out,
             batch,
             light_header: stream::header_buffer(device, "GI reflect light header"),
+            guide: buffer(
+                device,
+                "GI reflect guide",
+                GUIDE_CELL_ROWS * GUIDE_CELL_BYTES,
+                wgpu::BufferUsages::STORAGE,
+            ),
             rows: None,
             frame: buffer(
                 device,
@@ -493,7 +510,10 @@ impl RenderPass for GiReflectRaysPass {
             hit_head: ctx.lease_buffer(
                 self.io.hit_head, "GI reflect hit head", u64::from(n) * 4),
         });
+        let face = ctx.view(self.io.face);
         let mut entries = surface_bindings(&self.frame, ctx.camera, &g).to_vec();
+        entries.push(view_entry(46, &face));
+        entries.push(entry(47, &self.guide));
         entries.push(entry(7, &rows.stream.rays));
         entries.push(entry(8, paths));
         entries.push(entry(9, &rows.texels));
@@ -542,6 +562,7 @@ impl RenderPass for GiReflectRaysPass {
     fn publish(&self, ports: &mut PassIo) {
         if let Some(rows) = &self.rows {
             ports.publish_buffer(self.io.frame, &self.frame);
+            ports.publish_buffer(self.io.guide, &self.guide);
             ports.publish_buffer(self.io.paths, &rows.paths);
             ports.publish_buffer(self.io.hit_light, &rows.hit_light);
             ports.publish_buffer(self.io.hit_head, &rows.hit_head);
@@ -1201,7 +1222,10 @@ impl RenderPass for GiReflectShadowPass {
             &mut cmds,
             "GI reflections: shadow",
             &group,
-            &[(&self.shadow, stream_rows(n)), (&self.header, [1, 1])],
+            &[
+                (&self.shadow, Groups::Of(stream_rows(n))),
+                (&self.header, Groups::Of([1, 1])),
+            ],
         );
         Ok(())
     }
@@ -1216,6 +1240,11 @@ impl RenderPass for GiReflectShadowPass {
 /// The pins of [`GiReflectResolvePass`].
 #[derive(Clone, Copy)]
 struct ReflectResolvePorts {
+    gbuffer: GBufferIn,
+    /// The pixels' indirect diffuse, which stands for what a place new to the
+    /// guide gets.
+    diffuse: Opt<Buffer>,
+    guide: Port<Buffer>,
     frame: Port<Buffer>,
     paths: Port<Buffer>,
     hit_light: Port<Buffer>,
@@ -1225,7 +1254,8 @@ struct ReflectResolvePorts {
 }
 
 /// Resolves reflection hits (`paths` + shadowed direct light) into the
-/// denoiser's signal textures (`reflect_resolve`).
+/// denoiser's signal textures (`reflect_resolve`), and what their rays teach the
+/// reflections' guide (`reflect_guide`).
 pub struct GiReflectResolvePass {
     decls: Vec<PortDecl>,
     io: ReflectResolvePorts,
@@ -1233,8 +1263,13 @@ pub struct GiReflectResolvePass {
     shadow_word: AnswerWord,
     answer_buffer: wgpu::Buffer,
     outputs: Option<([wgpu::Texture; 2], [wgpu::TextureView; 2], [u32; 2])>,
+    /// What the frame's texels tell the guide's cells (`GuideTold`).
+    told: wgpu::Buffer,
+    /// Stands in for the frame's indirect diffuse where nothing publishes it.
+    no_diffuse: wgpu::Buffer,
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
+    guide: [helio_core::shader::DeferredCompute; 3],
     cache: helio_core::gpu_cache::GpuCache,
 }
 
@@ -1252,8 +1287,8 @@ impl GiReflectResolvePass {
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
         let shadow_word = AnswerWord::new(&answer_buffer, 1, shadow_answers);
-        let entries = [
-            uniform(0, FRAME_BYTES),
+        let mut entries = surface_entries().to_vec();
+        entries.extend([
             storage(8, false),
             storage_texture(15, wgpu::TextureFormat::Rgba16Float),
             storage_texture(16, wgpu::TextureFormat::Rgba16Float),
@@ -1261,10 +1296,19 @@ impl GiReflectResolvePass {
             storage(36, false),
             storage(41, true),
             storage(42, false),
-        ];
-        let (layout, pipeline) = kernel(device, "reflect_resolve", &entries, &[]);
+            storage(43, true),
+            storage(47, false),
+            storage(48, false),
+        ]);
+        let layout = layout(device, "GI reflect resolve", &entries);
+        let module = module(device);
+        let pipeline_layout = crate::pipeline_layout(device, "GI reflect resolve", &layout);
+        let kernel = |entry: &str| compute(device, &module, &pipeline_layout, entry, &[]);
         let mut io = Io::default();
         let ports = ReflectResolvePorts {
+            gbuffer: GBufferIn::declare(&mut io),
+            diffuse: io.maybe("indirect_diffuse", INDIRECT_DIFFUSE),
+            guide: io.modify("gi_reflect_guide", REFLECT_GUIDE, Access::StorageReadWrite),
             frame: io.optional("gi_reflect_frame", REFLECT_FRAME),
             paths: io.optional("gi_reflect_paths", REFLECT_PATHS),
             hit_light: io.optional("gi_reflect_hit_light", REFLECT_HIT_LIGHT),
@@ -1278,8 +1322,21 @@ impl GiReflectResolvePass {
             shadow_word,
             answer_buffer,
             outputs: None,
+            told: buffer(
+                device,
+                "GI reflect guide told",
+                GUIDE_CELL_ROWS * GUIDE_TOLD_BYTES,
+                wgpu::BufferUsages::STORAGE,
+            ),
+            no_diffuse: buffer(
+                device,
+                "GI reflect resolve: no diffuse",
+                8,
+                wgpu::BufferUsages::STORAGE,
+            ),
             layout,
-            pipeline,
+            pipeline: kernel("reflect_resolve"),
+            guide: ["reflect_guide", "reflect_guide_boards", "reflect_guide_take"].map(kernel),
             cache: helio_core::gpu_cache::GpuCache::new(),
             signal,
         }
@@ -1303,8 +1360,16 @@ impl RenderPass for GiReflectResolvePass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.shadow_word.write(ctx.queue);
-        let (Some(frame), Some(paths), Some(hit_light), Some(hit_head), Some(shadow_hits)) = (
+        let (
+            Some(frame),
+            Some(guide),
+            Some(paths),
+            Some(hit_light),
+            Some(hit_head),
+            Some(shadow_hits),
+        ) = (
             written(ctx, self.io.frame),
+            written(ctx, self.io.guide),
             written(ctx, self.io.paths),
             written(ctx, self.io.hit_light),
             written(ctx, self.io.hit_head),
@@ -1343,22 +1408,28 @@ impl RenderPass for GiReflectResolvePass {
         let Some((_, [signal0, signal1], _)) = &self.outputs else {
             return Ok(());
         };
+        let g = gbuffer_views(ctx, &self.io.gbuffer);
+        let diffuse = ctx.try_buffer(self.io.diffuse);
+        let mut entries = surface_bindings(&frame, ctx.camera, &g).to_vec();
+        entries.extend([
+            entry(8, &paths),
+            view_entry(15, signal0),
+            view_entry(16, signal1),
+            entry(17, &self.answer_buffer),
+            entry(36, &hit_light),
+            entry(41, &shadow_hits),
+            entry(42, &hit_head),
+            entry(43, diffuse.as_ref().unwrap_or(&self.no_diffuse)),
+            entry(47, &guide),
+            entry(48, &self.told),
+        ]);
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
             &wgpu::BindGroupDescriptor {
                 label: Some("GI reflect resolve"),
                 layout: &self.layout,
-                entries: &[
-                    entry(0, &frame),
-                    entry(8, &paths),
-                    view_entry(15, signal0),
-                    view_entry(16, signal1),
-                    entry(17, &self.answer_buffer),
-                    entry(36, &hit_light),
-                    entry(41, &shadow_hits),
-                    entry(42, &hit_head),
-                ],
+                entries: &entries,
             },
         );
         let mut cmds = ctx.graphics_cmds();
@@ -1367,7 +1438,15 @@ impl RenderPass for GiReflectResolvePass {
             &mut cmds,
             "GI reflections: resolve",
             &group,
-            &[(&self.pipeline, groups(traced))],
+            &[(&self.pipeline, Groups::Of(groups(traced)))],
+        );
+        let cells = Groups::Of(stream_rows(GUIDE_CELLS));
+        dispatch(
+            ctx,
+            &mut cmds,
+            "GI reflections: guide",
+            &group,
+            &self.guide.each_ref().map(|stage| (stage, cells)),
         );
         Ok(())
     }
@@ -1571,7 +1650,7 @@ impl RenderPass for GiReflectApplyPass {
             &mut cmds,
             "GI reflections: layer",
             &group,
-            &[(&self.pipeline, groups(size))],
+            &[(&self.pipeline, Groups::Of(groups(size)))],
         );
         self.traced = true;
         Ok(())

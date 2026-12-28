@@ -44,7 +44,8 @@
 //! - Need: never lit, a part restarting, the refresh (every
 //!   [`refresh_period`] frames, a cell's turn spread by its slot, settled or
 //!   not), then the cells still converging, the least share of their
-//!   histories first; the budget is a cap.
+//!   histories first, then, while their bounced light together still moves,
+//!   the settled ones in turn (the drift, below); the budget is a cap.
 //! - [`SPREAD`]: a cell's ray stands for its share of the hemisphere over
 //!   twice the least history, `sqrt(2 pi / 128)`, so its hit reads the
 //!   cache at the detail the cell's estimate resolves.
@@ -126,6 +127,24 @@
 //!   the cells in use takes `cells / budget` frames, so its period is the
 //!   longer of the two, from the last frame's cells in use (`cache_begin`).
 //!   The budget is the cap.
+//! - The drift ([`DRIFT`]): the bounced part of a cell waits for the cells
+//!   its rays read, so in a closed room light settles over many histories: at
+//!   one update in 21 frames a room of albedo 1/2 took a thousand frames to
+//!   come within 1%, and no cell's own test can tell, a few percent being
+//!   less than its noise. All of them together can. Each update of a full
+//!   bounced history gives the fast mean less the slow one, as a share; both
+//!   are means of the same updates, so in light that holds still the shares
+//!   average to zero. While they do not, what new, restarting and converging
+//!   cells leave of the budget refreshes the settled ones. A share still to settle `e` in a room that
+//!   returns `a` of its light shows as `(1 - 1/4) e (1 - a)` of drift: at 0.5%
+//!   the last 1.3% of a room of albedo 1/2 is left to the slow refresh.
+//!   Noise: an update's deviation `s` moves a share by `0.27 s`, less than
+//!   1 of the `1 / sqrt(cells)` a verdict asks for by a factor of four at
+//!   `s = 1`. The slow mean a share is divided by holds the same updates as
+//!   the fast one, which would bias it by `-0.02 s^2`; less [`DRIFT_NOISE`]
+//!   of the difference it is uncorrelated with it (for exponential means of
+//!   rates 1/4 and 1/16, variances 0.143 and 0.032, covariance 0.053:
+//!   `(0.053 - 0.032) / (0.143 + 0.032 - 2 * 0.053)`).
 
 use std::sync::Arc;
 
@@ -181,6 +200,12 @@ pub const LAG_MIDDLE: f32 = 0.61;
 /// The share of either distance at which a part's next update comes now
 /// (module docs): 2.5 standard deviations of the 4.
 pub const DOUBT: f32 = 0.625;
+/// The mean drift of the cells' bounced parts over which their light still
+/// moves (module docs).
+pub const DRIFT: f32 = 0.005;
+/// The share of a drift's difference taken from the slow mean it is divided
+/// by, so that the two's noise is independent (module docs).
+pub const DRIFT_NOISE: f32 = 0.29;
 /// Updates of history before the change test runs.
 pub const DETECT: u32 = 8;
 /// Frames unused before a cell goes.
@@ -222,8 +247,10 @@ pub(crate) const CACHE_PLAN: Contract<Buffer> = column("gi_cache_plan", 4);
 pub(crate) const CACHE_LIST: Contract<Buffer> = column("gi_cache_list", 4);
 /// What GI's light pass leaves a cache ray for its cell's own direct light.
 pub(crate) const CELL_PENDING: Contract<Buffer> = column("gi_cell_pending", 20);
-/// Words of `cache_plan`.
-const PLAN_WORDS: u64 = 81;
+/// Words of `cache_plan`: the frame's own, then those kept across frames
+/// (the drift, `PLAN_DRIFT` on).
+const PLAN_WORDS: u64 = PLAN_FRAME_WORDS + 3;
+const PLAN_FRAME_WORDS: u64 = 82;
 /// Bytes of a `CacheLife`.
 const LIFE_BYTES: u64 = 48;
 
@@ -591,7 +618,7 @@ impl RenderPass for RadianceCache {
             },
         );
         let mut cmds = ctx.graphics_cmds();
-        cmds.clear_buffer(&s.plan, 0, None);
+        cmds.clear_buffer(&s.plan, 0, Some(PLAN_FRAME_WORDS * 4));
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("GI radiance cache"),
             timestamp_writes: None,
@@ -694,7 +721,7 @@ impl RadianceCacheFold {
             frame: io.optional("radiance_cache_frame", FRAME),
             entries: io.modify("radiance_cache_entries", ENTRIES, kept),
             life: io.modify("gi_cache_life", CACHE_LIFE, kept),
-            plan: io.optional("gi_cache_plan", CACHE_PLAN),
+            plan: io.modify("gi_cache_plan", CACHE_PLAN, kept),
             list: io.optional("gi_cache_list", CACHE_LIST),
             gi: io.optional("gi_frame", GI_FRAME),
             pending: io.optional("gi_pending", GI_PENDING),
@@ -817,6 +844,9 @@ mod tests {
             ("CACHE_FLOOR", format!("{FLOOR:.2}")),
             ("CACHE_FAST", format!("{FAST}u")),
             ("CACHE_DETECT", format!("{DETECT}u")),
+            ("CACHE_DRIFT", format!("{DRIFT}")),
+            ("CACHE_DRIFT_NOISE", format!("{DRIFT_NOISE}")),
+            ("PLAN_DRIFT", format!("{PLAN_FRAME_WORDS}u")),
             ("CACHE_SPREAD", format!("{SPREAD}")),
             ("CACHE_CLEAR_GROWTH", format!("{CLEAR_GROWTH}")),
             (
@@ -850,6 +880,14 @@ mod tests {
                 "{updates}: {variance}"
             );
         }
+        // The drift's denominator: uncorrelated with the difference of the
+        // fast mean and a full bounced history's slow one, whose deviation
+        // is under a quarter of the noise a verdict allows.
+        let (a, b) = (1.0 / FAST as f32, 1.0 / BOUNCED as f32);
+        let (fast, slow, both) = (a / (2.0 - a), b / (2.0 - b), a * b / (a + b - a * b));
+        let difference = fast + slow - 2.0 * both;
+        assert!(((both - slow) / difference - DRIFT_NOISE).abs() < 0.005);
+        assert!(difference.sqrt() < 0.27);
         assert_eq!(DOUBT, 2.5 / 4.0);
         assert_eq!(DETECT, 2 * FAST);
         // A ray's share of the hemisphere over twice the least history.

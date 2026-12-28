@@ -9,12 +9,12 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use helio::{
-    required_experimental_features, required_wgpu_features, required_wgpu_limits, Camera,
-    RendererBuilder, RendererConfig,
+    required_experimental_features, required_experimental_features_with, required_wgpu_features,
+    required_wgpu_features_with, required_wgpu_limits, Camera, RendererBuilder,
+    RendererConfig,
 };
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
-use helio_pass_gi::{GiPass, PROBES, PROBE_WORDS};
-use helio_pass_mesh_rays::MeshRayPass;
+use helio_pass_gi::{PROBES, PROBE_WORDS};
 
 mod mesh_scene;
 use mesh_scene::{adapter, read, room, scene_db};
@@ -144,12 +144,11 @@ fn a_mesh_scene_s_probes_trace_its_meshes_on_frames_with_a_tlas() {
 #[test]
 fn without_ray_queries_a_mesh_scene_has_no_gi() {
     let Some(adapter) = adapter() else { return };
-    let features =
-        required_wgpu_features(adapter.features()) - wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+    let features = required_wgpu_features_with(adapter.features(), false);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: features,
         required_limits: required_wgpu_limits(adapter.limits()),
-        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        experimental_features: required_experimental_features_with(adapter.features(), false),
         ..Default::default()
     }))
     .unwrap();

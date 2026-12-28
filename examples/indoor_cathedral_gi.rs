@@ -159,10 +159,7 @@ struct AppState {
     /// `HELIO_STILL=1`: the lights hold still (no flicker; their rows are
     /// still written every frame, unchanged). `HELIO_STILL=2`: and their
     /// rows stop being written after 60 frames, so the scene's buffers hold
-    /// and a reference path tracer's sum keeps accumulating. (With nothing
-    /// written, the meshes' occlusion culling keeps the pews, altar and
-    /// chandeliers culled: an open fault of the Hi-Z history, rendering.md
-    /// section 4, so compare the real-time image of a `1` run.)
+    /// and a reference path tracer's sum keeps accumulating.
     still: u32,
     lights_written: u32,
     /// The scene's meshes for ray queries (the GI probes trace them).
@@ -583,8 +580,7 @@ impl ApplicationHandler for App {
             &mut renderer,
             helio_bake_host::bake_scene_from_world(&scene_db.world),
             BakeConfig::fast("indoor_cathedral")
-                .with_store(helio_bake_host::disk_store("bake_cache"))
-                .with_pvs(),
+                .with_store(helio_bake_host::disk_store("bake_cache")),
         )
         .expect("bake the cathedral");
 

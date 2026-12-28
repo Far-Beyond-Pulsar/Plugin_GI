@@ -255,13 +255,11 @@ const GI_HIT_FINER: u32 = 6u;
 const GI_HIT_CLAIMED: u32 = 7u;
 const GI_HIT_CLAIMED_FINER: u32 = 8u;
 
-// A shadow ray from frame point `p` (already off its surface) toward a light
-// sample: `distance` away (a directional light: as far as GI's rays reach),
-// as wide as `width` with no spread (it stands for that patch of surface).
-fn gi_shadow_ray(p: vec3<f32>, sample: LightSample, width: f32, space: u32) -> SceneRay {
-    let off = scene_surface_offset(p, width);
-    let distance = light_sample_distance(sample);
-    let reach = select(max(distance - 2.0 * off, 1e-4), GI_RAY_REACH, distance >= LIGHT_SAMPLE_FAR);
+// A shadow ray from the surface at frame point `p`, leaving it on the side of
+// unit `side`, toward a light sample (a directional light: as far as GI's
+// rays reach), as wide as `width` with no spread (it stands for that patch of
+// surface).
+fn gi_shadow_ray(p: vec3<f32>, side: vec3<f32>, sample: LightSample, width: f32, space: u32) -> SceneRay {
     let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_ALL), space);
-    return SceneRay(p, reach, light_sample_dir(sample), cone);
+    return light_occlusion_ray(p, side, width, light_sample_dir(sample), light_sample_distance(sample), GI_RAY_REACH, cone);
 }

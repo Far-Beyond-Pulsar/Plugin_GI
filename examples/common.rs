@@ -439,7 +439,7 @@ pub fn features() -> helio_feature_api::FeatureSet {
 /// GI's settings `settings` with an A/B run's choices over them
 /// (`helio_pass_gi::GiSettings::with_choices`): `HELIO_GI_<KEY>`, the `gi`
 /// group's setting in capitals (`HELIO_GI_QUALITY=probes`,
-/// `HELIO_GI_PIXEL_REUSE=0`, `HELIO_GI_RADIANCE_CACHE_CELL_ANGLE=80`,
+/// `HELIO_GI_RADIANCE_CACHE_CELL_ANGLE=80`,
 /// `HELIO_GI_REFLECTIONS=off`).
 pub fn gi_settings(settings: helio_pass_gi::GiSettings) -> helio_pass_gi::GiSettings {
     settings

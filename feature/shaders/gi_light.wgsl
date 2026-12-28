@@ -439,7 +439,7 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
             if direct.lit {
                 let p = ray.origin + ray.dir * ray_hits[row].t;
                 let footprint = scene_ray_footprint(ray, ray_hits[row].t);
-                first_ray = gi_shadow_ray(p + direct.side * scene_surface_offset(p, footprint), sample, footprint, space);
+                first_ray = gi_shadow_ray(p, direct.side, sample, footprint, space);
                 first_ask = scene_occlusion_ask(sample.light, scene_hit_origin(ray_hits[row]));
                 pending.light = scene_pack_radiance(direct.light * way);
                 pending.row = waiting;
@@ -467,8 +467,7 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
                     let entry = radiance_cache_entries[cache_list[r / CACHE_RAYS]];
                     var off = n;
                     if radiance_cache_leaves(entry) { off = radiance_cache_entry_off(entry, light_sample_dir(sample)); }
-                    let start = asked.position + off * scene_surface_offset(asked.position, asked.width);
-                    let shadow = gi_shadow_ray(start, sample, asked.width, space);
+                    let shadow = gi_shadow_ray(asked.position, off, sample, asked.width, space);
                     let ask = scene_occlusion_ask(sample.light, 0u);
                     if count == 0u { first_ray = shadow; first_ask = ask; } else { second_ray = shadow; second_ask = ask; }
                     cell.light = scene_pack_radiance(e);

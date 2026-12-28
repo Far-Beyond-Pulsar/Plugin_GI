@@ -4,7 +4,9 @@
 //! the grids is left to the sky. A ray's hit the cache has no light for yet (`gi_hit_probes`): their
 //! light as far as they hold it. Runs on a software adapter only: it never takes the machine's GPU.
 
-const COUNT: u64 = 16;
+use glam::Vec3;
+
+const COUNT: usize = 16;
 
 const KERNEL: &str = r#"
 @group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
@@ -17,7 +19,7 @@ fn gi_irradiance_with(at: vec3<f32>, n: vec3<f32>, visibility: bool) -> vec4<f32
 }
 // The probes about the normal and about the lobe: `at.x` and `at.y`.
 struct GiTurned { irradiance: vec4<f32>, turned: vec3<f32> }
-fn gi_irradiance_turned(at: vec3<f32>, n: vec3<f32>, d: vec3<f32>, visibility: bool) -> GiTurned {
+fn gi_irradiance_turned(at: vec3<f32>, n: vec3<f32>, f: vec3<f32>, d: vec3<f32>, visibility: bool) -> GiTurned {
     return GiTurned(vec4<f32>(vec3<f32>(at.x), 1.0), vec3<f32>(at.y));
 }
 fn light_luminance(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
@@ -74,22 +76,12 @@ fn function(source: &str, name: &str) -> String {
     source[from..to].to_string()
 }
 
-#[test]
-fn a_point_hidden_from_the_probes_takes_neither_the_open_sky_nor_the_survivors_light_in_full() {
-    let Some((device, queue)) = device() else {
-        eprintln!("no software adapter: skipped");
-        return;
-    };
-    let source = format!(
-        "{KERNEL}\n{}\n{}\n{}\n{}",
-        function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_probes"),
-        function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_layer"),
-        function(
-            helio_gi_api::GI_SAMPLE_SNIPPET.source,
-            "gi_irradiance_filled"
-        ),
-        function(include_str!("../shaders/gi_hit.wgsl"), "gi_hit_probes"),
-    );
+/// What `source`'s `main` writes to its `count` rows of `out`.
+fn run(
+    (device, queue): (wgpu::Device, wgpu::Queue),
+    source: String,
+    count: usize,
+) -> Vec<[f32; 4]> {
     #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
@@ -103,7 +95,7 @@ fn a_point_hidden_from_the_probes_takes_neither_the_open_sky_nor_the_survivors_l
         compilation_options: Default::default(),
         cache: None,
     });
-    let size = COUNT * 16;
+    let size = 16 * count as u64;
     let out = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size,
@@ -137,7 +129,26 @@ fn a_point_hidden_from_the_probes_takes_neither_the_open_sky_nor_the_survivors_l
         .map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let mapped = read.slice(..).get_mapped_range().expect("mapped");
-    let v: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+    bytemuck::cast_slice(&mapped).to_vec()
+}
+
+#[test]
+fn a_point_hidden_from_the_probes_takes_neither_the_open_sky_nor_the_survivors_light_in_full() {
+    let Some(gpu) = device() else {
+        eprintln!("no software adapter: skipped");
+        return;
+    };
+    let source = format!(
+        "{KERNEL}\n{}\n{}\n{}\n{}",
+        function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_probes"),
+        function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_layer"),
+        function(
+            helio_gi_api::GI_SAMPLE_SNIPPET.source,
+            "gi_irradiance_filled"
+        ),
+        function(include_str!("../shaders/gi_hit.wgsl"), "gi_hit_probes"),
+    );
+    let v = run(gpu, source, COUNT);
     assert_eq!(v[0], [1.0, 1.0, 1.0, 1.0], "held: the probes' light");
     assert_eq!(
         v[1],
@@ -188,4 +199,63 @@ fn a_point_hidden_from_the_probes_takes_neither_the_open_sky_nor_the_survivors_l
     );
     near(14, 5.0, "a point no probe sees: the surface's own");
     near(15, 0.0, "no light at the surface: none");
+}
+
+/// The probes' light on a surface a normal map turned off its face is what
+/// comes from above both: the integral of their radiance times the cosine
+/// over that part of the sphere. One turned to look into the ground by 45
+/// degrees took the ground's own light, four times its due on the edges of a
+/// cathedral's paving.
+#[test]
+fn a_bumped_surface_takes_no_light_of_the_probes_from_under_its_face() {
+    let Some(gpu) = device() else {
+        eprintln!("no software adapter: skipped");
+        return;
+    };
+    let face = Vec3::Y;
+    let normals =
+        [0.0f32, 0.4, 1.0, 1.5, 2.6].map(|t| Vec3::new(t.sin() * 0.6, t.cos(), t.sin() * 0.8));
+    // Radiance 1 + l . w, brighter from below and from the side.
+    let l = Vec3::new(0.3, -0.5, 0.2);
+    let mut main = String::new();
+    for (i, n) in normals.iter().enumerate() {
+        main += &format!(
+            "    out[{i}] = gi_sh_basis_on(vec3<f32>({:?}, {:?}, {:?}), vec3<f32>(0.0, 1.0, 0.0));\n",
+            n.x, n.y, n.z
+        );
+    }
+    let source = format!(
+        "@group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;\n\
+         const GI_PI: f32 = 3.14159265;\n{}\n{}\n@compute @workgroup_size(1)\nfn main() {{\n{main}}}\n",
+        function(helio_gi_api::GI_COMMON_SNIPPET.source, "gi_sh_basis"),
+        function(helio_gi_api::GI_SAMPLE_SNIPPET.source, "gi_sh_basis_on"),
+    );
+    let v = run(gpu, source, normals.len());
+    // The light as the probes hold it: the harmonics of irradiance / pi (the
+    // cosine leaves the first band whole and two thirds of the second).
+    let light = [
+        1.0 / 0.282095,
+        l.y / 0.488603 / 1.5,
+        l.z / 0.488603 / 1.5,
+        l.x / 0.488603 / 1.5,
+    ];
+    for (n, basis) in normals.iter().zip(&v) {
+        const STEPS: u32 = 400;
+        let mut sum = 0.0;
+        for i in 0..STEPS * 2 * STEPS {
+            let y = 1.0 - (2.0 * (i / (2 * STEPS)) as f32 + 1.0) / STEPS as f32;
+            let a = std::f32::consts::PI * ((i % (2 * STEPS)) as f32 + 0.5) / STEPS as f32;
+            let w = Vec3::new(
+                (1.0 - y * y).sqrt() * a.cos(),
+                y,
+                (1.0 - y * y).sqrt() * a.sin(),
+            );
+            if w.dot(face) > 0.0 {
+                sum += f64::from((1.0 + l.dot(w)) * w.dot(*n).max(0.0));
+            }
+        }
+        let want = sum as f32 * 4.0 / (2 * STEPS * STEPS) as f32;
+        let have: f32 = basis.iter().zip(light).map(|(b, l)| b * l).sum();
+        assert!((have - want).abs() < 2e-3, "normal {n}: {have}, not {want}");
+    }
 }
