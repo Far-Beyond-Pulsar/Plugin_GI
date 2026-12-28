@@ -14,7 +14,6 @@ use helio::{
     required_wgpu_features, required_wgpu_limits,
 };
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
-use helio_pass_denoise::RadianceDenoisePass;
 use helio_pass_gi::{GiSettings, ReflectionQuality};
 use helio_pass_reference::ReferenceSettings;
 

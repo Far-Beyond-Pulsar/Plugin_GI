@@ -471,6 +471,9 @@ fn cache_select(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
             goes = atomicAdd(&cache_plan[PLAN_EVICT_TAKEN], 1u) < atomicLoad(&cache_plan[PLAN_EVICT_SHARE]);
         }
         if goes {
+            // Its value too: a claim shows its key before the whole entry is
+            // written, and a reader beside it would take this cell's light.
+            radiance_cache_entries[s].history = 0u;
             atomicStore(&radiance_cache_slots[s].state, 0u);
             cache_life[s] = LIFE_NONE;
         } else {

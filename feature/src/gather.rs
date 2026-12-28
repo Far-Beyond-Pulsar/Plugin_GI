@@ -27,7 +27,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
 use helio_core::graph::ports::{
-    Access, Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture, TextureType,
+    Access, Buffer, Contract, Io, Opt, Port, PortDecl, Texture, TextureType,
 };
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
@@ -76,6 +76,9 @@ impl GatherConfig {
 /// switched on or off reaches every texel's confidence within this many
 /// frames (67 ms at 60 Hz), at a quarter more rays.
 pub const RETRACE_PERIOD: u32 = 4;
+/// The side, in texels, of the tiles whose re-traced rays say together how much
+/// their light changed (`gather_validate`).
+const VALIDATE_TILE: u32 = 16;
 /// The rays a texel that sees a surface new to the view takes beside its own,
 /// at most: with them its first frame is worth 8 of the 32 the denoiser's
 /// history holds, its noise twice a settled texel's and not 5.7 times.
@@ -93,7 +96,7 @@ const LAMPS_WEIGHED: u32 = 4;
 pub const OCCLUSION_START: f32 = 0.002;
 
 /// A kept ray's bytes (`GatherKept`).
-const KEPT_BYTES: u64 = 36;
+const KEPT_BYTES: u64 = 40;
 /// A texel's hit light's bytes (`GatherHitLight`).
 const HIT_LIGHT_BYTES: u64 = 40;
 
@@ -151,11 +154,11 @@ const GATHER_EMISSION: Contract<Buffer> = column("gi_gather_emission", 8);
 const GATHER_GUIDE: Contract<Buffer> = column("gi_gather_guide", GUIDE_CELL_BYTES);
 /// `GuideCell`'s bytes, the cells the guide holds (`GUIDE_CELLS`) and its rows:
 /// theirs and the scene's (`GUIDE_SCENE`).
-const GUIDE_CELL_BYTES: u64 = 276;
-const GUIDE_CELLS: u32 = 8192;
-const GUIDE_CELL_ROWS: u64 = GUIDE_CELLS as u64 + 1;
+pub(crate) const GUIDE_CELL_BYTES: u64 = 276;
+pub(crate) const GUIDE_CELLS: u32 = 8192;
+pub(crate) const GUIDE_CELL_ROWS: u64 = GUIDE_CELLS as u64 + 1;
 /// `GuideTold`'s bytes: what a frame's texels tell a cell.
-const GUIDE_TOLD_BYTES: u64 = 140;
+pub(crate) const GUIDE_TOLD_BYTES: u64 = 140;
 /// `GatherNew`'s bytes before its texels.
 const NEW_TEXELS_HEAD: u64 = 16;
 
@@ -188,7 +191,7 @@ const TAGS: u32 = 4;
 const PIXELS_SAMPLED: u32 = 8;
 
 /// The snippets `gi_gather.wgsl` is built with.
-pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 22] = [
+pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 23] = [
     HASH_SNIPPET,
     SKY_SNIPPET,
     SKY_RADIANCE_SNIPPET,
@@ -211,11 +214,15 @@ pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 22] = [
     GI_RAYS_SNIPPET,
     GI_HIT_SNIPPET,
     GI_GUIDE_SNIPPET,
+    GI_GUIDE_LEARN_SNIPPET,
 ];
 
-/// The guide's WGSL (`gi_guide.wgsl`, `//!use gi_guide`).
+/// The guide's WGSL (`gi_guide.wgsl`, `//!use gi_guide`), and what teaches it
+/// (`gi_guide_learn.wgsl`).
 const GI_GUIDE_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use gi_guide", "../shaders/gi_guide.wgsl");
+const GI_GUIDE_LEARN_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use gi_guide_learn", "../shaders/gi_guide_learn.wgsl");
 
 fn module(device: &wgpu::Device) -> wgpu::ShaderModule {
     helio_core::shader::module_with(
@@ -1118,7 +1125,6 @@ pub struct GiGatherHitsPass {
     decls: Vec<PortDecl>,
     io: HitsPorts,
     signal: Signal,
-    stream: Stream,
     batch: LightBatch,
     pdf_batch: LightPdfBatch,
     hit_samples: u32,
@@ -1221,7 +1227,6 @@ impl GiGatherHitsPass {
             no_tree: no_tree(device),
             cache: helio_core::gpu_cache::GpuCache::new(),
             signal,
-            stream,
             batch,
             pdf_batch,
             hit_samples: hit_samples.clamp(1, 16),
@@ -1810,7 +1815,7 @@ impl RenderPass for GiGatherSignalPass {
         let mut cmds = ctx.graphics_cmds();
         let groups = Groups::Of([traced[0].div_ceil(8), traced[1].div_ceil(8)]);
         // The tiles of the re-traced rays, moved by up to a tile less a texel.
-        let tiles = Groups::Of([(traced[0] + 7).div_ceil(8), (traced[1] + 7).div_ceil(8)]);
+        let tiles = Groups::Of(traced.map(|side| (side + VALIDATE_TILE - 1).div_ceil(VALIDATE_TILE)));
         let cells = Groups::Of(stream_rows(GUIDE_CELLS));
         for (scope, stages) in [
             ("GI gather: validate", &[(&self.validate, tiles)][..]),
@@ -1992,8 +1997,12 @@ mod tests {
         }
         // The flags and constants the shader shares with this file.
         let cells = format!("const GUIDE_CELLS: u32 = {GUIDE_CELLS}u;");
+        let tile = format!("const VALIDATE_TILE: u32 = {VALIDATE_TILE}u;");
+        let least = format!("const CACHE_LEAST: u32 = {}u;", crate::cache::HISTORY_MIN);
         for line in [
             cells.as_str(),
+            tile.as_str(),
+            least.as_str(),
             "const GATHER_HAS_PREVIOUS: u32 = 1u;",
             "const GATHER_TAGS: u32 = 4u;",
             "const GATHER_PIXELS_SAMPLED: u32 = 8u;",

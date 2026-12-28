@@ -464,11 +464,9 @@ resolve the probes). Frame contracts only (`gather.rs`, `gi_gather.wgsl`):
    rays compacted into the stream `gi_pixels_shadow`, each row asking
    about its sample's light and naming the hit it leaves
    (`scene_occlusion_ask`). The tracers answer.
-5. **`GiGatherSignalPass`**: `gather_validate` (the re-traced rays: one that
-   now meets something else, or ends in a cache cell that started over since,
-   carries light that is gone; the confidence written for the denoiser is
-   what the 8x8 texels round about, shifted each frame, keep of their light:
-   one less the changed rays' share of it) and `gather_signal` (each
+5. **`GiGatherSignalPass`**: `gather_validate` (the re-traced rays: how much
+   of their light changed, below; the confidence written for the denoiser is
+   what the 16x16 texels round about, shifted each frame, keep of theirs) and `gather_signal` (each
    texel's rays' light, their mean where it sent more than one, and what the
    lamps' rays bring it; the probes' irradiance where it has no ray), written
    as the denoiser's irradiance signal (`denoise_irradiance_add`), the hit
@@ -503,6 +501,34 @@ reach, and never darkens twice (the near field keeps each block's mean).
 Constants' derivations: `gather.rs`'s docs and Helio's `rendering.md`,
 section 5, "Indirect diffuse at a pixel" (with the measured cost and error
 of each setting).
+
+**What is a change of light.** The denoiser's history of 32 frames is worth what
+the confidence leaves of it, and little is enough to lose it: a change of 3%
+keeps four frames (`denoise_history_kept`). A quarter of the texels send last
+frame's ray again. Two things say its light changed:
+
+- *The cache cell it ends in started again*: the cell's own test found its light
+  moved. Every such ray counts: a lamp that goes out takes the cells' light one
+  by one, one ray or none of a tile's 64 a frame. A cell's count of updates falls
+  for another reason too, its history following its noise between 16 and 64: only
+  a part of it that falls below the 16 has started again.
+- *It meets something else.* Through leaves a ray does so each time: whether a
+  cut-out stops it is drawn by its cover over the ray's width, and leaves move.
+  As many such rays bring more than before as bring less. So these count by how
+  far their sum leans one way, past three times what chance makes of as many: a
+  door that shuts takes light from them all.
+
+A texel tells the denoiser the mean of its last eight frames' changes
+(`CHANGE_FRAMES`, kept with its ray). The denoiser takes a share for what every
+frame changes, so one ray of 64 wrong once in a while would leave ten frames; over
+eight frames it leaves all, and a lamp going out cell by cell is the same in the
+mean. Light that leaves at once leaves two frames, and few for as long as the
+cells take to find the new light.
+
+Taken each for a change, either left under eight frames of history over most of
+Bistro's awning with nothing in it moving, and single rays showed as soft spots.
+An object that takes less than about a seventh of a place's light is not told from
+chance by a tile's 64 rays: its light then leaves over the history's 32 frames.
 
 **What a lamp lights close by.** A lamp without extent lights a surface at
 distance d by 1/d^2, so the hand's breadth of ceiling over a pendant holds
@@ -540,6 +566,10 @@ density of the whole mixture along the ray, whichever drew it. So the mean is
 the integral's whatever the guide holds, wrong or old; a place's ray brings at
 most `S + 1/2` times the mean, and a cosine ray counts at most `1 + 2S`, 3
 times, what it would alone.
+A cone reaches past its place's finds: to the corner of an evenly bright square
+and by twice what the middle, the mean of up to 16 finds, may be off
+(`guide_margin`). What lies outside is left to the cosine: a spot whose corner did
+brought 0.98 of its light in the mean of runs, down to 0.94, now 1.01.
 
 A place is where the rays that find it cross, not where they end
 (`guide_off`): a street through a window lies at many distances, and the mean
@@ -565,7 +595,14 @@ the cell, this one's ray has already left by the board's.
 The first finds of a place come before any cone. What one sample of a texel (a
 ray, or what the lamps' rays bring it) brings over 4 times what the texel gets
 is taken from it (`guide_keeps`): at the end of a history of 32 frames an
-eighth of its light, which no eye finds on a wall. What it gets (`guide_gets`)
+eighth of its light, which no eye finds on a wall. A ray is held to it by what
+it would bring if the cosine alone sent the rays (`guide_most`), the measure by
+which a place is learned: what is cut is what the guide goes on to learn. By
+what the ray counts, up to 3 times that, a wall filling a sixth of a floor's view
+was cut with every ray and never learned, and its colour went to all the floor
+round it: before a red and a green wall in the sun the floor had 0.69 and 0.58 of
+their light; now 0.94 and 0.78 (`gi_bounce_takes_each_material_s_colour`, 320x180,
+against no limit). What it gets (`guide_gets`)
 is the mean of its own late frames, the cell's mean counting for 8 more, so a
 wall in the sun beside a dark room raises its own limit in a few frames and
 keeps its light, and one in the shade has a low one.
@@ -625,7 +662,7 @@ atomics) are two buffers. Every texel looks its cell up in the first, plain:
 an atomic read costs 2.4 times a plain one on Vulkan and 3.5 times on DirectX 12
 (reads scattered over 4 MiB, on an RTX Spark laptop).
 
-Memory: 408 bytes a cell, 816 KiB, whatever the scene. A frame: up to 8 cones
+Memory: 416 bytes a cell, 3.3 MiB, whatever the scene. A frame: up to 8 cones
 a density (a texel's ray, and each lamps' hit it weighs), the atomics of what
 a ray tells its cell, and three passes over the 8192 cells. Checked against the
 integral for the sun through a hole 10 cm wide, and for a street and the sky
@@ -659,6 +696,25 @@ rays there are. It claims a specular
 layer after screen-space and planar reflections; with both on, none is left
 and it logs that it is off. The design and what is open: Helio
 `docs/architecture/rendering.md`, section 6.
+
+**A rough lobe has a guide too.** A lobe wider than what one find stands for
+(`lobe_is_wide`) meets a small bright place as rarely as the gather's cosine
+does: walking through Bistro's bar its polished wall was full of pale spots, gone
+with traced reflections off. So these rays have the guide's code
+(`gi_guide.wgsl`, `gi_guide_learn.wgsl`) with cells of their own: what brings a
+lobe its light is not what brings the cosine its. A ray goes to a place with the
+same probability, else by the lobe, and counts by the lobe's density over the
+mixture's. A place the lobe finds as often by itself gets none (`texel_lobe`: a
+mirror's image keeps every ray). What a sample brings past 4 times what its cell
+gets is taken, owed and given back as the gather's is, but by the cell's mean, not
+by the texel's own late frames: Bistro's lamps stand in their bulbs, a centimetre
+from glass that is then a million times as bright as the room, and a texel whose
+lobe met it raised its own limit with each find until it was a white disc, for
+hundreds of frames under a still camera. By the cell's mean the discs are gone and
+the light is within 0.06 of what it was (the bar's door, panelling, front and wall,
+over the path tracer's). A narrower lobe finds the same as its neighbours each time
+and has none of this. It costs three passes over 8192 cells and their 3.3 MiB, where
+reflections are traced.
 
 ## Costs
 

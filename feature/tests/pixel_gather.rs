@@ -23,7 +23,6 @@ use helio_pass_gi::{GiQuality, GiSettings};
 mod mesh_scene;
 use mesh_scene::{
     adapter, furnace, indirect, read, read_texture, room, room_light, scene_db, spawn_box,
-    spawn_glowing_box,
 };
 
 const SIZE: u32 = 64;
@@ -262,12 +261,17 @@ impl Run {
     /// frames moves by less than 0.5% from the 64 before (a scene whose
     /// frames are noisy and whose cache warms slowly, one plain ray a block
     /// in a mostly dark room lit by bounces, settles on its means rather than
-    /// on single frames).
-    fn settle_means(&mut self, what: &str) -> f32 {
+    /// on single frames). Less than `least` counts as that much: light that is to
+    /// be none has no level of its own to settle on.
+    fn settle_means(&mut self, what: &str, least: f32) -> f32 {
         let start = Instant::now();
         let mut history: Vec<f32> = Vec::new();
         loop {
-            assert!(start.elapsed() < GUARD, "{what}: did not settle");
+            assert!(
+                start.elapsed() < GUARD,
+                "{what}: did not settle ({:?})",
+                &history[history.len().saturating_sub(8)..]
+            );
             self.frame();
             let Some(image) = self.indirect() else {
                 continue;
@@ -282,7 +286,8 @@ impl Run {
                 let n = history.len();
                 let last = history[n - 64..].iter().sum::<f32>() / 64.0;
                 let before = history[n - 128..n - 64].iter().sum::<f32>() / 64.0;
-                if last > 0.0 && (last - before).abs() <= 0.005 * last {
+                let within = 0.005 * last.max(least);
+                if within > 0.0 && (last - before).abs() <= within {
                     eprintln!("{what}: settled after {} frames at {last}", self.frames);
                     return last;
                 }
@@ -614,7 +619,7 @@ fn a_lamp_s_patch_lights_the_floor_as_the_integral_says_and_evenly() {
         ) else {
             return;
         };
-        run.settle_means(&format!("bulb {bulb}"));
+        run.settle_means(&format!("bulb {bulb}"), 0.0);
         let ceiling = ceiling(bulb);
         // The gather's own estimate: the denoiser carries light a few texels
         // over the screen's shadow edge, which no surface marks.
@@ -777,14 +782,19 @@ fn a_sunlit_spot_lights_the_floor_as_the_integral_says_and_evenly() {
             (samples.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / count).sqrt() / mean;
         let most = samples.iter().copied().fold(0.0, f32::max) / mean;
         brightest = brightest.max(most * mean);
-        eprintln!("sunlit spot: {} frames, a sample spreads by {spread:.3} of the mean, {most:.1} of it at most", run.frames);
+        eprintln!(
+            "sunlit spot: {} frames, a sample spreads by {spread:.3} of the mean, {most:.1} of it at most",
+            run.frames
+        );
         if spread < 3.0 {
             break;
         }
     }
     // What was taken from the first finds goes back over the next frames.
     run.signal_mean(224);
-    let image = run.signal_mean(256);
+    // (The means of 32 frames differ by some 5%, a few finds each: this many
+    // hold the mean to 1.5%.)
+    let image = run.signal_mean(768);
     let width = (image.len() as f64).sqrt() as usize;
     let reach = 1.4 * (0.8f32).tan();
     let across = |x: usize| ((x as f32 + 0.5) / width as f32 * 2.0 - 1.0) * reach;
@@ -1072,23 +1082,10 @@ fn a_light_switched_off_lowers_the_confidence() {
     let light = light.unwrap();
     // What is left of a history, by the texels that met something.
     let mut left: Vec<f32> = Vec::new();
-    fn holds(run: &Run, left: &mut Vec<f32>) -> f32 {
-        let [s0, s1] = run.signal().unwrap();
-        left.resize(s0.len() / 4, 1.0);
-        let (mut sum, mut texels) = (0.0, 0.0f32);
-        for ((left, a), b) in left.iter_mut().zip(s0.chunks(4)).zip(s1.chunks(4)) {
-            if a[3] < 60000.0 {
-                *left *= b[3];
-                sum += *left;
-                texels += 1.0;
-            }
-        }
-        sum / texels.max(1.0)
-    }
     let mut steady = 1.0;
     for _ in 0..32 {
         run.frame();
-        steady = holds(&run, &mut left);
+        steady = history_left(&run, &mut left);
     }
     eprintln!("lit: {steady:.3} of a history left after 32 frames");
     assert!(steady > 0.9, "{steady} of a history left in steady light");
@@ -1099,7 +1096,7 @@ fn a_light_switched_off_lowers_the_confidence() {
     loop {
         assert!(start.elapsed() < GUARD, "the light stays");
         run.frame();
-        let kept = holds(&run, &mut left);
+        let kept = history_left(&run, &mut left);
         let Some(image) = run.indirect() else {
             continue;
         };
@@ -1123,6 +1120,91 @@ fn a_light_switched_off_lowers_the_confidence() {
             return;
         }
     }
+}
+
+/// What this frame's confidence leaves of a history, `left` what the frames
+/// before it did a texel, by the texels that met something.
+fn history_left(run: &Run, left: &mut Vec<f32>) -> f32 {
+    let [s0, s1] = run.signal().unwrap();
+    left.resize(s0.len() / 4, 1.0);
+    let (mut sum, mut texels) = (0.0, 0.0f32);
+    for ((left, a), b) in left.iter_mut().zip(s0.chunks(4)).zip(s1.chunks(4)) {
+        if a[3] < 60000.0 {
+            *left *= b[3];
+            sum += *left;
+            texels += 1.0;
+        }
+    }
+    sum / texels.max(1.0)
+}
+
+/// Leaves that move are no change of light. A layer of dark plates hangs under
+/// the ceiling, each there or not by a draw a frame (a canopy in the wind, or its
+/// cut-outs, whose cover a ray draws): most rays that leave upward meet something
+/// else than the frame before, and the light is the same. The denoiser keeps its
+/// history. Then the plates all go and all come back at once, the ceiling's light
+/// with them: it does not.
+#[test]
+fn leaves_that_move_leave_the_history_and_a_lid_that_shuts_does_not() {
+    const ACROSS: u32 = 8;
+    let side = 10.0 / ACROSS as f32;
+    let there = |k: u32| {
+        Vec3::new(
+            ((k % ACROSS) as f32 + 0.5) * side - 5.0,
+            3.6,
+            ((k / ACROSS) as f32 + 0.5) * side - 5.0,
+        )
+    };
+    let away = Vec3::new(0.0, 20.0, 0.0);
+    let mut plates = Vec::new();
+    let Some(mut run) = Run::new(GiQuality::Pixels(TraceBlock::Four), room_camera(), |w| {
+        room(w);
+        let half = Vec3::new(0.49 * side, 0.02, 0.49 * side);
+        plates.extend((0..ACROSS * ACROSS).map(|k| spawn_box(w, there(k), half, [0.02; 3])));
+    }) else {
+        return;
+    };
+    let set = |run: &mut Run, shown: &dyn Fn(u32) -> bool| {
+        for (k, plate) in plates.iter().enumerate() {
+            let k = k as u32;
+            let at = if shown(k) { there(k) } else { away + there(k) };
+            mesh_scene::place(&mut run.scene.world, *plate, at);
+        }
+        run.frame();
+    };
+    let drawn = |frame: u64, k: u32| {
+        let hash = (frame as u32).wrapping_mul(73_856_093) ^ k.wrapping_mul(19_349_663);
+        (hash.wrapping_mul(2_654_435_761) >> 16) & 1 == 0
+    };
+    // The cache learns the plates and the ceiling.
+    let start = Instant::now();
+    while run.signal().is_none() || run.frames < 192 {
+        assert!(start.elapsed() < GUARD, "the graph compiles");
+        let frame = run.frames;
+        set(&mut run, &|k| drawn(frame, k));
+    }
+    let mut left = Vec::new();
+    let mut moving = 1.0;
+    for _ in 0..32 {
+        let frame = run.frames;
+        set(&mut run, &|k| drawn(frame, k));
+        moving = history_left(&run, &mut left);
+    }
+    eprintln!("leaves that move: {moving:.3} of a history left after 32 frames");
+    for _ in 0..32 {
+        set(&mut run, &|_| false);
+    }
+    left.clear();
+    let mut shut = 1.0;
+    // (A change is told over eight frames, `CHANGE_FRAMES`.)
+    for _ in 0..16 {
+        set(&mut run, &|_| true);
+        shut = history_left(&run, &mut left);
+    }
+    eprintln!("a lid that shuts: {shut:.3} of a history left");
+    assert!(moving > 0.8, "{moving} of a history left under moving leaves");
+    // (The mean of all texels, of which most see little of the ceiling.)
+    assert!(shut < 0.95, "{shut} of a history left under a lid that shut");
 }
 
 /// A field of blocks 12 cm wide at hashed heights (a clutter of unlike
@@ -1207,7 +1289,7 @@ fn a_short_history_leans_on_the_probes_and_a_settled_one_shows_its_own() {
         images.windows(2).map(|w| apart(&w[1], &w[0])).sum::<f32>() / 8.0
     };
     let young = changes(&mut run);
-    run.settle_means("after the cut");
+    run.settle_means("after the cut", 0.0);
     // A full history at every pixel: at a sixteenth a pixel's own samples
     // add about a sixteenth of one a frame, the history holds 32.
     for _ in 0..640 {
@@ -1289,6 +1371,10 @@ fn the_near_field_shrinks_with_the_block() {
 /// floor's albedo: what the floor sends out.
 const TILTED_FLOOR: f32 = 0.5 * 100.0 / (2.5 * 2.5);
 
+/// How much of its own light a tilted floor may show at most: none, but for
+/// what the numbers' formats round.
+const TILTED_LEAST: f32 = 1e-3 * TILTED_FLOOR;
+
 /// A flat grey floor of roughness `roughness` under a lamp in a black room,
 /// seen from above through a field of view `view` radians wide, its normals
 /// tilted by `tilt`. Nothing else is lit, so nothing but the lamp lights the
@@ -1348,11 +1434,11 @@ fn a_tilted_normal_brings_no_light_out_of_its_own_surface() {
     let Some(mut run) = tilted_floor(std::f32::consts::FRAC_PI_4, 1.0, 1.0) else {
         return;
     };
-    run.settle_means("tilted floor");
+    run.settle_means("tilted floor", TILTED_LEAST);
     let image = run.signal_mean(32);
     let mean = image.iter().sum::<f32>() / image.len() as f32;
     eprintln!("tilted floor: {mean} of the {TILTED_FLOOR} it sends out");
-    assert!(mean < 1e-3 * TILTED_FLOOR, "{mean} of {TILTED_FLOOR}");
+    assert!(mean < TILTED_LEAST, "{mean} of {TILTED_FLOOR}");
 }
 
 /// Nor does a floor show its own light in its gloss: a smooth one, its
@@ -1365,8 +1451,8 @@ fn a_tilted_normal_reflects_no_light_of_its_own_surface() {
     let Some(mut run) = tilted_floor(55f32.to_radians(), 0.05, 0.6) else {
         return;
     };
-    run.settle_means("tilted glossy floor");
+    run.settle_means("tilted glossy floor", TILTED_LEAST);
     let mean = run.reflections().unwrap().max_element();
     eprintln!("tilted glossy floor: reflects {mean} of the {TILTED_FLOOR} it sends out");
-    assert!(mean < 1e-3 * TILTED_FLOOR, "{mean} of {TILTED_FLOOR}");
+    assert!(mean < TILTED_LEAST, "{mean} of {TILTED_FLOOR}");
 }
