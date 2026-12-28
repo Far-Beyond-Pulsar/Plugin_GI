@@ -276,8 +276,18 @@ fn guide_part(sum: f32) -> f32 {
 
 // Whether cell `cell` has learned from a frame: until then its texels go by its
 // board.
+// (It and `guide_new` read a row whatever `cell` is, the scene's for GUIDE_NONE,
+// so the buffer needs that row: Mesa's software driver crashes on a read behind
+// a short circuit that no invocation takes.)
 fn guide_learned(cell: u32) -> bool {
-    return cell != GUIDE_NONE && guide[cell].frames > 0u;
+    let frames = guide[min(cell, GUIDE_SCENE)].frames;
+    return cell != GUIDE_NONE && frames > 0u;
+}
+
+// Whether cell `cell` has no unit to count in yet (GUIDE_NONE: it has none).
+fn guide_new(cell: u32) -> bool {
+    let unit = guide[min(cell, GUIDE_SCENE)].unit;
+    return cell == GUIDE_NONE || unit <= 0.0;
 }
 
 // The guide as surface point `x` (normal `n`) of the cell `cell`, which `at`
