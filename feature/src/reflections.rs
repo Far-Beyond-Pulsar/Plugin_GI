@@ -142,7 +142,7 @@ const REFLECT_FRAME: Contract<Buffer> = column("gi_reflect_frame", FRAME_BYTES);
 /// (`gi_guide.wgsl`), learned from their rays and kept across frames.
 const REFLECT_GUIDE: Contract<Buffer> = column("gi_reflect_guide", GUIDE_CELL_BYTES);
 const REFLECT_HIT_LIGHT: Contract<Buffer> = column("gi_reflect_hit_light", HIT_LIGHT_BYTES);
-const REFLECT_HIT_HEAD: Contract<Buffer> = column("gi_reflect_hit_head", 4);
+const REFLECT_KEPT: Contract<Buffer> = column("gi_reflect_kept", 8);
 /// `ReflectOwnHit`'s bytes (`gi_reflect.wgsl`).
 const HIT_LIGHT_BYTES: u64 = 112;
 
@@ -295,7 +295,7 @@ struct ReflectRows {
     paths: wgpu::Buffer,
     lights: LightBatchBuffers,
     hit_light: wgpu::Buffer,
-    hit_head: wgpu::Buffer,
+    kept: wgpu::Buffer,
 }
 
 /// The kernel that closes a packed stream: its header from its count, and its
@@ -352,7 +352,7 @@ struct RaysPorts {
     frame: Port<Buffer>,
     paths: Port<Buffer>,
     hit_light: Port<Buffer>,
-    hit_head: Port<Buffer>,
+    kept: Port<Buffer>,
     lights: LightBatchPorts,
     out: PathPorts,
 }
@@ -400,7 +400,7 @@ impl GiReflectRaysPass {
             frame: io.publish("gi_reflect_frame", REFLECT_FRAME),
             paths: io.publish("gi_reflect_paths", REFLECT_PATHS),
             hit_light: io.publish("gi_reflect_hit_light", REFLECT_HIT_LIGHT),
-            hit_head: io.publish("gi_reflect_hit_head", REFLECT_HIT_HEAD),
+            kept: io.publish("gi_reflect_kept", REFLECT_KEPT),
             lights: batch.declare_owner(&mut io),
             out: out.declare(&mut io),
         };
@@ -497,7 +497,7 @@ impl RenderPass for GiReflectRaysPass {
         let ReflectRows {
             paths,
             lights,
-            hit_head,
+            kept,
             ..
         } = &*self.rows.insert(ReflectRows {
             paths: ctx.lease_buffer(self.io.paths, "GI reflect paths", u64::from(n) * PATH_BYTES),
@@ -507,8 +507,7 @@ impl RenderPass for GiReflectRaysPass {
                 "GI reflect hit light",
                 u64::from(cap) * HIT_LIGHT_BYTES,
             ),
-            hit_head: ctx.lease_buffer(
-                self.io.hit_head, "GI reflect hit head", u64::from(n) * 4),
+            kept: ctx.lease_buffer(self.io.kept, "GI reflect kept", u64::from(n) * 8),
         });
         let face = ctx.view(self.io.face);
         let mut entries = surface_bindings(&self.frame, ctx.camera, &g).to_vec();
@@ -524,7 +523,7 @@ impl RenderPass for GiReflectRaysPass {
                 .as_ref()
                 .expect("gi_reflections has origins"),
         ));
-        entries.push(entry(42, hit_head));
+        entries.push(entry(42, kept));
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
@@ -565,7 +564,7 @@ impl RenderPass for GiReflectRaysPass {
             ports.publish_buffer(self.io.guide, &self.guide);
             ports.publish_buffer(self.io.paths, &rows.paths);
             ports.publish_buffer(self.io.hit_light, &rows.hit_light);
-            ports.publish_buffer(self.io.hit_head, &rows.hit_head);
+            ports.publish_buffer(self.io.kept, &rows.kept);
             rows.lights.publish(&self.io.lights, ports);
             self.out.publish(&self.io.out, ports);
         }
@@ -1079,7 +1078,7 @@ impl RenderPass for GiReflectLightPass {
 struct ReflectShadowPorts {
     frame: Port<Buffer>,
     hit_light: Port<Buffer>,
-    hit_head: Port<Buffer>,
+    kept: Port<Buffer>,
     light_header: Port<Buffer>,
     samples: Port<Buffer>,
     shadows: StreamPorts,
@@ -1137,7 +1136,7 @@ impl GiReflectShadowPass {
         let ports = ReflectShadowPorts {
             frame: io.optional("gi_reflect_frame", REFLECT_FRAME),
             hit_light: io.modify("gi_reflect_hit_light", REFLECT_HIT_LIGHT, kept),
-            hit_head: io.modify("gi_reflect_hit_head", REFLECT_HIT_HEAD, kept),
+            kept: io.modify("gi_reflect_kept", REFLECT_KEPT, kept),
             light_header: io.optional(batch.header, batch.header_contract()),
             samples: io.optional(batch.samples, batch.samples_contract()),
             shadows: shadows.declare_owner(&mut io),
@@ -1171,10 +1170,10 @@ impl RenderPass for GiReflectShadowPass {
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.answers.begin();
         self.buffers = None;
-        let (Some(frame), Some(hit_light), Some(hit_head), Some(light_header), Some(samples)) = (
+        let (Some(frame), Some(hit_light), Some(kept), Some(light_header), Some(samples)) = (
             written(ctx, self.io.frame),
             written(ctx, self.io.hit_light),
-            written(ctx, self.io.hit_head),
+            written(ctx, self.io.kept),
             written(ctx, self.io.light_header),
             written(ctx, self.io.samples),
         ) else {
@@ -1211,7 +1210,7 @@ impl RenderPass for GiReflectShadowPass {
                     entry(37, &buffers.rays),
                     entry(38, &buffers.hits),
                     entry(40, &buffers.header),
-                    entry(42, &hit_head),
+                    entry(42, &kept),
                 ],
             },
         );
@@ -1248,7 +1247,7 @@ struct ReflectResolvePorts {
     frame: Port<Buffer>,
     paths: Port<Buffer>,
     hit_light: Port<Buffer>,
-    hit_head: Port<Buffer>,
+    kept: Port<Buffer>,
     shadow_hits: Port<Buffer>,
     signal: [Port<Texture>; 2],
 }
@@ -1312,7 +1311,7 @@ impl GiReflectResolvePass {
             frame: io.optional("gi_reflect_frame", REFLECT_FRAME),
             paths: io.optional("gi_reflect_paths", REFLECT_PATHS),
             hit_light: io.optional("gi_reflect_hit_light", REFLECT_HIT_LIGHT),
-            hit_head: io.optional("gi_reflect_hit_head", REFLECT_HIT_HEAD),
+            kept: io.optional("gi_reflect_kept", REFLECT_KEPT),
             shadow_hits: io.optional(shadows.hits, shadows.hits_contract()),
             signal: [0, 1].map(|i| io.publish(signal.input(i).name, signal.input(i))),
         };
@@ -1365,14 +1364,14 @@ impl RenderPass for GiReflectResolvePass {
             Some(guide),
             Some(paths),
             Some(hit_light),
-            Some(hit_head),
+            Some(kept),
             Some(shadow_hits),
         ) = (
             written(ctx, self.io.frame),
             written(ctx, self.io.guide),
             written(ctx, self.io.paths),
             written(ctx, self.io.hit_light),
-            written(ctx, self.io.hit_head),
+            written(ctx, self.io.kept),
             written(ctx, self.io.shadow_hits),
         ) else {
             self.outputs = None;
@@ -1418,7 +1417,7 @@ impl RenderPass for GiReflectResolvePass {
             entry(17, &self.answer_buffer),
             entry(36, &hit_light),
             entry(41, &shadow_hits),
-            entry(42, &hit_head),
+            entry(42, &kept),
             entry(43, diffuse.as_ref().unwrap_or(&self.no_diffuse)),
             entry(47, &guide),
             entry(48, &self.told),

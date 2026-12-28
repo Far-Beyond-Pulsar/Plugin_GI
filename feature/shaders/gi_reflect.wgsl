@@ -88,7 +88,7 @@ struct ReflectOwnHit {
     // rgb: path throughput * own_scale before direct light; w: traced_spec_share.
     direct: vec4<f32>,
     // x: texel, y: sides | (space << 16u), z: shadow ray row (`REFLECT_NONE` if none),
-    // w: next node in the texel's `hit_head` list.
+    // w: next node in the texel's list (`ReflectKept::hits`).
     links: vec4<u32>,
     surface: SceneSurface,
 }
@@ -111,6 +111,14 @@ struct ReflectPath {
     throughput: vec3<f32>,
     // The pixel's own ray's direction (`scene_pack_unit`).
     direction: u32,
+}
+
+// What a texel keeps beside its path: the first of its hits that light themselves
+// (`ReflectOwnHit::links`; REFLECT_NONE: none), and how its ray was sent
+// (`sent_pack`).
+struct ReflectKept {
+    hits: atomic<u32>,
+    sent: u32,
 }
 
 @group(0) @binding(0) var<uniform> reflect_frame: ReflectFrame;
@@ -162,7 +170,7 @@ struct ReflectPath {
 @group(0) @binding(38) var<storage, read_write> shadow_hits: array<SceneHit>;
 @group(0) @binding(40) var<storage, read_write> shadow_header: array<atomic<u32>, 4>;
 @group(0) @binding(41) var<storage, read> shadow_answers: array<SceneHit>;
-@group(0) @binding(42) var<storage, read_write> hit_head: array<atomic<u32>>;
+@group(0) @binding(42) var<storage, read_write> kept: array<ReflectKept>;
 // The frame's indirect diffuse (`helio_frame_api::lighting::INDIRECT_DIFFUSE`),
 // or one empty element.
 @group(0) @binding(43) var<storage, read> indirect_diffuse: array<vec2<u32>>;
@@ -291,34 +299,40 @@ fn lobe_is_wide(lobe: Lobe) -> bool {
     return max(lobe.alpha.x, lobe.alpha.y) > GUIDE_REACH;
 }
 
-// What texel `i`'s ray goes by: its cell of the reflections' guide, and the
-// guide as its lobe uses it (README.md, "Reflections").
-struct TexelLobe {
-    at: GuideAt,
-    cell: u32,
-    guide: Guide,
+// The cell of the reflections' guide that texel `i` uses this frame at surface
+// point `x` (normal `n`; README.md, "Reflections").
+fn texel_cell(i: u32, x: vec3<f32>, n: vec3<f32>) -> GuideAt {
+    return guide_cell_at(x, n, distance(x, reflect_frame.eye.xyz), reflect_frame.tuning.y * f32(reflect_frame.info.x),
+        reflect_frame.info.w, i ^ frame_hash(reflect_frame.info.y ^ 0x2545f491u));
 }
 
-// A rough lobe finds a small bright place (a sunlit spot, a window at its edge)
-// as rarely as the gather's cosine does, and each find was a pale dot. A place
-// wider than the lobe is there gets no rays: the lobe's own find it.
-fn texel_lobe(i: u32, x: vec3<f32>, n: vec3<f32>, lobe: Lobe) -> TexelLobe {
-    let at = guide_cell_at(x, n, distance(x, reflect_frame.eye.xyz), reflect_frame.tuning.y * f32(reflect_frame.info.x),
-        reflect_frame.info.w, i ^ frame_hash(reflect_frame.info.y ^ 0x2545f491u));
-    let cell = guide_find(at.key);
-    var g = guide_at(at, cell, x, n);
-    g.sum = 0.0;
+// The guide `g` as `lobe` uses it. A rough lobe finds a small bright place (a
+// sunlit spot, a window at its edge) as rarely as the gather's cosine does, and
+// each find was a pale dot. A place wider than the lobe is there gets no rays: the
+// lobe's own find it.
+fn lobe_guide(g: ptr<function, Guide>, lobe: Lobe) {
+    (*g).sum = 0.0;
     for (var k = 0u; k < GUIDE_PLACES; k++) {
-        if g.shares[k] <= 0.0 { continue; }
-        let along = lobe_density(lobe, g.cones[k].xyz);
-        if along <= 0.0 || along >= guide_cone_density(g.cones[k]) {
-            g.shares[k] = 0.0;
-            g.cones[k] = vec4<f32>(0.0);
+        let share = (*g).shares[k];
+        if share <= 0.0 { continue; }
+        let cone = (*g).cones[k];
+        let along = lobe_density(lobe, cone.xyz);
+        if along <= 0.0 || along >= guide_cone_density(cone) {
+            (*g).shares[k] = 0.0;
+            (*g).cones[k] = vec4<f32>(0.0);
+        } else {
+            (*g).sum += share;
         }
-        g.sum += g.shares[k];
     }
-    g.part = guide_part(g.sum);
-    return TexelLobe(at, cell, g);
+    (*g).part = guide_part((*g).sum);
+}
+
+// How a texel's ray was sent, for its light (`reflect_limited`), so that the guide
+// is not read twice: its cell (14 bits; GUIDE_CELLS: none yet), the place it went to
+// (`GuideAlong`, 4) and the part of the rays the places get (14, below 1), or
+// REFLECT_NONE: by its lobe alone.
+fn sent_pack(cell: u32, place: u32, part: f32) -> u32 {
+    return min(cell, GUIDE_CELLS) | (place << 14u) | (u32(part * 16383.0 + 0.5) << 18u);
 }
 
 fn choice(i: u32, k: u32) -> f32 {
@@ -343,6 +357,7 @@ fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
     if inside { r = receiver(p); }
     let want = r.valid && r.roughness < reflect_frame.tuning.x;
     var counts = 1.0;
+    var sent = REFLECT_NONE;
     if want {
         let v = normalize(reflect_frame.eye.xyz - r.x);
         let pixel = reflect_frame.tuning.y * max(dot(r.x - reflect_frame.eye.xyz, reflect_frame.forward.xyz), 0.0);
@@ -351,19 +366,32 @@ fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
         let lobe = lobe_of(surface_data(vec3<f32>(1.0), r.n, r.roughness, 0.0, vec3<f32>(0.0)), v);
         let u = texel_sample(i, frame, 7u);
         var along = lobe_draw(lobe, u);
-        if lobe_is_wide(lobe) {
-            let g = texel_lobe(i, r.x, r.n, lobe).guide;
-            let guided = guide_draw(g, choice(i, 1u), u);
+        let wide = lobe_is_wide(lobe);
+        var g: Guide;
+        var cell = GUIDE_NONE;
+        var went = GuideAlong(0.0, GUIDE_PLACES);
+        if wide {
+            let at = texel_cell(i, r.x, r.n);
+            cell = guide_find(at.key);
+            g = guide_at(at, cell, r.x, r.n);
+            lobe_guide(&g, lobe);
+            let guided = guide_draw(&g, choice(i, 1u), u);
             if guided.w > 0.0 { along = guided.xyz; }
             // It counts by the density of the whole mixture, whichever drew it.
             // (The mirror's direction stands for one of no density.)
             let alone = lobe_density(lobe, along);
-            if alone > 0.0 { counts = alone / guide_density(g, alone, along); } else if guided.w > 0.0 { counts = 0.0; } else { counts = 1.0 / (1.0 - g.part); }
+            went = guide_along(&g, alone, along);
+            if alone > 0.0 { counts = alone / went.density; } else if guided.w > 0.0 { counts = 0.0; } else { counts = 1.0 / (1.0 - g.part); }
             // The drawn face hides a place behind it. (The lobe's own ray is
             // bent.)
             if guided.w > 0.0 && dot(along, face) <= 0.0 { counts = 0.0; }
         }
         ray = reflect_ray(r.x, face, lobe, along, f32(side) * pixel, 0.0, reflect_frame.info.w);
+        if wide {
+            // (A bent ray is a find of where it went.)
+            if dot(along, face) < 0.0 { went.place = guide_along(&g, 0.0, ray.dir).place; }
+            sent = sent_pack(cell, went.place, g.part);
+        }
     }
     // The workgroup's rays in one block of the stream: neighbours' together.
     var slot = 0u;
@@ -382,7 +410,8 @@ fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
         atomicStore(&rows_out[1u + row], i);
     }
     paths[i] = ReflectPath(vec3<f32>(0.0), -1.0, vec3<f32>(counts), scene_pack_unit(ray.dir));
-    atomicStore(&hit_head[i], REFLECT_NONE);
+    atomicStore(&kept[i].hits, REFLECT_NONE);
+    kept[i].sent = sent;
 }
 
 var<workgroup> w_rows: atomic<u32>;
@@ -437,7 +466,7 @@ fn reflect_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_i
     workgroupBarrier();
     if want {
         oh.links.z = w_base + slot;
-        oh.links.w = atomicExchange(&hit_head[oh.links.x], i);
+        oh.links.w = atomicExchange(&kept[oh.links.x].hits, i);
         shadow_rays[w_base + slot] = shadow;
         shadow_hits[w_base + slot] = asked;
         hit_light[i] = oh;
@@ -775,7 +804,7 @@ fn reflect_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let path = paths[texel];
     var rgb = path.radiance;
     if reflect_answer.y != 0u {
-        var node = atomicLoad(&hit_head[texel]);
+        var node = atomicLoad(&kept[texel].hits);
         for (var k = 0u; k < 8u && node != REFLECT_NONE; k++) {
             let oh = hit_light[node];
             if oh.links.z != REFLECT_NONE {
@@ -784,37 +813,39 @@ fn reflect_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
             node = oh.links.w;
         }
     }
-    let p = vec2<i32>(denoise_traced_pixel(id.xy, reflect_frame.info.y, reflect_frame.info.x, reflect_frame.size.xy));
-    let r = receiver(p);
-    if path.distance >= 0.0 && r.valid {
-        let lobe = lobe_of(surface_data(vec3<f32>(1.0), r.n, r.roughness, 0.0, vec3<f32>(0.0)), normalize(reflect_frame.eye.xyz - r.x));
-        if lobe_is_wide(lobe) { rgb = reflect_limited(texel, p, r, lobe, scene_unpack_unit(path.direction), rgb); }
+    let sent = kept[texel].sent;
+    if path.distance >= 0.0 && sent != REFLECT_NONE {
+        let p = vec2<i32>(denoise_traced_pixel(id.xy, reflect_frame.info.y, reflect_frame.info.x, reflect_frame.size.xy));
+        rgb = reflect_limited(texel, p, sent, rgb);
     }
     textureStore(signal0, id.xy, vec4<f32>(min(rgb, vec3<f32>(65000.0)), path.distance));
     textureStore(signal1, id.xy, vec4<f32>(scene_unpack_unit(path.direction), 0.0));
 }
 
-// What texel `i` keeps of the light `brings` its ray along `dir` found, with what
+// What texel `i` keeps of the light `brings` its ray, `sent`, found, with what
 // it has back of what others lost (`gi_guide`), and the ray told to its cell. Its
 // limit and its part go by what its cell gets, not by its own late frames as the
 // gather's do: a lobe that meets the glass round a lamp (a million times the
 // room's light) let more of it through each time, and stayed a white disc.
-fn reflect_limited(i: u32, p: vec2<i32>, r: Receiver, lobe: Lobe, dir: vec3<f32>, brings: vec3<f32>) -> vec3<f32> {
-    let own = texel_lobe(i, r.x, r.n, lobe);
-    var g = own.guide;
+fn reflect_limited(i: u32, p: vec2<i32>, sent: u32, brings: vec3<f32>) -> vec3<f32> {
+    let r = receiver(p);
+    let at = texel_cell(i, r.x, r.n);
+    let known = sent & 0x3fffu;
+    let sent_by = select(known, GUIDE_NONE, known == GUIDE_CELLS);
+    let part = f32(sent >> 18u) / 16383.0;
+    var mean = guide_mean_at(at, sent_by);
     // (A place new to the guide goes by the pixel's indirect light.)
     let word = u32(p.y) * reflect_frame.size.x + u32(p.x);
-    if g.even < 0.0 && word < arrayLength(&indirect_diffuse) { g.even = light_luminance(indirect_diffuse_unpack(indirect_diffuse[word]).rgb); }
-    var cell = own.cell;
-    if cell == GUIDE_NONE { cell = guide_claim(own.at.key); }
+    if mean.even < 0.0 && word < arrayLength(&indirect_diffuse) { mean.even = light_luminance(indirect_diffuse_unpack(indirect_diffuse[word]).rgb); }
+    var cell = sent_by;
+    if cell == GUIDE_NONE { cell = guide_claim(at.key); }
     var counter = cell;
-    if cell == GUIDE_NONE || guide[cell].unit <= 0.0 { counter = guide_counter(cell, guide_find(own.at.board)); }
-    let gets = max(g.even, 0.0);
-    let given = guide_given(g, gets);
+    if cell == GUIDE_NONE || guide[cell].unit <= 0.0 { counter = guide_counter(cell, guide_find(at.board)); }
+    let gets = max(mean.even, 0.0);
     let y = light_luminance(brings);
-    let keeps = guide_keeps(guide_most(g, gets), y);
-    guide_tell(cell, counter, own.at, g, guide_learned(own.cell), dir, y, brings * (1.0 - keeps), 1.0, true, gets, i, vec2<f32>(choice(i, 2u), choice(i, 3u)), reflect_frame.info.y);
-    return keeps * brings + given;
+    let keeps = guide_keeps(guide_most(part, gets), y);
+    guide_tell(cell, counter, at, (sent >> 14u) & 0xfu, part, guide_learned(sent_by), y, brings * (1.0 - keeps), 1.0, true, gets, i, vec2<f32>(choice(i, 2u), choice(i, 3u)), reflect_frame.info.y);
+    return keeps * brings + guide_given(mean, gets);
 }
 
 // Where texel `row`'s own ray ended, and how far that is (the sky: far off).

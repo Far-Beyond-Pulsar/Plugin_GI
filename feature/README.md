@@ -614,7 +614,8 @@ an atomic read costs 2.4 times a plain one on Vulkan and 3.5 times on DirectX 12
 (reads scattered over 4 MiB, on an RTX Spark laptop).
 
 Memory: 416 bytes a cell, 3.3 MiB, whatever the scene. A frame: up to 8 cones
-a density (a texel's ray, and each lamps' hit it weighs), the atomics of what
+a density (a texel's ray, and each lamps' hit that lights it: what lies behind its
+surface is told by the point alone), the atomics of what
 a ray tells its cell, and three passes over the 8192 cells. Checked against the
 integral for the sun through a hole 10 cm wide: `tests/pixel_gather.rs`.
 
@@ -640,7 +641,7 @@ limit take the probes' light along their lobe. Settings (`gi` group):
 colour from the frame's history and its path ends there; the hit is as sharp
 and as fully lit as on screen, with the camera's glints on glossy surfaces,
 and every other hit is lit from the cache; Helio's
-`docs/architecture/rendering.md`, r4). Memory a traced pixel: 32
+`docs/architecture/rendering.md`, r4). Memory a traced pixel: 40
 bytes of path, and 84 a stream (its rows and their texels); work follows the
 rays there are. It claims a specular
 layer after screen-space and planar reflections; with both on, none is left
@@ -654,8 +655,9 @@ with traced reflections off. So these rays have the guide's code
 (`gi_guide.wgsl`, `gi_guide_learn.wgsl`) with cells of their own: what brings a
 lobe its light is not what brings the cosine its. A ray goes to a place with the
 same probability, else by the lobe, and counts by the lobe's density over the
-mixture's. A place the lobe finds as often by itself gets none (`texel_lobe`: a
-mirror's image keeps every ray). What a sample brings past 4 times what its cell
+mixture's. A place the lobe finds as often by itself gets none (`lobe_guide`: a
+mirror's image keeps every ray). Its cell, the place it went to and the places' part of
+the rays are kept with it (`sent_pack`), so its light reads no place again. What a sample brings past 4 times what its cell
 gets is taken, owed and given back as the gather's is, but by the cell's mean, not
 by the texel's own late frames: Bistro's lamps stand in their bulbs, a centimetre
 from glass that is then a million times as bright as the room, and a texel whose

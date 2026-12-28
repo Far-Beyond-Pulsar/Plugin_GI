@@ -149,7 +149,7 @@ struct Kept {
 // (`cache`, `cache_light` packed: what a re-trace compares), and the density, an area at
 // the hit, with which the lamps' rays a texel weighs find it lit by the light
 // sampled (`lamp`, "The lamps' side"; 0: they do not). A lamp's ray keeps its
-// light query's `row` and its own light's `lamp` alone.
+// light query's `row`, its own light's `lamp` and its lamp's leaf (`lamps_from`).
 struct GatherHitLight {
     rest: u32,
     light: u32,
@@ -709,11 +709,10 @@ fn gather_lamps(@builtin(global_invocation_id) id: vec3<u32>) {
     );
 }
 
-// The density per area at a point (normal `m`) with which a texel's own ray
-// (the guide's and the cosine's about `n`) finds it along unit `dir`, `d2` its
-// distance squared.
-fn ray_density(g: Guide, n: vec3<f32>, m: vec3<f32>, dir: vec3<f32>, d2: f32) -> f32 {
-    return guide_density(g, max(dot(n, dir), 0.0) / PI, dir) * abs(dot(m, dir)) / max(d2, 1e-12);
+// The density `along` (a solid angle) of a ray along unit `dir`, per area at the
+// point it meets (normal `m`), `d2` its distance squared.
+fn density_there(along: f32, m: vec3<f32>, dir: vec3<f32>, d2: f32) -> f32 {
+    return along * abs(dot(m, dir)) / max(d2, 1e-12);
 }
 
 // What the lamps' rays bring a texel: irradiance, the unit way to where it
@@ -729,9 +728,12 @@ struct LampsLight {
 // What the lamps' rays bring texel `i`, whose surface is at `x` with normal
 // `n` and drawn face `face`: of as many of them as `gather.lamps.z`, evenly over the frame's, one
 // drawn by what it brings (`frame_reservoir`), standing for them all, its way
-// from here not traced yet.
-fn lamps_weighed(i: u32, g: Guide, x: vec3<f32>, n: vec3<f32>, face: vec3<f32>) -> LampsLight {
+// from here not traced yet. Most are behind the surface or its face, so what is
+// cheap to tell of one comes first, and its guide is read for the first that is not.
+fn lamps_weighed(i: u32, x: vec3<f32>, n: vec3<f32>, face: vec3<f32>) -> LampsLight {
     var kept = LampsLight(vec3<f32>(0.0), n, x, GATHER_NONE);
+    var g: Guide;
+    var guided = false;
     var c = reservoir_combine();
     for (var k = 0u; k < gather.lamps.z; k++) {
         let at = (f32(k) + choice(i, 48u + k)) / f32(gather.lamps.z);
@@ -739,24 +741,32 @@ fn lamps_weighed(i: u32, g: Guide, x: vec3<f32>, n: vec3<f32>, face: vec3<f32>) 
         let sampled = hit_light[row].row;
         let density = hit_light[row].lamp;
         if rays_in[row].t_max <= 0.0 || sampled == GATHER_NONE || density <= 0.0 { continue; }
-        let leaf = lamp_choice(row - gather.lamps.x).leaf;
-        // (A light sample at a lamp's hit may be another's.)
-        if light_sample_light(light_samples[sampled]) != light_tree_nodes[leaf].first { continue; }
-        let m = met(row);
-        if m.t <= 0.0 { continue; }
-        let to = m.point - x;
+        let t = hits[row].t;
+        if t <= 0.0 || scene_hit_inside(hits[row]) { continue; }
+        let point = rays_in[row].origin + rays_in[row].dir * t;
+        let to = point - x;
         let d2 = dot(to, to);
-        if d2 < 1e-12 || !lamp_near(leaf, m.point, d2) { continue; }
+        if d2 < 1e-12 || dot(n, to) <= 0.0 || dot(face, to) <= 0.0 { continue; }
+        // (A light sample at a lamp's hit may be another's.)
+        let leaf = hit_light[row].lamps_from;
+        if light_sample_light(light_samples[sampled]) != light_tree_nodes[leaf].first || !lamp_near(leaf, point, d2) { continue; }
         let dir = to / sqrt(d2);
-        let own = ray_density(g, n, m.normal, dir, d2);
-        let cosine = max(dot(n, dir), 0.0) * abs(dot(m.normal, dir)) / d2;
+        let normal = scene_surface_face(surfaces[row]);
+        let cosine = dot(n, dir) * abs(dot(normal, dir)) / d2;
+        if cosine <= 0.0 { continue; }
         let lit = gi_hit_direct(surfaces[row], dir, light_samples[sampled], GI_SIDE_NEAR | GI_SIDE_FAR);
-        if cosine <= 0.0 || dot(face, dir) <= 0.0 || !lit.lit { continue; }
+        if !lit.lit { continue; }
+        if !guided {
+            let own = texel_guide(i, x, n);
+            g = guide_at(own.at, own.cell, x, n);
+            guided = true;
+        }
+        let own = density_there(guide_along(&g, dot(n, dir) / PI, dir).density, normal, dir, d2);
         // The balance heuristic: this side's share over its density.
         let brings = lit.light * scene_way_through(hits[row], surfaces[row]) * (cosine / (own + density));
         let y = luminance(brings);
         c = reservoir_add(c, k, y, y, 1.0, choice(i, 56u + k));
-        if c.chosen == k && y > 0.0 { kept = LampsLight(brings / y, dir, m.point, row); }
+        if c.chosen == k && y > 0.0 { kept = LampsLight(brings / y, dir, point, row); }
     }
     kept.light *= c.sum;
     return kept;
@@ -792,13 +802,12 @@ struct TexelGuide {
     cell: u32,
     own: bool,
     at: GuideAt,
-    guide: Guide,
 }
 
 fn texel_guide(i: u32, x: vec3<f32>, n: vec3<f32>) -> TexelGuide {
     let at = guide_cell_at(x, n, distance(x, gather.eye.xyz), gather.forward.w * f32(side()), gather.info.w, i ^ frame_hash(gather.info.y ^ 0x632be5abu));
     let cell = guide_find(at.key);
-    return TexelGuide(cell, guide_learned(cell), at, guide_at(at, cell, x, n));
+    return TexelGuide(cell, guide_learned(cell), at);
 }
 
 // Texel `i`'s ray in frame `frame`'s direction (its traced pixel's surface
@@ -819,7 +828,8 @@ fn texel_ray(i: u32, p: vec2<i32>, frame: u32) -> TexelRay {
     let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0).xyz);
     let u = texel_sample(i, frame, 0u);
     let own = texel_guide(i, at.xyz, n);
-    let guided = guide_draw(own.guide, frame_unit(frame_hash(i ^ frame_hash(frame ^ 0xd1b54a35u))), u);
+    var g = guide_at(own.at, own.cell, at.xyz, n);
+    let guided = guide_draw(&g, frame_unit(frame_hash(i ^ frame_hash(frame ^ 0xd1b54a35u))), u);
     let dir = select(cosine_about(n, u), guided.xyz, guided.w > 0.0);
     var ray = leaving(at.xyz, n, block_width(at.xyz), dir);
     if dot(face_at(p), dir) <= 0.0 { ray.t_max = GATHER_LOST; }
@@ -1131,9 +1141,10 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
         let ray = rays_in[i];
         let m = met(i);
         if m.t > 0.0 {
-            let leaf = light_tree_nodes[lamp_choice(i - gather.lamps.x).leaf];
+            light.lamps_from = lamp_choice(i - gather.lamps.x).leaf;
+            let n = light_tree_nodes[light.lamps_from];
             // One with an extent is sampled as any light is.
-            asked_light = select(leaf.first, 0u, lamp_has_extent(leaf));
+            asked_light = select(n.first, 0u, lamp_has_extent(n));
             query_seed = frame_hash(row_key(i, ray) ^ gather.info.y * 0x9e3779b9u);
             key = row_key(i, ray);
             query_pos = m.point;
@@ -1141,7 +1152,7 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
             query_normal = m.normal;
             query_both = true;
             query_space = scene_ray_space(ray);
-            light.lamp = lamp_density(lamp_choice(i - gather.lamps.x).leaf, m.point, m.normal);
+            light.lamp = lamp_density(light.lamps_from, m.point, m.normal);
             want = true;
         }
     }
@@ -1226,7 +1237,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
         let q = vec2<i32>(traced_pixel(vec2<u32>(i % traced.x, i / traced.x)));
         let x = position_at(q).xyz;
         let n = helio_gbuffer_normal(textureLoad(gbuf_normal, q, 0).xyz);
-        let lamps = lamps_weighed(i, texel_guide(i, x, n).guide, x, n, face_at(q));
+        let lamps = lamps_weighed(i, x, n, face_at(q));
         if any(lamps.light > vec3<f32>(0.0)) {
             let footprint = footprint_at(x);
             let off = scene_surface_offset(x, footprint);
@@ -1315,7 +1326,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
         // What a lamp with an extent gives what its ray met, from the point of
         // it sampled.
         let sample = light_samples[hit_light[i].row];
-        let n = light_tree_nodes[lamp_choice(i - gather.lamps.x).leaf];
+        let n = light_tree_nodes[hit_light[i].lamps_from];
         if lamp_has_extent(n) && light_sample_found(sample) && light_sample_light(sample) == n.first {
             let m = met(i);
             let footprint = scene_ray_footprint(rays_in[i], m.t);
@@ -1475,14 +1486,11 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
     if inside { texels[i].y = select(1.0, saturate(1.0 - changed / tile.w), tile.w > 0.0); }
 }
 
-// What stream row `row`'s ray, sent from a surface of normal `n` whose guide
-// is `g`, brings it: irradiance, its light times the cosine over the density
-// the ray was drawn with.
-fn ray_brings(row: u32, g: Guide, n: vec3<f32>) -> vec3<f32> {
-    if rays_in[row].t_max <= 0.0 { return vec3<f32>(0.0); }
+// What stream row `row`'s ray, sent from a surface of normal `n` with `density`
+// (a solid angle), brings it: irradiance, its light times the cosine over that.
+fn ray_brings(row: u32, density: f32, n: vec3<f32>) -> vec3<f32> {
+    if rays_in[row].t_max <= 0.0 || density <= 0.0 { return vec3<f32>(0.0); }
     let dir = rays_in[row].dir;
-    let density = guide_density(g, max(dot(n, dir), 0.0) / PI, dir);
-    if density <= 0.0 { return vec3<f32>(0.0); }
     let m = met(row);
     // What the lamps' rays find of the same light is theirs ("The lamps'
     // side").
@@ -1490,7 +1498,7 @@ fn ray_brings(row: u32, g: Guide, n: vec3<f32>) -> vec3<f32> {
     var share = 1.0;
     let way = hit_light[row].lamp_way;
     if lamp > 0.0 && (way == GATHER_NONE || any(scene_occlusion_through(shadow_answers[way]) > vec3<f32>(0.0))) {
-        let own = ray_density(g, n, m.normal, dir, m.t * m.t);
+        let own = density_there(density, m.normal, dir, m.t * m.t);
         share = own / (own + lamp);
     }
     return hit_radiance(row, share) * scene_way_through(hits[row], surfaces[row]) * (max(dot(n, dir), 0.0) / density);
@@ -1532,9 +1540,11 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         // Its ray and its further ones, all drawn alike: their mean.
         let more = u32(t.z);
         let share = 1.0 / f32(more + 1u);
-        var own = texel_guide(i, at.xyz, n);
+        let own = texel_guide(i, at.xyz, n);
+        var g = guide_at(own.at, own.cell, at.xyz, n);
+        var mean = guide_mean_at(own.at, own.cell);
         // (A place new to the guide goes by the probes.)
-        if own.guide.even < 0.0 { own.guide.even = luminance(PI * gi_irradiance_on(at.xyz - gi_trace.eye.xyz, n, face_at(p), true).rgb); }
+        if mean.even < 0.0 { mean.even = luminance(PI * gi_irradiance_on(at.xyz - gi_trace.eye.xyz, n, face_at(p), true).rgb); }
         var cell = own.cell;
         if cell == GUIDE_NONE { cell = guide_claim(own.at.key); }
         var counter = cell;
@@ -1550,17 +1560,18 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
             was = previous[before].level;
             frames = previous[before].frames * (1.0 - change);
         }
-        let gets = guide_gets(own.guide, was, frames);
-        let most = guide_most(own.guide, gets);
-        let given = guide_given(own.guide, gets);
+        let gets = guide_gets(mean.even, was, frames);
+        let most = guide_most(g.part, gets);
+        let given = guide_given(mean, gets);
         var got = luminance(given);
         for (var k = 0u; k <= more; k++) {
             let row = select(gather.more.x + u32(t.x) + k - 1u, i, k == 0u);
             let dir = rays_in[row].dir;
-            let brings = ray_brings(row, own.guide, n);
+            let went = guide_along(&g, max(dot(n, dir), 0.0) / PI, dir);
+            let brings = ray_brings(row, went.density, n);
             let y = luminance(brings);
             let keeps = guide_keeps(most, y);
-            guide_tell(cell, counter, own.at, own.guide, own.own, dir, y, brings * (1.0 - keeps), share, k == 0u, gets, row, vec2<f32>(choice(i, 80u + 2u * k), choice(i, 81u + 2u * k)), gather.info.y);
+            guide_tell(cell, counter, own.at, went.place, g.part, own.own, y, brings * (1.0 - keeps), share, k == 0u, gets, row, vec2<f32>(choice(i, 80u + 2u * k), choice(i, 81u + 2u * k)), gather.info.y);
             input = denoise_irradiance_add(input, share * (keeps * brings + given), dir);
             got += share * keeps * y;
         }
