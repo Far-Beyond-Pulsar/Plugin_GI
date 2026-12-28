@@ -1,5 +1,5 @@
 # The GI plugin's render regression cases: Pulsar-Native's `tools/render_regress`
-# (`just render-regress`; Pulsar `.agents/RENDER_REGRESSION.md`) runs each as its
+# (`just render-regress`; Pulsar `docs/public/docs/engine-dev/rendering/render-regression.md`) runs each as its
 # own GPU run of a gi-examples executable and measures its frames. `refs/<case>/`
 # holds the stored values (`expect.toml`: reference, noise floor, tolerance) and
 # the reduced reference images; `render_regress bless <case>` refreshes them.
