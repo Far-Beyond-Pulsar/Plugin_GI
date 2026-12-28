@@ -780,7 +780,9 @@ fn a_sunlit_spot_lights_the_floor_as_the_integral_says_and_evenly() {
     }
     // What was taken from the first finds goes back over the next frames.
     run.signal_mean(224);
-    let image = run.signal_mean(256);
+    // (The means of 32 frames differ by some 5%, a few finds each: this many
+    // hold the mean to 1.5%.)
+    let image = run.signal_mean(768);
     let width = (image.len() as f64).sqrt() as usize;
     let reach = 1.4 * (0.8f32).tan();
     let across = |x: usize| ((x as f32 + 0.5) / width as f32 * 2.0 - 1.0) * reach;

@@ -504,6 +504,10 @@ density of the whole mixture along the ray, whichever drew it. So the mean is
 the integral's whatever the guide holds, wrong or old; a place's ray brings at
 most `S + 1/2` times the mean, and a cosine ray counts at most `1 + 2S`, 3
 times, what it would alone.
+A cone reaches past its place's finds: to the corner of an evenly bright square
+and by twice what the middle, the mean of up to 16 finds, may be off
+(`guide_margin`). What lies outside is left to the cosine: a spot whose corner did
+brought 0.98 of its light in the mean of runs, down to 0.94, now 1.01.
 
 What a cell finds goes on a *board* too, the cell of the same table and side
 four times as wide: the cells under it try it the next frame, and a new cell
@@ -522,7 +526,7 @@ which a place is learned: what is cut is what the guide goes on to learn. By
 what the ray counts, up to 3 times that, a wall filling a sixth of a floor's view
 was cut with every ray and never learned, and its colour went to all the floor
 round it: before a red and a green wall in the sun the floor had 0.69 and 0.58 of
-their light; now 1.0 and 0.83 (`gi_bounce_takes_each_material_s_colour`, 320x180,
+their light; now 0.94 and 0.78 (`gi_bounce_takes_each_material_s_colour`, 320x180,
 against no limit). What it gets (`guide_gets`)
 is the mean of its own late frames, the cell's mean counting for 8 more, so a
 wall in the sun beside a dark room raises its own limit in a few frames and

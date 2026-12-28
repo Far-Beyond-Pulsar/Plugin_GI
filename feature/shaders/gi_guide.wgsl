@@ -79,9 +79,9 @@ const GUIDE_REACH: f32 = 0.0316;
 // The least reach, over its distance, and the most.
 const GUIDE_REACH_LEAST: f32 = 0.002;
 const GUIDE_REACH_MOST: f32 = 0.7;
-// A place whose finds are even over its cone reaches past it: its reach is
-// this much more than theirs.
-const GUIDE_MARGIN: f32 = 1.25;
+// A place reaches past its finds: by what the corner of an evenly bright square
+// lies past them (sqrt(3 / 2), over the reach of an even disc of their spread).
+const GUIDE_MARGIN: f32 = 1.2247;
 // The fixed point the frame's sums are in, over the cell's brightest find of
 // late (each term rounded by a draw, so the sums are right in the mean).
 const GUIDE_UNIT: f32 = 1024.0;
@@ -278,8 +278,19 @@ fn guide_rest(cell: u32) -> vec3<f32> {
     return vec3<f32>(guide[cell].rest[0], guide[cell].rest[1], guide[cell].rest[2]);
 }
 
-fn guide_reach(spread: f32, d: f32) -> f32 {
-    return clamp(GUIDE_MARGIN * sqrt(2.0 * max(spread, 0.0)) / d, GUIDE_REACH_LEAST, GUIDE_REACH_MOST);
+// A place's reach over the reach of an even disc of the spread of its `finds`:
+// its margin, and how far off its middle, their mean, may be (twice its error).
+// What lies past a cone has the cosine's rays alone, one in thousands: a spot
+// whose corner did brought a twentieth less than its light for hundreds of
+// frames, and dots.
+fn guide_margin(finds: u32) -> f32 {
+    return GUIDE_MARGIN + sqrt(2.0 / f32(max(finds, 1u)));
+}
+
+// How far place `k` of cell `cell` reaches at distance `d`, over that.
+fn guide_reach(cell: u32, k: u32, d: f32) -> f32 {
+    let far = guide_margin(guide[cell].places[k].held >> 16u) * sqrt(2.0 * max(guide[cell].places[k].spread, 0.0));
+    return clamp(far / d, GUIDE_REACH_LEAST, GUIDE_REACH_MOST);
 }
 
 // The guide of cell `cell` (GUIDE_NONE: none) as surface point `x` (normal
@@ -298,7 +309,7 @@ fn guide_of(cell: u32, middle: vec3<f32>, x: vec3<f32>, n: vec3<f32>) -> Guide {
         let d = length(to);
         // One behind the surface is another surface's.
         if d <= 1e-6 || dot(to, n) <= 0.0 { continue; }
-        let s = guide_reach(guide[cell].places[k].spread, d);
+        let s = guide_reach(cell, k, d);
         g.cones[k] = vec4<f32>(to / d, s * s / (1.0 + sqrt(1.0 - s * s)));
         g.shares[k] = share;
         g.sum += share;
@@ -547,7 +558,7 @@ fn guide_holds(cell: u32, at: vec3<f32>, spread: f32) -> bool {
 
 // What a find's hit is worth as a new place's spread: `far` how far it went.
 fn guide_first_spread(far: f32) -> f32 {
-    let reach = GUIDE_REACH * far / GUIDE_MARGIN;
+    let reach = GUIDE_REACH * far / guide_margin(1u);
     return 0.5 * reach * reach;
 }
 
@@ -733,7 +744,7 @@ fn guide_learn(cell: u32, frame: u32) {
             let frames = min((held & 0xffffu) + 1u, u32(GUIDE_FRAMES));
             var finds = held >> 16u;
             share += (brought / light - share) / f32(frames);
-            let reach = guide_reach(guide[cell].places[k].spread, max(length(guide_place_at(cell, k)), 1e-6));
+            let reach = guide_reach(cell, k, max(length(guide_place_at(cell, k)), 1e-6));
             if share < max(GUIDE_LEAST, GUIDE_EVEN * reach * reach) { share = 0.0; }
             let m = guide_met(one & (GUIDE_ROWS - 1u));
             if one != 0u && m.w > 0.0 {
