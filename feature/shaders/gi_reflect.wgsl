@@ -840,7 +840,7 @@ fn reflect_limited(i: u32, p: vec2<i32>, sent: u32, far: f32, brings: vec3<f32>)
     var cell = sent_by;
     if cell == GUIDE_NONE { cell = guide_claim(at.key); }
     var counter = cell;
-    if cell == GUIDE_NONE || guide[cell].unit <= 0.0 { counter = guide_counter(cell, guide_find(at.board)); }
+    if guide_new(cell) { counter = guide_counter(cell, guide_find(at.board)); }
     let gets = max(mean.even, 0.0);
     let y = light_luminance(brings);
     let keeps = guide_keeps(guide_most(part, gets), y);

@@ -68,8 +68,8 @@ fn guide_claim(key: u32) -> u32 {
 // not counted would be a dot). Where the board has none either, the cell: it
 // counts what is taken alone, and holds it until it can go back.
 fn guide_counter(cell: u32, board: u32) -> u32 {
-    if board == GUIDE_NONE || guide[board].unit <= 0.0 { return cell; }
-    if cell != GUIDE_NONE && guide[cell].unit > 0.0 { return cell; }
+    if guide_new(board) { return cell; }
+    if !guide_new(cell) { return cell; }
     return board;
 }
 
@@ -263,7 +263,7 @@ fn guide_back(cell: u32) -> GuideBack {
 // but for the finds the cell must have had, at the board's rate, beside
 // GUIDE_SURE; none of one that has no steps to count in yet.
 fn guide_shared(cell: u32, board: u32) -> f32 {
-    if board == GUIDE_NONE || guide[board].unit <= 0.0 { return 0.0; }
+    if guide_new(board) { return 0.0; }
     return GUIDE_SURE / (guide[cell].held * guide[board].taken / guide[board].unit + GUIDE_SURE);
 }
 
