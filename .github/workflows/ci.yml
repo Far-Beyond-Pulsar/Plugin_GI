@@ -39,7 +39,7 @@ env:
   PLUGIN_DIR: plugins/vendor/gi
   # The implementation libraries the engine loads at run time (Pulsar's ci.yml): a test run alone
   # does not build them, and they must come from the same package selection.
-  IMPL: -p profiling_impl -p scenedb_impl -p pulsar_workspace_hack --features scenedb_impl/gpu
+  IMPL: -p profiling_impl -p scenedb_impl -p pulsar_workspace_hack --features scenedb_impl/telemetry
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"

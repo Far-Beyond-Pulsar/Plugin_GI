@@ -10,8 +10,7 @@ use std::sync::Arc;
 use glam::Vec3;
 use helio::{
     required_experimental_features, required_experimental_features_with, required_wgpu_features,
-    required_wgpu_features_with, required_wgpu_limits, Camera, RendererBuilder,
-    RendererConfig,
+    required_wgpu_features_with, required_wgpu_limits, Camera, RendererBuilder, RendererConfig,
 };
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_pass_gi::{PROBES, PROBE_WORDS};

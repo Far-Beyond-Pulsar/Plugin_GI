@@ -1202,9 +1202,15 @@ fn leaves_that_move_leave_the_history_and_a_lid_that_shuts_does_not() {
         shut = history_left(&run, &mut left);
     }
     eprintln!("a lid that shuts: {shut:.3} of a history left");
-    assert!(moving > 0.8, "{moving} of a history left under moving leaves");
+    assert!(
+        moving > 0.8,
+        "{moving} of a history left under moving leaves"
+    );
     // (The mean of all texels, of which most see little of the ceiling.)
-    assert!(shut < 0.95, "{shut} of a history left under a lid that shut");
+    assert!(
+        shut < 0.95,
+        "{shut} of a history left under a lid that shut"
+    );
 }
 
 /// A field of blocks 12 cm wide at hashed heights (a clutter of unlike

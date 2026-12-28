@@ -36,22 +36,22 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::graph::ports::{
-    Access, Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture,
+use helio_core::graph::ports::{Access, Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
-use helio_core::{PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult};
-use helio_frame_api::lighting::{INDIRECT_DIFFUSE, INDIRECT_SPECULAR_LAYERS};
 use helio_frame_api::denoise::{self, Filtered, Signal, TraceBlock};
 use helio_frame_api::history::{self, Need};
+use helio_frame_api::lighting::{INDIRECT_DIFFUSE, INDIRECT_SPECULAR_LAYERS};
 use helio_frame_api::rays::light_samples::{self, LightBatch, LightBatchBuffers, LightBatchPorts};
 use helio_frame_api::rays::stream::{
     self, RayClass, Stream, StreamBuffers, StreamPorts, SurfaceDetail,
 };
 
 use crate::gather::{
-    depth_texture, dispatch, face_texture, gbuffer_views, layout, optional_surfaces, storage_texture,
-    stream_rows, view_entry, AnswerWord, GBuffer, GBufferIn, Groups, HitLighting, HitPorts, GUIDE_CELLS, GUIDE_CELL_BYTES, GUIDE_CELL_ROWS,
-    GUIDE_TOLD_BYTES, SNIPPETS,
+    depth_texture, dispatch, face_texture, gbuffer_views, layout, optional_surfaces,
+    storage_texture, stream_rows, view_entry, AnswerWord, GBuffer, GBufferIn, Groups, HitLighting,
+    HitPorts, GUIDE_CELLS, GUIDE_CELL_BYTES, GUIDE_CELL_ROWS, GUIDE_TOLD_BYTES, SNIPPETS,
 };
 use crate::{buffer, column, compute, entry, storage, texture, uniform, written};
 
@@ -507,8 +507,7 @@ impl RenderPass for GiReflectRaysPass {
                 "GI reflect hit light",
                 u64::from(cap) * HIT_LIGHT_BYTES,
             ),
-            hit_head: ctx.lease_buffer(
-                self.io.hit_head, "GI reflect hit head", u64::from(n) * 4),
+            hit_head: ctx.lease_buffer(self.io.hit_head, "GI reflect hit head", u64::from(n) * 4),
         });
         let face = ctx.view(self.io.face);
         let mut entries = surface_bindings(&self.frame, ctx.camera, &g).to_vec();
@@ -710,7 +709,6 @@ impl LastFrame {
             ],
         }
     }
-
 }
 
 impl HitReader {
@@ -761,11 +759,7 @@ impl HitReader {
             cache: helio_core::gpu_cache::GpuCache::new(),
             io: ReaderPorts {
                 frame: io.optional("gi_reflect_frame", REFLECT_FRAME),
-                paths: io.modify(
-                    "gi_reflect_paths",
-                    REFLECT_PATHS,
-                    Access::StorageReadWrite,
-                ),
+                paths: io.modify("gi_reflect_paths", REFLECT_PATHS, Access::StorageReadWrite),
                 header: io.optional(stream.header, stream.header_contract()),
                 rays: io.optional(stream.rays, stream.rays_contract()),
                 texels: io.optional(texels, column(texels, 4)),
@@ -1188,15 +1182,12 @@ impl RenderPass for GiReflectShadowPass {
             capacity: n,
             ..self.shadows
         };
-        let buffers =
-            &*self
-                .buffers
-                .insert(StreamBuffers::of_frame(
-                    ctx,
-                    &stream,
-                    &self.io.shadows,
-                    &self.shadow_header,
-                ));
+        let buffers = &*self.buffers.insert(StreamBuffers::of_frame(
+            ctx,
+            &stream,
+            &self.io.shadows,
+            &self.shadow_header,
+        ));
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
@@ -1336,7 +1327,12 @@ impl GiReflectResolvePass {
             ),
             layout,
             pipeline: kernel("reflect_resolve"),
-            guide: ["reflect_guide", "reflect_guide_boards", "reflect_guide_take"].map(kernel),
+            guide: [
+                "reflect_guide",
+                "reflect_guide_boards",
+                "reflect_guide_take",
+            ]
+            .map(kernel),
             cache: helio_core::gpu_cache::GpuCache::new(),
             signal,
         }
@@ -1374,7 +1370,8 @@ impl RenderPass for GiReflectResolvePass {
             written(ctx, self.io.hit_light),
             written(ctx, self.io.hit_head),
             written(ctx, self.io.shadow_hits),
-        ) else {
+        )
+        else {
             self.outputs = None;
             return Ok(());
         };
@@ -1514,11 +1511,7 @@ pub struct GiReflectApplyPass {
 }
 
 impl GiReflectApplyPass {
-    fn new(
-        device: &wgpu::Device,
-        config: ReflectionConfig,
-        filtered: Filtered,
-    ) -> Self {
+    fn new(device: &wgpu::Device, config: ReflectionConfig, filtered: Filtered) -> Self {
         let mut entries = surface_entries().to_vec();
         entries.extend([
             storage_texture(6, wgpu::TextureFormat::Rgba16Float),
@@ -1750,9 +1743,9 @@ fn add_reflections(
         shadow_answers,
     )));
     let filtered = denoise::filter(build, &signal)?;
-    build.graph.add_pass(Box::new(GiReflectApplyPass::new(
-        &device, config, filtered,
-    )));
+    build
+        .graph
+        .add_pass(Box::new(GiReflectApplyPass::new(&device, config, filtered)));
     Ok(())
 }
 

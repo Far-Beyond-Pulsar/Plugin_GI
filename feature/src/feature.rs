@@ -38,7 +38,8 @@ use helio_feature_api::{
 use helio_frame_api::air_light::RegisterAirLight;
 use helio_frame_api::lighting::indirect_occlusion::OfferIndirectOcclusion;
 use helio_frame_api::lighting::{
-    inputs_order, claim_specular_layer, specular_layers, traced_specular, InputsOrder, SpecularLayers,
+    claim_specular_layer, inputs_order, specular_layers, traced_specular, InputsOrder,
+    SpecularLayers,
 };
 use helio_frame_api::rays::{light_samples, stream};
 use helio_frame_api::view::view_of;
@@ -49,8 +50,8 @@ use crate::reflections::{
     GiReflectResolvePass, GiReflectShadowPass, GiReflectionPorts,
 };
 use crate::{
-    GiAirPass, GiIntegratePass, GiLightPass, GiPass, GiResolvePass, GiSettings, GiShadowPass,
-    GiResolvePorts, GiUpdatePorts, RadianceCache, RadianceCacheFold, GI_AIR,
+    GiAirPass, GiIntegratePass, GiLightPass, GiPass, GiResolvePass, GiResolvePorts, GiSettings,
+    GiShadowPass, GiUpdatePorts, RadianceCache, RadianceCacheFold, GI_AIR,
 };
 
 /// World-space diffuse GI ([`crate`]).

@@ -1548,7 +1548,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         var cell = own.cell;
         if cell == GUIDE_NONE { cell = guide_claim(own.at.key); }
         var counter = cell;
-        if cell == GUIDE_NONE || guide[cell].unit <= 0.0 { counter = guide_counter(cell, guide_find(own.at.board)); }
+        if guide_new(cell) { counter = guide_counter(cell, guide_find(own.at.board)); }
         // What it got of late, as far as its light still holds
         // (`gather_validate`).
         var was = 0.0;
