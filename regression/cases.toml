@@ -177,11 +177,13 @@ A panelled room lit by lamps in glass lanterns, the camera standing still: 16
 frames 40 apart, each against their median (raw colour, view 250). Catches what
 stands where a rare ray met the glass a centimetre from a lamp: pale discs and
 dots on glossy walls that stay for tens of frames, which a burst's consecutive
-frames, a mean and a blurred picture all hide."""
+frames, a mean and a blurred picture all hide. Small (320x180): the glass is
+thinner than a pixel, where most of them came from. The picture catches light cut from
+the glass and given to what is near it: the counter's end glowed."""
 exe = "lamp_room"
 package = "gi-examples"
 timeout_s = 600
-env = { HELIO_DEBUG_MODE = "250", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "200", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_EVERY = "40" }
+env = { HELIO_WINDOW_WIDTH = "320", HELIO_WINDOW_HEIGHT = "180", HELIO_DEBUG_MODE = "250", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "200", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_EVERY = "40" }
 
 [[case.metric]]
 type = "standing"
