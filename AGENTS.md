@@ -36,7 +36,11 @@ rather than copying rules here.
 |---|---|
 | [Helio `docs/architecture/plugin-migration.md`](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/docs/architecture/plugin-migration.md) | Every object kind is a plugin; the plugin table; "As built" notes per phase |
 | [Helio `docs/architecture/layered-rewrite.md`](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/docs/architecture/layered-rewrite.md) | Layers, rules, buffer contracts, extension points |
-| Pulsar-Native `AGENTS.md`, `.agents/PLUGIN_SYSTEM.md`, `.agents/CRATES.md` | Plugin descriptors, the installed set, submodule pins |
+| Pulsar-Native `AGENTS.md`, `docs/public/docs/engine-dev/foundations/plugin-system.md`, `docs/public/docs/engine-dev/foundations/crates.md` | Plugin descriptors, the installed set, submodule pins |
+
+The engine documentation is the [docs repository](https://github.com/Far-Beyond-Pulsar/docs), which Pulsar-Native
+mounts at `docs` and the website shows. When a change makes a page wrong or adds something that a page should say,
+change the page with it: open a pull request there and merge it with the change.
 
 ## Checks
 
