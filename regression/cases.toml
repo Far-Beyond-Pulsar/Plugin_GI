@@ -171,6 +171,28 @@ prefix = "[timings] __graph_graphics "
 report_only = true
 
 [[case]]
+name = "gi_lamp_room"
+guards = """
+A panelled room lit by lamps in glass lanterns, the camera standing still: 16
+frames 40 apart, each against their median (raw colour, view 250). Catches what
+stands where a rare ray met the glass a centimetre from a lamp: pale discs and
+dots on glossy walls that stay for tens of frames, which a burst's consecutive
+frames, a mean and a blurred picture all hide."""
+exe = "lamp_room"
+package = "gi-examples"
+timeout_s = 600
+env = { HELIO_DEBUG_MODE = "250", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "200", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_EVERY = "40" }
+
+[[case.metric]]
+type = "standing"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case]]
 name = "gi_cathedral_reference_direct"
 guards = """
 The reference `gi_cathedral_direct` is measured against: the reference path

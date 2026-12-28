@@ -19,7 +19,7 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 |---|---|---|
 | `helio-gi-api` | `api/` | The GI plugin's public contract: the probe clipmap's layout, the probes and irradiance it publishes, and the WGSL that reads them. |
 | `gi_plugin` | `./` (`src/`) | The plugin's root crate: the one place it registers everything it contributes (`src/runtime.rs`: the feature set, its configuration from the project's GI settings, and the settings group). GI has no SceneDB component and no editor UI, so it has no component or editor crate. |
-| `gi-examples` | `examples/` | The GI plugin's standalone hosts on Helio: the indoor cathedral lit by the probes |
+| `gi-examples` | `examples/` | The GI plugin's standalone hosts on Helio: the indoor cathedral, a walk through a textured one, an open scene, and a room of lanterns seen by a still camera (`lamp_room`) |
 | `helio-pass-gi` | `feature/` | The probe clipmap, the pixels' gather (ReSTIR GI), traced reflections and the frame's radiance cache (the publisher of `rays::radiance_cache`), traced through the frame's ray streams. Without ray queries it builds nothing |
 
 - **Root crate** `gi_plugin`: the only crate that registers anything (the
