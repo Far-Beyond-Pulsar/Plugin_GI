@@ -107,7 +107,7 @@ const GATHER_TAGS: u32 = 4u;
 // The pixels' direct light samples the lights their rays meet.
 const GATHER_PIXELS_SAMPLED: u32 = 8u;
 
-// A texel's ray kept for the next frame, 36 bytes (`KEPT_BYTES`): its
+// A texel's ray kept for the next frame, 40 bytes (`KEPT_BYTES`): its
 // surface's point from the eye at the frame's own precision (zero: none; a
 // ray starts a few of GI's offsets off its surface, `gi_ray_offset`: 2 mm and
 // 4e-6 of the distance, which a direction and distance from the eye do not
@@ -115,7 +115,8 @@ const GATHER_PIXELS_SAMPLED: u32 = 8u;
 // how far it went (0: the sky; below 0: into an inside) and the cache's
 // light there (`cache_light`: what a re-trace compares); then what the
 // surface's texel got of late, a frame's mean luminance, and the frames it is
-// the mean of (`guide_level`).
+// the mean of (`guide_level`), and the share of its light that changed a frame
+// (`CHANGE_FRAMES`).
 struct GatherKept {
     from_x: f32,
     from_y: f32,
@@ -126,6 +127,7 @@ struct GatherKept {
     cache: u32,
     level: f32,
     frames: f32,
+    change: f32,
 }
 
 // A kept ray unpacked.
@@ -178,9 +180,12 @@ fn gather_no_light() -> GatherHitLight {
 
 // A hit distance the denoiser takes as none (a half float's largest).
 const GATHER_NO_HIT: f32 = 65504.0;
-// The sky's light is exact: any change is one. One update more than a cell
-// can hold.
-const SKY_UPDATES: f32 = 512.0;
+// What stands for the sky's (`cache_light`'s y): it starts no part again.
+const SKY_UPDATES: f32 = 1.0;
+// The least updates a part of a cell's light is the mean of once it has them
+// (`cache::HISTORY_MIN`).
+const CACHE_LEAST: u32 = 16u;
+const CACHE_PARTS: u32 = 32u;
 // The horizon search: slices across the pixel (two sides each).
 const NEAR_SLICES: u32 = 4u;
 
@@ -359,7 +364,7 @@ fn kept_unpack(k: GatherKept, eye: vec3<f32>) -> Kept {
 // `t` and found the cache's light `cache` (`GatherHitLight::cache`), kept from eye `eye`.
 fn kept_pack(at: vec3<f32>, n: vec3<f32>, dir: vec3<f32>, t: f32, cache: u32, eye: vec3<f32>) -> GatherKept {
     let v = reservoir_from_eye(at, eye);
-    return GatherKept(v.x, v.y, v.z, reservoir_normal_word(n), scene_pack_unit(dir), t, cache, 0.0, 0.0);
+    return GatherKept(v.x, v.y, v.z, reservoir_normal_word(n), scene_pack_unit(dir), t, cache, 0.0, 0.0, 0.0);
 }
 
 // ── The near field ──────────────────────────────────────────────────────────
@@ -990,9 +995,11 @@ fn block_reach(footprint: f32) -> f32 {
 // The cache's whole light at a hit (the front side's cell, read without
 // claiming it, as a reader in the air: a light that changed shows wherever
 // the cell holds), what a re-trace compares: x its luminance, y the updates
-// its direct and its other light are the means of, summed (0: no light
-// held; fewer than before: the cache's own test found that light changed,
-// and the cell started again). The hit's own glow counts where the
+// its direct and its other light are the means of, each CACHE_LEAST at most
+// (`cache_parts`; 0: no light held). One of fewer than before: the cache's own
+// test found that light changed, and that part started again. (Past CACHE_LEAST
+// a part's history grows and shrinks with its noise, which says nothing of the
+// light.) The hit's own glow counts where the
 // gather's sample holds it: with the lights sampled at the pixels it does
 // not, and an emitter that brightened would leave its rise in the sample on
 // top of the direct light's.
@@ -1003,7 +1010,20 @@ fn cache_light(point: vec3<f32>, side: vec3<f32>, footprint: f32, surface: Scene
     if !c.found { return vec2<f32>(0.0); }
     let refl = bsdf_directional_albedo(s, max(dot(s.normal, -dir), 0.0));
     let glow = select(s.emissive, vec3<f32>(0.0), (gather.info.z & GATHER_PIXELS_SAMPLED) != 0u);
-    return vec2<f32>(luminance(refl * (c.direct + c.indirect) / PI + glow), f32(max(c.history.x + c.history.y, 1u)));
+    return vec2<f32>(luminance(refl * (c.direct + c.indirect) / PI + glow), cache_parts(c.history));
+}
+
+fn cache_parts(updates: vec2<u32>) -> f32 {
+    let parts = min(updates, vec2<u32>(CACHE_LEAST));
+    return f32(1u + parts.x + CACHE_PARTS * parts.y);
+}
+
+// Whether a part of a cell's light started again between `before` and `now`
+// (`cache_light`'s y).
+fn cache_restarted(before: f32, now: f32) -> bool {
+    let was = u32(before) - 1u;
+    let is = u32(now) - 1u;
+    return is % CACHE_PARTS < was % CACHE_PARTS || is / CACHE_PARTS < was / CACHE_PARTS;
 }
 
 // What a ray of row `row` met: the hit's point, the normal of the side the
@@ -1362,29 +1382,55 @@ fn hit_radiance(i: u32, share: f32) -> vec3<f32> {
     return c;
 }
 
-// What a workgroup's re-traced rays found: x the weight of those whose light
-// changed, times by how much; y the weight of them all.
-var<workgroup> wg_change: array<vec2<f32>, 64>;
+// What a workgroup's re-traced rays found, summed: x how much light changed in
+// cells that started again, y how much more or less rays brought that met
+// something else than they did, z that squared, w the weight of all the rays.
+var<workgroup> wg_change: array<vec4<f32>, VALIDATE_RAYS>;
+// A validated tile's side in texels, and its texels.
+const VALIDATE_TILE: u32 = 16u;
+const VALIDATE_RAYS: u32 = VALIDATE_TILE * VALIDATE_TILE;
+// What rays that met something else say of the light holds past this many times
+// what as many would differ by with none changed.
+const VALIDATE_CHANCE: f32 = 3.0;
+// The frames a texel's change is the mean of. The denoiser takes its share for
+// what every frame changes (`denoise_history_kept`): one ray of a tile, wrong
+// once in a while, would leave it ten of 32 frames. Over these it is a share
+// that leaves all; a lamp that goes out, cell by cell, is the same in the mean;
+// and light that leaves at once is an eighth a frame, which leaves two frames,
+// and few for as long as its cells take to find the new light.
+const CHANGE_FRAMES: f32 = 8.0;
 
 // How much of the light that reaches a place changed since the last frame:
-// from the rays of a tile of 8x8 texels sent again (one texel in GATHER
-// period, `gather_rays`), 16 of the same hemisphere. A ray's light changed
-// where it meets something else than it did, or a cell that started again
-// since (the cache tests each cell's light over its own updates: whether two
-// frames' values differ says little, a cell's value moves with every sample
-// it takes, and a denoiser's history cut short for that shows the noise it was
-// there to average). By how much is the difference as a share of the larger.
-// A ray weighs by its light against what its surface gets (the probes'), so a
-// dark surface's count as a bright one's beside it, and no more than one ray
-// however bright. The tiles move each frame.
-@compute @workgroup_size(8, 8)
+// from the rays of a tile of 16x16 texels sent again (one texel in GATHER
+// period, `gather_rays`), 64 of the same hemisphere. A ray's light changed
+// where a cell started again since (the cache tests each cell's light over its
+// own updates: whether two frames' values differ says little, a cell's value
+// moves with every sample it takes, and a denoiser's history cut short for that
+// shows the noise it was there to average), or where it meets something else
+// than it did. By how much is the difference as a share of the larger, a ray
+// weighed by its light against what its surface gets (the probes'), so a dark
+// surface's count as a bright one's beside it, and no more than one ray however
+// bright.
+//
+// (A cell's test is wrong once in some thousand updates. Each counts all the same:
+// a lamp that goes out takes the cells' light one by one, one ray or none of a
+// tile's a frame. `CHANGE_FRAMES` tells the two apart.)
+//
+// A ray through leaves meets another each time it is sent: whether it meets one
+// is drawn (a cut-out by its cover over the ray's width), and they move. Half of
+// such rays bring more than they did and half less, and the light is what it
+// was. So these count by how far they lean one way: a door that shuts takes
+// light from all of them. Taken for a change each, under trees next to nothing
+// was left of any history, and the few rays in it showed as soft spots.
+// The tiles move each frame.
+@compute @workgroup_size(VALIDATE_TILE, VALIDATE_TILE)
 fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let traced = traced_size();
     let shift = frame_hash(gather.info.y ^ 0x2545f491u);
-    let at = vec2<i32>(id.xy) - vec2<i32>(vec2<u32>(shift & 7u, (shift >> 3u) & 7u));
+    let at = vec2<i32>(id.xy) - vec2<i32>(vec2<u32>(shift, shift >> 8u) % VALIDATE_TILE);
     let inside = all(at >= vec2<i32>(0)) && all(at < vec2<i32>(traced));
     let i = u32(max(at.y, 0)) * traced.x + u32(max(at.x, 0));
-    var found = vec2<f32>(0.0);
+    var found = vec4<f32>(0.0);
     if inside && retraced(i) && gather_answer.x != 0u {
         let row = retrace_row(i);
         let ray = rays_in[row];
@@ -1392,7 +1438,7 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
             let k = kept_unpack(previous[i], gather.previous_eye.xyz);
             let m = met(row);
             var now = vec2<f32>(0.0);
-            var changed = m.t == 0.0 || k.t == 0.0;
+            var same = m.t == 0.0 && k.t == 0.0;
             if m.t == 0.0 {
                 now = vec2<f32>(luminance(gi_sky_radiance((ray.origin - gi_trace.eye.xyz) * 0.001, ray.dir)), SKY_UPDATES);
             } else if m.t > 0.0 {
@@ -1401,25 +1447,32 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
                 // The same point: the ray left the same place along the same
                 // line, so a tracer finds it at the same distance but for its
                 // own rounding (2^-8 of the distance) and the start's offset.
-                let same = abs(m.t - k.t) <= 2.0 * scene_surface_offset(m.point, footprint) + k.t / 256.0;
-                changed = !same || now.y < k.cache.y;
+                same = k.t != 0.0 && abs(m.t - k.t) <= 2.0 * scene_surface_offset(m.point, footprint) + k.t / 256.0;
             }
             let most = max(now.x, k.cache.x);
             if now.y > 0.0 && most > 0.0 {
                 let gets = luminance(gi_irradiance(k.at - gi_trace.eye.xyz, k.normal).rgb);
                 let weight = most / (most + max(gets, 0.0));
-                found = vec2<f32>(select(0.0, weight * abs(now.x - k.cache.x) / most, changed), weight);
+                let by = weight * (now.x - k.cache.x) / most;
+                found.w = weight;
+                if !same {
+                    found.y = by;
+                    found.z = by * by;
+                } else if cache_restarted(k.cache.y, now.y) {
+                    found.x = abs(by);
+                }
             }
         }
     }
     wg_change[li] = found;
     workgroupBarrier();
-    for (var s = 32u; s > 0u; s >>= 1u) {
+    for (var s = VALIDATE_RAYS / 2u; s > 0u; s >>= 1u) {
         if li < s { wg_change[li] += wg_change[li + s]; }
         workgroupBarrier();
     }
     let tile = wg_change[0];
-    if inside { texels[i].y = select(1.0, saturate(1.0 - tile.x / tile.y), tile.y > 0.0); }
+    let changed = tile.x + max(abs(tile.y) - VALIDATE_CHANCE * sqrt(tile.z), 0.0);
+    if inside { texels[i].y = select(1.0, saturate(1.0 - changed / tile.w), tile.w > 0.0); }
 }
 
 // What stream row `row`'s ray, sent from a surface of normal `n` whose guide
@@ -1456,7 +1509,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
     let b = vec2<i32>(id.xy);
     let t = texels[i];
     let p = vec2<i32>(traced_pixel(id.xy));
-    kept_rays[i] = GatherKept(0.0, 0.0, 0.0, 0u, 0u, 0.0, 0u, 0.0, 0.0);
+    kept_rays[i] = GatherKept(0.0, 0.0, 0.0, 0u, 0u, 0.0, 0u, 0.0, 0.0, 0.0);
     var input = DenoiseIrradianceInput(vec4<f32>(0.0, 0.0, 0.0, GATHER_NO_HIT), vec4<f32>(0.0, 0.0, 0.0, 1.0));
     let at = position_at(p);
     if at.w == 0.0 || remapped(p) {
@@ -1490,10 +1543,12 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         // (`gather_validate`).
         var was = 0.0;
         var frames = 0.0;
+        var change = 0.0;
         if t.w > 0.0 {
             let before = u32(t.w) - 1u;
+            change = mix(previous[before].change, 1.0 - texels[before].y, 1.0 / CHANGE_FRAMES);
             was = previous[before].level;
-            frames = previous[before].frames * saturate(texels[before].y);
+            frames = previous[before].frames * (1.0 - change);
         }
         let gets = guide_gets(own.guide, was, frames);
         let most = guide_most(own.guide, gets);
@@ -1528,13 +1583,13 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         var kept = kept_pack(at.xyz, n, ray.dir, went, lamps.cache, gather.eye.xyz);
         kept.frames = min(frames + 1.0, GUIDE_FRAMES);
         kept.level = was + (got - was) / kept.frames;
+        kept.change = change;
         kept_rays[i] = kept;
         // The hit distance the denoiser holds a record over: this frame's
         // ray's, no nearer than a block's footprint (what is nearer is the
-        // near field's); the confidence of the texel that saw this surface
-        // last frame (`gather_validate`).
+        // near field's); what the changes of late leave of its light.
         input.signal0.w = max(select(GATHER_NO_HIT, went, went > 0.0), f32(side()) * footprint);
-        if t.w > 0.0 { input.signal1.w = saturate(texels[u32(t.w) - 1u].y); }
+        input.signal1.w = 1.0 - change;
     }
     textureStore(signal0, b, input.signal0);
     textureStore(signal1, b, input.signal1);

@@ -428,11 +428,9 @@ resolve the probes). Frame contracts only (`gather.rs`, `gi_gather.wgsl`):
    rays compacted into the stream `gi_pixels_shadow`, each row asking
    about its sample's light and naming the hit it leaves
    (`scene_occlusion_ask`). The tracers answer.
-5. **`GiGatherSignalPass`**: `gather_validate` (the re-traced rays: one that
-   now meets something else, or ends in a cache cell that started over since,
-   carries light that is gone; the confidence written for the denoiser is
-   what the 8x8 texels round about, shifted each frame, keep of their light:
-   one less the changed rays' share of it) and `gather_signal` (each
+5. **`GiGatherSignalPass`**: `gather_validate` (the re-traced rays: how much
+   of their light changed, below; the confidence written for the denoiser is
+   what the 16x16 texels round about, shifted each frame, keep of theirs) and `gather_signal` (each
    texel's rays' light, their mean where it sent more than one, and what the
    lamps' rays bring it; the probes' irradiance where it has no ray), written
    as the denoiser's irradiance signal (`denoise_irradiance_add`), the hit
@@ -467,6 +465,34 @@ reach, and never darkens twice (the near field keeps each block's mean).
 Constants' derivations: `gather.rs`'s docs and Helio's `rendering.md`,
 section 5, "Indirect diffuse at a pixel" (with the measured cost and error
 of each setting).
+
+**What is a change of light.** The denoiser's history of 32 frames is worth what
+the confidence leaves of it, and little is enough to lose it: a change of 3%
+keeps four frames (`denoise_history_kept`). A quarter of the texels send last
+frame's ray again. Two things say its light changed:
+
+- *The cache cell it ends in started again*: the cell's own test found its light
+  moved. Every such ray counts: a lamp that goes out takes the cells' light one
+  by one, one ray or none of a tile's 64 a frame. A cell's count of updates falls
+  for another reason too, its history following its noise between 16 and 64: only
+  a part of it that falls below the 16 has started again.
+- *It meets something else.* Through leaves a ray does so each time: whether a
+  cut-out stops it is drawn by its cover over the ray's width, and leaves move.
+  As many such rays bring more than before as bring less. So these count by how
+  far their sum leans one way, past three times what chance makes of as many: a
+  door that shuts takes light from them all.
+
+A texel tells the denoiser the mean of its last eight frames' changes
+(`CHANGE_FRAMES`, kept with its ray). The denoiser takes a share for what every
+frame changes, so one ray of 64 wrong once in a while would leave ten frames; over
+eight frames it leaves all, and a lamp going out cell by cell is the same in the
+mean. Light that leaves at once leaves two frames, and few for as long as the
+cells take to find the new light.
+
+Taken each for a change, either left under eight frames of history over most of
+Bistro's awning with nothing in it moving, and single rays showed as soft spots.
+An object that takes less than about a seventh of a place's light is not told from
+chance by a tile's 64 rays: its light then leaves over the history's 32 frames.
 
 **What a lamp lights close by.** A lamp without extent lights a surface at
 distance d by 1/d^2, so the hand's breadth of ceiling over a pendant holds

@@ -76,6 +76,9 @@ impl GatherConfig {
 /// switched on or off reaches every texel's confidence within this many
 /// frames (67 ms at 60 Hz), at a quarter more rays.
 pub const RETRACE_PERIOD: u32 = 4;
+/// The side, in texels, of the tiles whose re-traced rays say together how much
+/// their light changed (`gather_validate`).
+const VALIDATE_TILE: u32 = 16;
 /// The rays a texel that sees a surface new to the view takes beside its own,
 /// at most: with them its first frame is worth 8 of the 32 the denoiser's
 /// history holds, its noise twice a settled texel's and not 5.7 times.
@@ -93,7 +96,7 @@ const LAMPS_WEIGHED: u32 = 4;
 pub const OCCLUSION_START: f32 = 0.002;
 
 /// A kept ray's bytes (`GatherKept`).
-const KEPT_BYTES: u64 = 36;
+const KEPT_BYTES: u64 = 40;
 /// A texel's hit light's bytes (`GatherHitLight`).
 const HIT_LIGHT_BYTES: u64 = 40;
 
@@ -1815,7 +1818,7 @@ impl RenderPass for GiGatherSignalPass {
         let mut cmds = ctx.graphics_cmds();
         let groups = Groups::Of([traced[0].div_ceil(8), traced[1].div_ceil(8)]);
         // The tiles of the re-traced rays, moved by up to a tile less a texel.
-        let tiles = Groups::Of([(traced[0] + 7).div_ceil(8), (traced[1] + 7).div_ceil(8)]);
+        let tiles = Groups::Of(traced.map(|side| (side + VALIDATE_TILE - 1).div_ceil(VALIDATE_TILE)));
         let cells = Groups::Of(stream_rows(GUIDE_CELLS));
         for (scope, stages) in [
             ("GI gather: validate", &[(&self.validate, tiles)][..]),
@@ -1997,8 +2000,12 @@ mod tests {
         }
         // The flags and constants the shader shares with this file.
         let cells = format!("const GUIDE_CELLS: u32 = {GUIDE_CELLS}u;");
+        let tile = format!("const VALIDATE_TILE: u32 = {VALIDATE_TILE}u;");
+        let least = format!("const CACHE_LEAST: u32 = {}u;", crate::cache::HISTORY_MIN);
         for line in [
             cells.as_str(),
+            tile.as_str(),
+            least.as_str(),
             "const GATHER_HAS_PREVIOUS: u32 = 1u;",
             "const GATHER_TAGS: u32 = 4u;",
             "const GATHER_PIXELS_SAMPLED: u32 = 8u;",

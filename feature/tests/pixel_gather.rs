@@ -840,23 +840,10 @@ fn a_light_switched_off_lowers_the_confidence() {
     let light = light.unwrap();
     // What is left of a history, by the texels that met something.
     let mut left: Vec<f32> = Vec::new();
-    fn holds(run: &Run, left: &mut Vec<f32>) -> f32 {
-        let [s0, s1] = run.signal().unwrap();
-        left.resize(s0.len() / 4, 1.0);
-        let (mut sum, mut texels) = (0.0, 0.0f32);
-        for ((left, a), b) in left.iter_mut().zip(s0.chunks(4)).zip(s1.chunks(4)) {
-            if a[3] < 60000.0 {
-                *left *= b[3];
-                sum += *left;
-                texels += 1.0;
-            }
-        }
-        sum / texels.max(1.0)
-    }
     let mut steady = 1.0;
     for _ in 0..32 {
         run.frame();
-        steady = holds(&run, &mut left);
+        steady = history_left(&run, &mut left);
     }
     eprintln!("lit: {steady:.3} of a history left after 32 frames");
     assert!(steady > 0.9, "{steady} of a history left in steady light");
@@ -867,7 +854,7 @@ fn a_light_switched_off_lowers_the_confidence() {
     loop {
         assert!(start.elapsed() < GUARD, "the light stays");
         run.frame();
-        let kept = holds(&run, &mut left);
+        let kept = history_left(&run, &mut left);
         let Some(image) = run.indirect() else {
             continue;
         };
@@ -891,6 +878,91 @@ fn a_light_switched_off_lowers_the_confidence() {
             return;
         }
     }
+}
+
+/// What this frame's confidence leaves of a history, `left` what the frames
+/// before it did a texel, by the texels that met something.
+fn history_left(run: &Run, left: &mut Vec<f32>) -> f32 {
+    let [s0, s1] = run.signal().unwrap();
+    left.resize(s0.len() / 4, 1.0);
+    let (mut sum, mut texels) = (0.0, 0.0f32);
+    for ((left, a), b) in left.iter_mut().zip(s0.chunks(4)).zip(s1.chunks(4)) {
+        if a[3] < 60000.0 {
+            *left *= b[3];
+            sum += *left;
+            texels += 1.0;
+        }
+    }
+    sum / texels.max(1.0)
+}
+
+/// Leaves that move are no change of light. A layer of dark plates hangs under
+/// the ceiling, each there or not by a draw a frame (a canopy in the wind, or its
+/// cut-outs, whose cover a ray draws): most rays that leave upward meet something
+/// else than the frame before, and the light is the same. The denoiser keeps its
+/// history. Then the plates all go and all come back at once, the ceiling's light
+/// with them: it does not.
+#[test]
+fn leaves_that_move_leave_the_history_and_a_lid_that_shuts_does_not() {
+    const ACROSS: u32 = 8;
+    let side = 10.0 / ACROSS as f32;
+    let there = |k: u32| {
+        Vec3::new(
+            ((k % ACROSS) as f32 + 0.5) * side - 5.0,
+            3.6,
+            ((k / ACROSS) as f32 + 0.5) * side - 5.0,
+        )
+    };
+    let away = Vec3::new(0.0, 20.0, 0.0);
+    let mut plates = Vec::new();
+    let Some(mut run) = Run::new(GiQuality::Pixels(TraceBlock::Four), room_camera(), |w| {
+        room(w);
+        let half = Vec3::new(0.49 * side, 0.02, 0.49 * side);
+        plates.extend((0..ACROSS * ACROSS).map(|k| spawn_box(w, there(k), half, [0.02; 3])));
+    }) else {
+        return;
+    };
+    let mut set = |run: &mut Run, shown: &dyn Fn(u32) -> bool| {
+        for (k, plate) in plates.iter().enumerate() {
+            let k = k as u32;
+            let at = if shown(k) { there(k) } else { away + there(k) };
+            mesh_scene::place(&mut run.scene.world, *plate, at);
+        }
+        run.frame();
+    };
+    let drawn = |frame: u64, k: u32| {
+        let hash = (frame as u32).wrapping_mul(73_856_093) ^ k.wrapping_mul(19_349_663);
+        (hash.wrapping_mul(2_654_435_761) >> 16) & 1 == 0
+    };
+    // The cache learns the plates and the ceiling.
+    let start = Instant::now();
+    while run.signal().is_none() || run.frames < 192 {
+        assert!(start.elapsed() < GUARD, "the graph compiles");
+        let frame = run.frames;
+        set(&mut run, &|k| drawn(frame, k));
+    }
+    let mut left = Vec::new();
+    let mut moving = 1.0;
+    for _ in 0..32 {
+        let frame = run.frames;
+        set(&mut run, &|k| drawn(frame, k));
+        moving = history_left(&run, &mut left);
+    }
+    eprintln!("leaves that move: {moving:.3} of a history left after 32 frames");
+    for _ in 0..32 {
+        set(&mut run, &|_| false);
+    }
+    left.clear();
+    let mut shut = 1.0;
+    // (A change is told over eight frames, `CHANGE_FRAMES`.)
+    for _ in 0..16 {
+        set(&mut run, &|_| true);
+        shut = history_left(&run, &mut left);
+    }
+    eprintln!("a lid that shuts: {shut:.3} of a history left");
+    assert!(moving > 0.8, "{moving} of a history left under moving leaves");
+    // (The mean of all texels, of which most see little of the ceiling.)
+    assert!(shut < 0.95, "{shut} of a history left under a lid that shut");
 }
 
 /// A field of blocks 12 cm wide at hashed heights (a clutter of unlike
