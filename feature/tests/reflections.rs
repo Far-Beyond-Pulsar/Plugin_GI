@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use glam::Vec3;
 use helio::{
-    Camera, RendererBuilder, RendererConfig, required_experimental_features,
-    required_wgpu_features, required_wgpu_limits,
+    required_experimental_features, required_wgpu_features, required_wgpu_limits, Camera,
+    RendererBuilder, RendererConfig,
 };
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_pass_gi::{GiSettings, ReflectionQuality};
@@ -182,7 +182,7 @@ fn furnace_reflects_its_radiance(
 
     let denoised = renderer
         .offered(helio_pass_denoise::radiance_probe("gi_reflections"))
-            .and_then(|probe| probe.textures())
+        .and_then(|probe| probe.textures())
         .unwrap();
     let filtered = read_texture(&device, &queue, &denoised[0]);
     let (value, lit) = mean(&filtered, |w| w > 0.0);
@@ -198,8 +198,12 @@ fn furnace_reflects_its_radiance(
     .reflection_config()
     .expect("reflections are on")
     .signal();
-    let traced = renderer.view_of(signal.input(0)).expect("the traced signal");
-    let (sample, samples) = mean(&read_texture(&device, &queue, traced.texture()), |w| w >= 0.0);
+    let traced = renderer
+        .view_of(signal.input(0))
+        .expect("the traced signal");
+    let (sample, samples) = mean(&read_texture(&device, &queue, traced.texture()), |w| {
+        w >= 0.0
+    });
     // Every path of a closed box of smooth walls goes on at every bounce
     // asked for, and no stream holds more than the paths that do; a path
     // whose hit the screen showed ends there, so with screen hits the first
@@ -485,7 +489,7 @@ fn mirror_room(
         renderer.render(&camera, &target).unwrap();
         let Some(img) = renderer
             .offered(helio_pass_reference::REFERENCE_HANDLE)
-                    .and_then(|reference| reference.image())
+            .and_then(|reference| reference.image())
         else {
             continue;
         };

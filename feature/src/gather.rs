@@ -1816,7 +1816,8 @@ impl RenderPass for GiGatherSignalPass {
         let mut cmds = ctx.graphics_cmds();
         let groups = Groups::Of([traced[0].div_ceil(8), traced[1].div_ceil(8)]);
         // The tiles of the re-traced rays, moved by up to a tile less a texel.
-        let tiles = Groups::Of(traced.map(|side| (side + VALIDATE_TILE - 1).div_ceil(VALIDATE_TILE)));
+        let tiles =
+            Groups::Of(traced.map(|side| (side + VALIDATE_TILE - 1).div_ceil(VALIDATE_TILE)));
         let cells = Groups::Of(stream_rows(GUIDE_CELLS));
         for (scope, stages) in [
             ("GI gather: validate", &[(&self.validate, tiles)][..]),
