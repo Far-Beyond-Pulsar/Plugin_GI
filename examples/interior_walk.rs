@@ -8,7 +8,7 @@
 //!
 //! Example switches (as the cathedral's, `common.rs`): `HELIO_GI_<KEY>`,
 //! `HELIO_DIRECT_<KEY>`, `HELIO_CAPTURE` and its kin, `HELIO_DEBUG_MODE`,
-//! `HELIO_REFERENCE_<KEY>`, `HELIO_WINDOW_WIDTH`, `HELIO_WINDOW_HEIGHT`,
+//! `HELIO_REFERENCE_<KEY>`, `HELIO_REFERENCE_DUMP`, `HELIO_WINDOW_WIDTH`, `HELIO_WINDOW_HEIGHT`,
 //! `HELIO_TSR` (a preset of `TsrQuality`, such as `native` or `performance`; none
 //! without it), `HELIO_FPS` (the frame rate `dynamic` holds, 165); and `HELIO_STAND_AT=<frame>`: the camera stands from the first frame
 //! where the walk is on that one, so its settled picture (or the path
@@ -434,6 +434,7 @@ impl AppState {
         );
         common::flush_scene_db(&self.scene_db, &self.queue);
         self.rays.publish(&self.scene_db.world, &mut self.renderer);
+        common::reference_dump(&self.renderer, &self.capture);
         if let Err(e) = self
             .capture
             .render_window_frame(&mut self.renderer, &camera, &self.surface)

@@ -932,18 +932,7 @@ impl AppState {
         self.rays.publish(&self.scene_db.world, &mut renderer);
 
         if std::env::var_os("HELIO_CAPTURE").is_some() {
-            // `HELIO_REFERENCE_DUMP=<prefix>`: the real-time scene colour
-            // snapshotted the frame before the capture (the reference's view
-            // shown), and the reference's sums at the capture.
-            let dump = std::env::var("HELIO_REFERENCE_DUMP").ok();
-            if dump.is_some() && self.capture.upcoming() + 1 == self.capture.at() {
-                if let Some(display) = renderer.offered(helio_pass_reference::REFERENCE_HANDLE) {
-                    display.request_snapshot();
-                }
-            }
-            if let Some(prefix) = dump.filter(|_| self.capture.upcoming() == self.capture.at()) {
-                common::dump_reference(&renderer, &prefix);
-            }
+            common::reference_dump(&renderer, &self.capture);
             let output = match self.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(texture)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
