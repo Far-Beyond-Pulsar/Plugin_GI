@@ -572,7 +572,7 @@ cell owes only that part of what is taken (`guide_owed`: how far it is over the
 cell's width). The glass posts of a lantern light each other from a finger's
 breadth, with a hundred times what the wall beside them gets. All that was taken
 from them went to whatever faces the same way within the cell, by the gather and by
-the reflections: in `lamp_room` a counter's end had eight times its light.
+the reflections: in `lamp_room` a counter's end had eight times its light (160x90).
 
 The rest is the texel's own. The gather keeps it with the texel's ray
 (`GatherKept::own`) and gives it back as much a frame as the texel gets, for as long
