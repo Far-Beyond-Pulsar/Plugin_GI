@@ -628,7 +628,9 @@ fn reflect_bounce(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_i
         if step.next.t_max > 0.0 {
             let row = atomicAdd(&rows_out[0], 1u);
             rays[row] = step.next;
-            ray_origins[row] = SCENE_ORIGIN_SURFACE;
+            // It leaves the hit: a pixel's word would have the voxels pass
+            // solid cells within a drawn surface's error of its origin.
+            ray_origins[row] = scene_hit_origin(hits[i]);
             atomicStore(&rows_out[1u + row], texel);
         }
         want = step.own != 0u;
