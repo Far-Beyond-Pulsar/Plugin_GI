@@ -29,6 +29,14 @@ const SIZE: u32 = 64;
 /// How long any wait may take.
 const GUARD: Duration = Duration::from_secs(240);
 
+/// The settings of the sampled method, which is not the default.
+fn resampled_settings() -> DirectSettings {
+    DirectSettings {
+        quality: helio_light_api::DirectQuality::Resampled,
+        ..Default::default()
+    }
+}
+
 struct Run {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
@@ -52,7 +60,7 @@ impl Run {
         camera: Camera,
         fill: impl FnOnce(&mut pulsar_scenedb::World),
     ) -> Option<Self> {
-        Self::with_direct(quality, DirectSettings::default(), camera, fill)
+        Self::with_direct(quality, resampled_settings(), camera, fill)
     }
 
     /// [`Self::new`] with the direct pass as `direct` asks.
@@ -361,7 +369,7 @@ fn room_camera() -> Camera {
 /// approximation, reported).
 #[test]
 fn a_glowing_box_s_indirect_diffuse_is_its_radiance_at_every_quality() {
-    let sampled = DirectSettings::default();
+    let sampled = resampled_settings();
     assert_eq!(sampled.quality, DirectQuality::Resampled);
     let analytic = DirectSettings {
         quality: DirectQuality::Analytic,
@@ -907,10 +915,7 @@ fn light_through_a_window(street: bool) {
         color: [1.0; 3],
         intensity: if street { 0.0 } else { 3.0 },
     };
-    let (quality, direct) = (
-        GiQuality::Pixels(TraceBlock::One),
-        DirectSettings::default(),
-    );
+    let (quality, direct) = (GiQuality::Pixels(TraceBlock::One), resampled_settings());
     let Some(mut run) = Run::under_sky(quality, direct, sky, camera, |world| {
         let mut black = |from: Vec3, to: Vec3| {
             let (centre, half) = (0.5 * (from + to), 0.5 * (to - from));
