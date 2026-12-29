@@ -107,7 +107,7 @@ const GATHER_TAGS: u32 = 4u;
 // The pixels' direct light samples the lights their rays meet.
 const GATHER_PIXELS_SAMPLED: u32 = 8u;
 
-// A texel's ray kept for the next frame, 44 bytes (`KEPT_BYTES`): its
+// A texel's ray kept for the next frame, 48 bytes (`KEPT_BYTES`): its
 // surface's point from the eye at the frame's own precision (zero: none; a
 // ray starts a few of GI's offsets off its surface, `gi_ray_offset`: 2 mm and
 // 4e-6 of the distance, which a direction and distance from the eye do not
@@ -115,9 +115,10 @@ const GATHER_PIXELS_SAMPLED: u32 = 8u;
 // how far it went (0: the sky; below 0: into an inside) and the cache's
 // light there (`cache_light`: what a re-trace compares); then what the
 // surface's texel got of late, a frame's mean luminance, and the frames it is
-// the mean of (`guide_level`), the share of its light that changed a frame
-// (`CHANGE_FRAMES`), and the light it is owed (packed): what was taken from it
-// and is not its cell's (`guide_owed`).
+// the mean of (`guide_gets`), the share of its light that changed a frame
+// (`CHANGE_FRAMES`), the light it is owed (packed): what was taken from it
+// and is not its cell's (`guide_owed`); and what of the level its rays kept
+// (`guide_given`).
 struct GatherKept {
     from_x: f32,
     from_y: f32,
@@ -130,6 +131,7 @@ struct GatherKept {
     frames: f32,
     change: f32,
     own: u32,
+    kept: f32,
 }
 
 // A kept ray unpacked.
@@ -366,7 +368,7 @@ fn kept_unpack(k: GatherKept, eye: vec3<f32>) -> Kept {
 // `t` and found the cache's light `cache` (`GatherHitLight::cache`), kept from eye `eye`.
 fn kept_pack(at: vec3<f32>, n: vec3<f32>, dir: vec3<f32>, t: f32, cache: u32, eye: vec3<f32>) -> GatherKept {
     let v = reservoir_from_eye(at, eye);
-    return GatherKept(v.x, v.y, v.z, reservoir_normal_word(n), scene_pack_unit(dir), t, cache, 0.0, 0.0, 0.0, 0u);
+    return GatherKept(v.x, v.y, v.z, reservoir_normal_word(n), scene_pack_unit(dir), t, cache, 0.0, 0.0, 0.0, 0u, 0.0);
 }
 
 // ── The near field ──────────────────────────────────────────────────────────
@@ -510,7 +512,7 @@ fn block_width(x: vec3<f32>) -> f32 {
 
 fn leaving(x: vec3<f32>, n: vec3<f32>, width: f32, dir: vec3<f32>) -> SceneRay {
     let cone = scene_cone_in_space(scene_ray_cone(width, GI_RAY_SPREAD, RAY_MASK_ALL), gather.info.w);
-    return SceneRay(x + n * scene_surface_offset(x, width), GI_RAY_REACH, dir, cone);
+    return SceneRay(x + n * scene_surface_offset(x, 0.0), GI_RAY_REACH, dir, cone);
 }
 
 fn no_ray() -> SceneRay {
@@ -576,7 +578,7 @@ fn lamps_weighed(i: u32, x: vec3<f32>, n: vec3<f32>, face: vec3<f32>) -> LampsLi
         let d2 = dot(to, to);
         if d2 < 1e-12 || dot(n, to) <= 0.0 || dot(face, to) <= 0.0 { continue; }
         let dir = to / sqrt(d2);
-        let gives = lamp_gives(hit_light[row].lamps_from, point, dir, d2, n, hits[row], surfaces[row], light_samples[sampled]);
+        let gives = lamp_gives(hit_light[row].lamps_from, point, dir, d2, n, hits[row], surfaces[row], light_samples[sampled], 0.0);
         if gives.cosine <= 0.0 { continue; }
         if !guided {
             let own = texel_guide(i, x, n);
@@ -939,7 +941,7 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
             atomicAdd(&w_states[lit.miss], 1u);
             if lit.finer { atomicAdd(&w_states[GI_HIT_FINER], 1u); }
             if lit.claimed { atomicAdd(&w_states[select(GI_HIT_CLAIMED, GI_HIT_CLAIMED_FINER, lit.finer)], 1u); }
-            light.rest = scene_pack_radiance(lit.reflected);
+            light.rest = scene_pack_radiance(lit.reflected + lit.unlit * lit.probed);
             if any(lit.emitted > vec3<f32>(0.0)) {
                 emit_packed = scene_pack_radiance(lit.emitted);
                 pdf_query = light_pdf_query_of(
@@ -1058,7 +1060,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
         let lamps = lamps_weighed(i, x, n, face_at(q));
         if any(lamps.light > vec3<f32>(0.0)) {
             let footprint = footprint_at(x);
-            let off = scene_surface_offset(x, footprint);
+            let off = scene_surface_offset(x, 0.0);
             lamps_ray = lamp_to(x + n * off, lamps.sample, footprint, gather.info.w);
             light.lamps = scene_pack_radiance(lamps.light);
             light.lamps_dir = scene_pack_unit(lamps.dir);
@@ -1097,7 +1099,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
             var chosen_direct: GiHitDirect;
             for (var j = 0u; j < k; j++) {
                 let cand = light_samples[base_row + j];
-                let d = gi_hit_direct(surface, ray.dir, cand, sides);
+                let d = gi_hit_direct(surface, ray.dir, cand, sides, 0.0);
                 let w = select(0.0, luminance(d.light) * light_tree_holds(query, light_sample_light(cand)), d.lit);
                 if w > 0.0 {
                     sum_w += w;
@@ -1121,7 +1123,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
                 if leaf != LIGHT_TREE_NONE && lamp_near(leaf, p, t * t) {
                     light.lamp = lamp_density(leaf, p, scene_surface_face(surface));
                     want_way = light.lamp > 0.0 && lamp_has_extent(light_tree_nodes[leaf]);
-                    if want_way { way_ray = lamp_way(leaf, p, scene_surface_face(surface), footprint, scene_ray_space(ray)); }
+                    if want_way { way_ray = lamp_way(leaf, p, scene_surface_face(surface), scene_ray_space(ray)); }
                 }
                 want = true;
             }
@@ -1318,7 +1320,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
     let b = vec2<i32>(id.xy);
     let t = texels[i];
     let p = vec2<i32>(traced_pixel(id.xy));
-    kept_rays[i] = GatherKept(0.0, 0.0, 0.0, 0u, 0u, 0.0, 0u, 0.0, 0.0, 0.0, 0u);
+    kept_rays[i] = GatherKept(0.0, 0.0, 0.0, 0u, 0u, 0.0, 0u, 0.0, 0.0, 0.0, 0u, 0.0);
     var input = DenoiseIrradianceInput(vec4<f32>(0.0, 0.0, 0.0, GATHER_NO_HIT), vec4<f32>(0.0, 0.0, 0.0, 1.0));
     let at = position_at(p);
     if at.w == 0.0 || remapped(p) {
@@ -1353,6 +1355,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         // What it got of late, as far as its light still holds
         // (`gather_validate`).
         var was = 0.0;
+        var kept_was = 0.0;
         var frames = 0.0;
         var change = 0.0;
         var left = vec3<f32>(0.0);
@@ -1360,6 +1363,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
             let before = u32(t.w) - 1u;
             change = mix(previous[before].change, 1.0 - texels[before].y, 1.0 / CHANGE_FRAMES);
             was = previous[before].level;
+            kept_was = previous[before].kept;
             frames = previous[before].frames * (1.0 - change);
             left = scene_unpack_radiance(previous[before].own) * (1.0 - change);
         }
@@ -1369,8 +1373,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         // is a slow rise there and no flash.
         let back = left * min(gets / max(luminance(left), 1e-30), 1.0);
         left -= back;
-        let given = guide_given(mean, gets) + back;
-        var got = luminance(given);
+        var got = 0.0;
         for (var k = 0u; k <= more; k++) {
             let row = select(gather.more.x + u32(t.x) + k - 1u, i, k == 0u);
             let dir = rays_in[row].dir;
@@ -1381,10 +1384,19 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
             let t = met(row).t;
             let owed = select(1.0, guide_owed(own.at, t), t > 0.0);
             left += share * (1.0 - owed) * (1.0 - keeps) * brings;
-            guide_tell(cell, counter, own.at, went.place, g.part, own.own, y, brings * (owed * (1.0 - keeps)), share, k == 0u, gets, row, vec2<f32>(choice(i, 80u + 2u * k), choice(i, 81u + 2u * k)), gather.info.y);
-            input = denoise_irradiance_add(input, share * (keeps * brings + given), dir);
+            guide_tell(cell, counter, own.at, went.place, g.part, own.own, y, brings * (owed * (1.0 - keeps)), share, k == 0u, row, vec2<f32>(choice(i, 80u + 2u * k), choice(i, 81u + 2u * k)), gather.info.y);
+            input = denoise_irradiance_add(input, share * keeps * brings, dir);
             got += share * keeps * y;
         }
+        // Its cell's light back, by what its rays kept of late.
+        frames = min(frames + 1.0, GUIDE_FRAMES);
+        let kept_now = kept_was + (got - kept_was) / frames;
+        // (No more than it gets: one find a new texel kept is no measure.)
+        let by = min(kept_now, gets);
+        guide_tell_kept(counter, by, choice(i, 79u));
+        let given = guide_given(mean, by) + back;
+        input = denoise_irradiance_add(input, given, ray.dir);
+        got += luminance(given);
         // What the lamps' rays bring, where its way is free.
         let lamps = hit_light[i];
         if lamps.lamps_row != GATHER_NONE {
@@ -1404,8 +1416,9 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         // How far its ray went (a lost one: nowhere).
         let went = select(0.0, met(i).t, ray.t_max > 0.0);
         var kept = kept_pack(at.xyz, n, ray.dir, went, lamps.cache, gather.eye.xyz);
-        kept.frames = min(frames + 1.0, GUIDE_FRAMES);
-        kept.level = was + (got - was) / kept.frames;
+        kept.frames = frames;
+        kept.level = was + (got - was) / frames;
+        kept.kept = kept_now;
         kept.change = change;
         // No more than a full history can bring.
         kept.own = scene_pack_radiance(left * min(GUIDE_FRAMES * gets / max(luminance(left), 1e-30), 1.0));

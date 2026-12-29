@@ -128,8 +128,7 @@ phase, and holds the whole update:
      probe ray, the work follows those hits;
    - a cache ray: its hit's emission into `gi_pending`, and apart
      (`gi_cell_pending`) what it reflects of the cache's indirect light there
-     (the bounced part's update; none from a hit the cache has no light
-     for),
+     or of what stands in for it (the bounced part's update),
      and a light query at the hit (`LightQuery`: its place, the ray's
      footprint there, its normal, lit from both sides when it lets light
      through, its space) and one at its cell's point.
@@ -163,7 +162,8 @@ phase, and holds the whole update:
    in a thousand times counted for as many.
 6. **`GiShadowPass`** (`gi_shadow`, a workgroup a probe, then a lane a cache
    ray): a hit's sample off its surface on the sides that take it
-   (`gi_hit_direct`: `base * radiance * cos / pi` on the side its ray met;
+   (`gi_hit_direct`: through the frame's BSDF on the side its ray met, the lobe
+   no narrower than `GI_PATH_ROUGHNESS`, which a pixel's ray does without;
    from behind, the frame BSDF's thin lobe, `bsdf_eval`) and a cell's as
    irradiance at the cell (`radiance * cos`), each waiting on a shadow ray
    from its side. Shadow
@@ -400,10 +400,8 @@ and marked by the readers whose hits make the working set. GI publishes it
   `sqrt(2 pi / 128)`.
 - **Their light** (`GiLightPass`, `GiShadowPass`): a hit's emission (the
   sky's radiance table on a miss) and light sample and shadow ray; apart,
-  what the hit reflects of the cache's own light (none from a hit the cache
-  has no light for: the probes' irradiance there would carry light into the
-  cache across what its cells keep apart, a thin card's lit top into the
-  shade under it); the cell's own light sample and shadow ray a ray; and, a
+  what the hit reflects of the cache's own light, or of what stands in for it
+  (below); the cell's own light sample and shadow ray a ray; and, a
   cell, what the lamps' rays bring it of what lamps light close by, with one
   shadow ray, the cell's own rays' hits there counting by what is left
   ("What a lamp lights close by"). By its own rays alone one cell in some took
@@ -417,7 +415,20 @@ and marked by the readers whose hits make the working set. GI publishes it
   they hold as many as bring the relative standard error to 3%, 16 to 64,
   and takes the rest at its refreshes. The bounced (what the hits reflect of the
   cache's light: the later bounces) follows the cells it reads: 16
-  updates, so bounces settle in a few dozen updates. A change test (fast
+  updates, so bounces settle in a few dozen updates. A hit the cache has no
+  light for (no screen's ray goes there: behind and under things, where it is
+  darker, more often than not) reflects the probes' irradiance there, less as far as
+  they hold more at the cell's own place than the cell does. So a lamp that went out
+  is gone after 56 frames; by the probes alone, which take in 3% of an update every 21
+  frames, its light stayed for over 240. The hit never gets more than the probes hold: a first
+  version raised it where the cell held more, and such a cell raised itself without
+  end. In Bistro's bar 4 of 10 hits are such. Left out of the mean, they counted as
+  bright as the hits the cache holds: the third and later bounces were 2 to 2.5 times
+  the path tracer's in the bar's corners, and 3 to 5 times the right light at the dark
+  end of a corridor whose lit end alone is on the screen (now 0.84 to 0.95,
+  `tests/radiance_cache.rs`). A hit whose cell is there and has its first light to
+  come is left out until it has: by the probes, which know as little of a place that
+  new, a room just lit began 7% darker and settled half a second later. A change test (fast
   mean of 4 updates against the history's, of clamped luminance, 4
   standard deviations and 1% apart; the bounced part has its own) restarts a part at its next update. A
   ray that started inside a solid (the cell's point behind a corner's other
@@ -637,13 +648,26 @@ wall in the sun beside a dark room raises its own limit in a few frames and
 keeps its light, and one in the shade has a low one.
 
 The light taken is owed to the cell's texels. An account holds it and gives it
-back the next frame, to each texel by what it gets (`guide_given`), as much
-again at most and the rest evenly; what they had is what leaves the account. So
-it is all there, once, and what lies in a screen's shade stays dark. (A running
-mean of what was taken gives a new cell's first finds back three times over: a
-room too bright for a second after each move.) What a texel gets counts what it
-is given back: by what it kept alone, a texel often cut would lower its own
-limit until little but the cut light was left.
+back the next frame, to each texel by what its own rays kept over its last 32
+frames (`guide_given`, `GatherKept::kept`); what they had is what leaves the
+account. So it is all there, once, and what lies in the shade stays dark. (A
+running mean of what was taken gives a new cell's first finds back three times
+over: a room too bright for a second after each move.)
+
+What a texel's limit goes by counts what it is given back: by what it kept alone,
+a texel often cut would lower its own limit until little but the cut light was
+left. What it is given back by leaves that out, or a texel in the shade that once
+had some of a find goes on having it. In Bistro's bar, lit by sunlit spots across
+the street that one ray in 15,000 finds, that loop and the light given to all
+alike put 0.009 of first-bounce light on the wall under a table that has 0.0004,
+and twice its light on the shaded side of a pillar (0.049 for 0.021; now 0.000 and
+0.028, 1920x1080 after 600 frames, RTX 4090).
+
+Where the rays of a cell keep less than an eighth of what is taken
+(`guide_tells`), which of them kept it is chance, and it goes to all alike: a dark
+room that a few specks of sun light and nothing else. Nothing in the cell says
+which of its texels see the specks, so some of their light is in the shade there
+(a quarter of the open floor's in a test whose floor is a few cells wide).
 
 What a ray met nearer than the cell is wide lights only a part of the cell, so the
 cell owes only that part of what is taken (`guide_owed`: how far it is over the
@@ -669,7 +693,7 @@ one ray of twenty:
   the ground: 0.8 of its light for a second after each stop, and 1.1 to 1.3 of
   theirs.
 - *By a mean.* Given back by what each ray had kept, the light was as uneven as
-  the rays.
+  the rays: it goes by the mean of a texel's last 32 frames.
 
 A cell of few rays would take one find for its light. So its board owes what is
 taken from it with it: all, less as the cell has had more finds
@@ -790,6 +814,6 @@ nothing read back; bind groups are kept while their inputs stay. Memory: 6 x 24^
 cache's slots and queue, entries, lives and lists (about 162 bytes a slot,
 40.5 MiB at 2^18); GI's stream's rows (84 bytes a ray, 17.4 MB), the light
 batch's (64 bytes a query, 15.3 MB), the shadow stream's (48 bytes a row,
-13.5 MB) and the pending light (16 bytes a ray, and 40 more a cache ray,
-4.6 MB). Measured: `docs/architecture/rendering.md` (Helio), section 5,
+13.5 MB) and the pending light (16 bytes a ray, and 36 more a cache ray,
+4.5 MB). Measured: `docs/architecture/rendering.md` (Helio), section 5,
 "The radiance cache".

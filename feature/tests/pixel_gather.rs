@@ -712,6 +712,79 @@ const SUN: f32 = 2000.0;
 const HOLE: Vec3 = Vec3::new(-3.0, 0.0, 0.0);
 const HOLE_HALF: f32 = 0.05;
 
+/// Where the slit of [`sunlit_room`]'s ceiling starts, each way along z.
+const SLIT_FROM: f32 = 1.7;
+
+/// A closed room of black walls and floor under a white ceiling, and the sun
+/// under it: through the floor's holes, one at each of `xs` by each of `zs`
+/// (rising), `half` as wide, it lights as many spots of the ceiling and nothing
+/// else. `sun` is its light (an irradiance); `slit` is open to the sky, from and to
+/// along x, from SLIT_FROM out along z both ways.
+fn sunlit_room(
+    world: &mut pulsar_scenedb::World,
+    xs: &[f32],
+    zs: &[f32],
+    half: f32,
+    sun: f32,
+    slit: Option<[f32; 2]>,
+) {
+    let black = |world: &mut _, centre, half| {
+        mesh_scene::spawn_surface_box(world, centre, half, [0.0; 3], 0.0, 0.8, 1.0);
+    };
+    let slab = |world: &mut _, x: [f32; 2], z: [f32; 2]| {
+        let (from, to) = (Vec3::new(x[0], 0.0, z[0]), Vec3::new(x[1], 0.0, z[1]));
+        let thin = Vec3::new(0.0, 0.0005, 0.0);
+        black(world, 0.5 * (from + to) - thin, 0.5 * (to - from) + thin);
+    };
+    // What lies between holes at `at`, wall to wall.
+    let between = |at: &[f32]| -> Vec<[f32; 2]> {
+        let from = std::iter::once(-CEILING_HALF).chain(at.iter().map(|a| a + half));
+        let to = at.iter().map(|a| a - half).chain([CEILING_HALF]);
+        from.zip(to).map(|(from, to)| [from, to]).collect()
+    };
+    for x in between(xs) {
+        slab(world, x, [-CEILING_HALF, CEILING_HALF]);
+    }
+    for x in xs {
+        for z in between(zs) {
+            slab(world, [x - half, x + half], z);
+        }
+    }
+    for (x, z) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+        black(
+            world,
+            Vec3::new(x, 0.0, z) * (CEILING_HALF + 0.05) + Vec3::new(0.0, 0.5 * CEILING, 0.0),
+            Vec3::new(
+                if x == 0.0 { CEILING_HALF + 0.1 } else { 0.05 },
+                0.5 * CEILING + 0.1,
+                if z == 0.0 { CEILING_HALF + 0.1 } else { 0.05 },
+            ),
+        );
+    }
+    let [from, to] = slit.unwrap_or([CEILING_HALF; 2]);
+    for ([from, to], along) in [
+        ([-CEILING_HALF, from], CEILING_HALF),
+        ([from, to], SLIT_FROM),
+        ([to, CEILING_HALF], CEILING_HALF),
+    ] {
+        if to > from {
+            spawn_box(
+                world,
+                Vec3::new(0.5 * (from + to), CEILING + 0.05, 0.0),
+                Vec3::new(0.5 * (to - from), 0.05, along),
+                [1.0; 3],
+            );
+        }
+    }
+    let up = SUN_UP.normalize();
+    let mut light = room_light(sun);
+    light.light_type = 0;
+    light.color_intensity = [1.0, 1.0, 1.0, sun];
+    light.direction_outer = [up.x, up.y, up.z, 0.0];
+    let entity = world.spawn();
+    world.insert(entity, light);
+}
+
 /// Where light comes from is learned from the rays (`gi_guide.wgsl`): the sun
 /// through a hole 10 cm wide in the floor, out of view, lights a spot of the
 /// white ceiling and nothing else. One ray in some thousand of the black
@@ -731,56 +804,7 @@ fn a_sunlit_spot_lights_the_floor_as_the_integral_says_and_evenly() {
     );
     let up = SUN_UP.normalize();
     let Some(mut run) = Run::new(GiQuality::Pixels(TraceBlock::One), camera, |world| {
-        let black = |world: &mut _, centre, half| {
-            mesh_scene::spawn_surface_box(world, centre, half, [0.0; 3], 0.0, 0.8, 1.0);
-        };
-        // The floor round the hole: a slab each side of it, one before and one
-        // behind it.
-        let (west, east) = (HOLE.x - HOLE_HALF, HOLE.x + HOLE_HALF);
-        for (from, to) in [
-            (
-                Vec3::new(-CEILING_HALF, 0.0, -CEILING_HALF),
-                Vec3::new(west, 0.0, CEILING_HALF),
-            ),
-            (
-                Vec3::new(east, 0.0, -CEILING_HALF),
-                Vec3::new(CEILING_HALF, 0.0, CEILING_HALF),
-            ),
-            (
-                Vec3::new(west, 0.0, -CEILING_HALF),
-                Vec3::new(east, 0.0, -HOLE_HALF),
-            ),
-            (
-                Vec3::new(west, 0.0, HOLE_HALF),
-                Vec3::new(east, 0.0, CEILING_HALF),
-            ),
-        ] {
-            let half = 0.5 * (to - from) + Vec3::new(0.0, 0.0005, 0.0);
-            black(world, 0.5 * (from + to) - Vec3::new(0.0, 0.0005, 0.0), half);
-        }
-        for (x, z) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-            black(
-                world,
-                Vec3::new(x, 0.0, z) * (CEILING_HALF + 0.05) + Vec3::new(0.0, 0.5 * CEILING, 0.0),
-                Vec3::new(
-                    if x == 0.0 { CEILING_HALF + 0.1 } else { 0.05 },
-                    0.5 * CEILING + 0.1,
-                    if z == 0.0 { CEILING_HALF + 0.1 } else { 0.05 },
-                ),
-            );
-        }
-        spawn_box(
-            world,
-            Vec3::new(0.0, CEILING + 0.05, 0.0),
-            Vec3::new(CEILING_HALF, 0.05, CEILING_HALF),
-            [1.0; 3],
-        );
-        let mut sun = room_light(SUN);
-        sun.light_type = 0;
-        sun.color_intensity = [1.0, 1.0, 1.0, SUN];
-        sun.direction_outer = [up.x, up.y, up.z, 0.0];
-        let entity = world.spawn();
-        world.insert(entity, sun);
+        sunlit_room(world, &[HOLE.x], &[HOLE.z], HOLE_HALF, SUN, None);
     }) else {
         return;
     };
@@ -848,6 +872,136 @@ fn a_sunlit_spot_lights_the_floor_as_the_integral_says_and_evenly() {
     let most = brightest * truth.len() as f32 / truth.iter().sum::<f32>();
     eprintln!("sunlit spot: a sample brings {most:.0} times the mean at most");
     assert!(most < 256.0, "{most}");
+}
+
+/// Many small spots, more than the guide holds places for, in a room a slit of the
+/// sky lights too: one ray in some 2700 of the open floor's finds one, thousands of
+/// times too bright, so most of the spots' light is taken from its finds and given
+/// back. It goes where the other rays got light, so a screen's shade, which sees
+/// neither the spots nor the slit beside them, has next to none of it (0.07 of the
+/// open floor's measured; 0.19 where what a texel was given back counted as its own
+/// light and what a frame's texels could not carry went to all alike).
+#[test]
+fn what_many_sunlit_spots_bring_stays_out_of_the_shade() {
+    const EDGE: f32 = -0.6;
+    /// How far from the shadow's edge the two sides start: the denoiser carries
+    /// light that far over it.
+    const PAST: f32 = 0.15;
+    let camera = Camera::perspective_look_at(
+        Vec3::new(0.0, 1.4, 0.0),
+        Vec3::ZERO,
+        Vec3::Z,
+        1.6,
+        1.0,
+        0.05,
+        100.0,
+    );
+    let (half, sun): (f32, f32) = (0.01, 5000.0);
+    let xs = [-3.4, -3.25];
+    let zs: [f32; 16] = std::array::from_fn(|k| (k as f32 - 7.5) * 0.2);
+    let up = SUN_UP.normalize();
+    let spots: Vec<Vec3> = xs
+        .iter()
+        .flat_map(|x| zs.map(|z| Vec3::new(*x, 0.0, z) + up * (CEILING / up.y)))
+        .collect();
+    // The spots' irradiance at the floor's `(x, z)`, and how many it sees.
+    let truth = |x: f32, z: f32| -> (f32, usize) {
+        let at = Vec3::new(x, 0.0, z);
+        let seen = spots
+            .iter()
+            .filter(|spot| x + (spot.x - x) * SCREEN / CEILING <= EDGE);
+        let light = seen.clone().map(|spot| {
+            sun * up.y / std::f32::consts::PI * (2.0 * half).powi(2) * CEILING * CEILING
+                / (*spot - at).length_squared().powi(2)
+        });
+        (light.sum(), seen.count())
+    };
+    let reach = 1.4 * (0.8f32).tan();
+    // The mean of an image's light over the open floor and in the shade, over the
+    // spots' light on the open floor.
+    let sides = |image: &[f32]| -> [f32; 2] {
+        let width = (image.len() as f64).sqrt() as usize;
+        let at = |k: usize| ((k as f32 + 0.5) / width as f32 * 2.0 - 1.0) * reach;
+        let (mut got, mut whole, mut texels) = ([0.0f32; 2], 0.0, [0.0f32; 2]);
+        for (i, light) in image.iter().enumerate() {
+            // (The camera's right is the scene's -x.)
+            let (x, z) = (-at(i % width), at(i / width));
+            let (due, seen) = truth(x, z);
+            let clear = [-PAST, PAST].iter().all(|by| truth(x + by, z).1 == seen);
+            if !clear || (seen != 0 && seen != spots.len()) {
+                continue;
+            }
+            let side = usize::from(seen == 0);
+            got[side] += light;
+            texels[side] += 1.0;
+            whole += due;
+        }
+        [0, 1].map(|side| got[side] / texels[side] / (whole / texels[0]))
+    };
+    let sky = AmbientLight {
+        color: [1.0; 3],
+        intensity: 10.0,
+    };
+    let (quality, direct) = (
+        GiQuality::Pixels(TraceBlock::One),
+        DirectSettings::default(),
+    );
+    // What each side has after each span of frames, in the signal and filtered:
+    // with the sky alone and with the sun.
+    let [alone, both] = [0.0, sun].map(|sun| {
+        let mut run = Run::under_sky(quality, direct, sky, camera.clone(), |world| {
+            sunlit_room(world, &xs, &zs, half, sun, Some([-1.7, -1.0]));
+            mesh_scene::spawn_surface_box(
+                world,
+                Vec3::new(0.5 * (EDGE + CEILING_HALF), SCREEN, 0.0),
+                Vec3::new(0.5 * (CEILING_HALF - EDGE), 0.001, CEILING_HALF),
+                [0.0; 3],
+                0.0,
+                0.8,
+                1.0,
+            );
+        })?;
+        let texels = run.until("a signal", |run| {
+            let [s0, _] = run.signal()?;
+            s0.iter().any(|v| *v > 0.0).then_some(s0.len() / 4)
+        });
+        Some([32, 192].map(|frames| {
+            let (mut signal, mut filtered) = (vec![0.0; texels], Vec::new());
+            for _ in 0..frames {
+                run.frame();
+                let [s0, _] = run.signal().unwrap();
+                for (sum, t) in signal.iter_mut().zip(s0.chunks(4)) {
+                    *sum += t[0] / frames as f32;
+                }
+                // (An irradiance over pi.)
+                let image = run.indirect().unwrap();
+                filtered.resize(image.len(), 0.0f32);
+                for (sum, p) in filtered.iter_mut().zip(image) {
+                    *sum += (p[0] + p[1] + p[2]) / 3.0 * std::f32::consts::PI / frames as f32;
+                }
+            }
+            [sides(&signal), sides(&filtered)]
+        }))
+    });
+    let (Some(alone), Some(both)) = (alone, both) else {
+        return;
+    };
+    for (span, (alone, both)) in alone.iter().zip(&both).enumerate() {
+        for (what, alone, both) in [
+            ("signal", alone[0], both[0]),
+            ("filtered", alone[1], both[1]),
+        ] {
+            let [open, shade] = [0, 1].map(|side| both[side] - alone[side]);
+            eprintln!(
+                "many spots, span {span}, {what}: {open:.3} of the integral on the open floor, {shade:.4} in the shade (the sky's {:.3} and {:.4})",
+                alone[0], alone[1]
+            );
+            if span == 1 && what == "signal" {
+                assert!((open - 1.0).abs() < 0.2, "{open}");
+                assert!(shade < 0.1, "{shade}");
+            }
+        }
+    }
 }
 
 /// The window of [`light_through_a_window`]'s room,

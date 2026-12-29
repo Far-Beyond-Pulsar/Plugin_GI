@@ -219,9 +219,9 @@ fn lamp_shaded(leaf: u32, sample: LightSample) -> bool {
 
 // The way from point `p` of face `face` to lamp `leaf`'s ball: whether the
 // lamp's rays reach it.
-fn lamp_way(leaf: u32, p: vec3<f32>, face: vec3<f32>, footprint: f32, space: u32) -> SceneRay {
+fn lamp_way(leaf: u32, p: vec3<f32>, face: vec3<f32>, space: u32) -> SceneRay {
     let ball = lamp_ball(light_tree_nodes[leaf]);
-    let off = scene_surface_offset(p, footprint);
+    let off = scene_surface_offset(p, 0.0);
     let o = p + face * select(-off, off, dot(face, ball.xyz - p) > 0.0);
     let to = ball.xyz - o;
     return SceneRay(o, max(length(to) - ball.w, 1e-4), normalize(to),
@@ -231,6 +231,6 @@ fn lamp_way(leaf: u32, p: vec3<f32>, face: vec3<f32>, footprint: f32, space: u32
 // The way from `o`, off a surface, to point `point` of what a lamp lit.
 fn lamp_to(o: vec3<f32>, point: vec3<f32>, footprint: f32, space: u32) -> SceneRay {
     let to = point - o;
-    return SceneRay(o, max(length(to) - 2.0 * scene_surface_offset(point, footprint), 1e-4), normalize(to),
+    return SceneRay(o, max(length(to) - 2.0 * scene_surface_offset(point, 0.0), 1e-4), normalize(to),
         scene_cone_in_space(scene_ray_cone(footprint, 0.0, RAY_MASK_ALL), space));
 }

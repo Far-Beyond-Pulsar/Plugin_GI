@@ -860,7 +860,7 @@ fn fold_cell(i: u32, first_row: u32) {
             l += share * scene_unpack_radiance(pending.light) * scene_occlusion_through(shadow_hits[pending.row]);
         }
         indirect += l;
-        if cell.unlit == 0u {
+        if cell.bounced != GI_BOUNCED_WAITS {
             bounced += scene_unpack_radiance(cell.bounced);
             bounced_rays += 1u;
         }
@@ -906,6 +906,10 @@ fn fold_cell(i: u32, first_row: u32) {
     // changed) or with its own change test (those cells still converging:
     // a part whose level moves is not settled).
     var bp = Part(vec3<f32>(e.bounced[0], e.bounced[1], e.bounced[2]), select((counts >> 16u) & 0xffu, 0u, restart), life_test(life.bounced, 1.0), ((counts >> 26u) & 1u) != 0u);
+    // A ray whose hit has no cell counts too (`gi_light`: no screen's ray goes
+    // there, behind and under things, where it is darker, more often than not):
+    // left out of the mean, it counted as bright as the hits the cache holds.
+    // One whose hit's cell has its first light to come is left out until then.
     if bounced_rays > 0u {
         bp = fold(bp, bounced, CACHE_BOUNCED);
         if bp.n == CACHE_BOUNCED && !bp.restart {
