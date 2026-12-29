@@ -282,6 +282,19 @@ fn furnace_reflects_its_radiance(
          {screen_hits}: truth {truth:.4}, samples {sample} ({samples}), filtered {value} \
          ({lit} pixels, mean per-pixel error {error})"
     );
+    // How the cache answered the rays of the last frame (what it has no light
+    // for is lit by the probes).
+    let stats = renderer.frame_stats().latest();
+    for reader in ["probes", "cache", "pixels"] {
+        let states: Vec<String> = helio_pass_gi::HIT_STATES
+            .iter()
+            .filter_map(|state| {
+                let count = stats.get(&format!("gi.hits.{reader}.{state}"))?;
+                (count > 0).then(|| format!("{count} {state}"))
+            })
+            .collect();
+        eprintln!("  hits of {reader}: {}", states.join(", "));
+    }
     assert!(
         (sample / truth - 1.0).abs() < 0.08,
         "the rays' samples: {sample} vs truth {truth}"
