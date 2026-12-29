@@ -512,7 +512,7 @@ fn block_width(x: vec3<f32>) -> f32 {
 
 fn leaving(x: vec3<f32>, n: vec3<f32>, width: f32, dir: vec3<f32>) -> SceneRay {
     let cone = scene_cone_in_space(scene_ray_cone(width, GI_RAY_SPREAD, RAY_MASK_ALL), gather.info.w);
-    return SceneRay(x + n * scene_surface_offset(x, width), GI_RAY_REACH, dir, cone);
+    return SceneRay(x + n * scene_surface_offset(x, 0.0), GI_RAY_REACH, dir, cone);
 }
 
 fn no_ray() -> SceneRay {
@@ -1060,7 +1060,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
         let lamps = lamps_weighed(i, x, n, face_at(q));
         if any(lamps.light > vec3<f32>(0.0)) {
             let footprint = footprint_at(x);
-            let off = scene_surface_offset(x, footprint);
+            let off = scene_surface_offset(x, 0.0);
             lamps_ray = lamp_to(x + n * off, lamps.sample, footprint, gather.info.w);
             light.lamps = scene_pack_radiance(lamps.light);
             light.lamps_dir = scene_pack_unit(lamps.dir);
@@ -1123,7 +1123,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
                 if leaf != LIGHT_TREE_NONE && lamp_near(leaf, p, t * t) {
                     light.lamp = lamp_density(leaf, p, scene_surface_face(surface));
                     want_way = light.lamp > 0.0 && lamp_has_extent(light_tree_nodes[leaf]);
-                    if want_way { way_ray = lamp_way(leaf, p, scene_surface_face(surface), footprint, scene_ray_space(ray)); }
+                    if want_way { way_ray = lamp_way(leaf, p, scene_surface_face(surface), scene_ray_space(ray)); }
                 }
                 want = true;
             }

@@ -281,5 +281,5 @@ const GI_HIT_CLAIMED_FINER: u32 = 8u;
 // surface).
 fn gi_shadow_ray(p: vec3<f32>, side: vec3<f32>, sample: LightSample, width: f32, space: u32) -> SceneRay {
     let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_ALL), space);
-    return light_occlusion_ray(p, side, width, light_sample_dir(sample), light_sample_distance(sample), GI_RAY_REACH, cone);
+    return light_occlusion_ray(p, side, light_sample_dir(sample), light_sample_distance(sample), GI_RAY_REACH, cone);
 }

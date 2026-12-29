@@ -291,7 +291,7 @@ fn reflect_ray(x: vec3<f32>, face: vec3<f32>, lobe: Lobe, along: vec3<f32>, widt
     let cone = scene_cone_in_space(
         scene_ray_cone(width, min(spread + max(lobe.alpha.x, lobe.alpha.y), REFLECT_SPREAD_LIMIT), RAY_MASK_ALL),
         space);
-    return SceneRay(x + face * scene_surface_offset(x, width), GI_RAY_REACH, direction, cone);
+    return SceneRay(x + face * scene_surface_offset(x, 0.0), GI_RAY_REACH, direction, cone);
 }
 
 // Whether `lobe` is wide enough to find a small bright place by chance: wider

@@ -425,7 +425,9 @@ and marked by the readers whose hits make the working set. GI publishes it
   bright as the hits the cache holds: the third and later bounces were 2 to 2.5 times
   the path tracer's in the bar's corners, and 3 to 5 times the right light at the dark
   end of a corridor whose lit end alone is on the screen (now 0.84 to 0.95,
-  `tests/radiance_cache.rs`). A change test (fast
+  `tests/radiance_cache.rs`). A hit whose cell is there and has its first light to
+  come is left out until it has: by the probes, which know as little of a place that
+  new, a room just lit began 7% darker and settled half a second later. A change test (fast
   mean of 4 updates against the history's, of clamped luminance, 4
   standard deviations and 1% apart; the bounced part has its own) restarts a part at its next update. A
   ray that started inside a solid (the cell's point behind a corner's other
