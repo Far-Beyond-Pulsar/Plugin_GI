@@ -28,9 +28,28 @@ pub const PROBES: u32 = LEVEL_PROBES * LEVELS as u32;
 pub const DEFAULT_FINEST_SPACING: f64 = 0.5;
 /// Rays a probe update traces.
 pub const RAYS: u32 = 64;
-/// Probes updated a frame, by level: the two finest every 20 frames or so,
-/// the coarser (the far surroundings, slow to change, their rays the
-/// longest walks) half as often.
+/// Frames a second the budgets of a frame are given for ([`LEVEL_UPDATES`],
+/// the radiance cache's rays): what they give is a rate, so the light settles
+/// in the same time at any faster rate, for the same rays a second.
+pub const BUDGET_RATE: f32 = 60.0;
+
+/// How much of a frame's budget a frame `delta_time` seconds after the last
+/// one has: its share of a [`BUDGET_RATE`]th of a second, never more than the
+/// whole (a slower frame does not get slower still by catching up). A host
+/// that tells no time (0) has the whole.
+pub fn frame_pace(delta_time: f32) -> f32 {
+    let share = delta_time * BUDGET_RATE;
+    if share > 0.0 {
+        share.min(1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Probes whose turn to update comes in a frame of [`BUDGET_RATE`], by level:
+/// the two finest every 20 frames or so, the coarser (the far surroundings, slow to change,
+/// their rays the longest walks) half as often. Of those, the probes no
+/// surface is near sleep through most of their turns (`gi_select`).
 pub const LEVEL_UPDATES: [usize; LEVELS] = [680, 680, 340, 340, 340, 340];
 pub const MAX_UPDATES: u32 = {
     let mut sum = 0;
@@ -210,13 +229,15 @@ pub struct GpuFrame {
     pub ground: [f32; 4],
     /// This frame's ray rotation (a unit quaternion).
     pub rotation: [f32; 4],
-    /// Probes updated this frame, probes reset this frame.
-    pub updated: u32,
+    /// Probes whose turn it is this frame (those awake update), probes
+    /// reset this frame.
+    pub turns: u32,
     pub reset: u32,
     /// 1 where the view's pixels sample the lights the probes' rays meet
     /// (`light_samples::PixelsSampled`): their direct light holds those.
     pub pixels_sampled: u32,
-    pub _pad: u32,
+    /// How much of a frame's budget this frame has ([`frame_pace`]).
+    pub pace: f32,
 }
 
 pub const FRAME_BYTES: u64 = std::mem::size_of::<GpuFrame>() as u64;
