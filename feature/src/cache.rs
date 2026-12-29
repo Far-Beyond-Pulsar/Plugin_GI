@@ -28,7 +28,8 @@
 //! - A cell's parts: direct (its light samples), indirect (what its rays'
 //!   hits send as the rays meet them: emission, the light samples' light
 //!   off the hits, the sky) and bounced (what the hits reflect of the
-//!   cache's own light, the later bounces). The direct and indirect parts
+//!   cache's own light, the later bounces; of the probes' where the cache
+//!   has none for a hit). The direct and indirect parts
 //!   are stationary in a static scene; each is the plain mean of its
 //!   updates since it last restarted (weights that depend on the samples
 //!   bias a mean: a first version, restarting at the bright update that
@@ -258,7 +259,7 @@ pub(crate) const CACHE_LIST: Contract<Buffer> = column("gi_cache_list", 4);
 /// the lamps' side of its indirect.
 pub(crate) const CELL_PENDING: Contract<Buffer> = column("gi_cell_pending", CELL_PENDING_BYTES);
 /// `CachePending`'s bytes (`gi_rays.wgsl`).
-pub(crate) const CELL_PENDING_BYTES: u64 = 40;
+pub(crate) const CELL_PENDING_BYTES: u64 = 36;
 /// Words of `cache_plan`: the frame's own, then those kept across frames
 /// (the drift, `PLAN_DRIFT` on).
 const PLAN_WORDS: u64 = PLAN_FRAME_WORDS + 3;

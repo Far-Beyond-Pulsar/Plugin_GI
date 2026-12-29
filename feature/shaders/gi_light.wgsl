@@ -32,8 +32,8 @@
 // cache's whole irradiance where the cache has light for it, and is lit on
 // the spot where it has none (a light sample of its own and the probes'
 // irradiance there: DDGI's recursion). A cache ray's hit takes the cache's
-// indirect part where it has a cell (the later bounces; none where it has
-// none) and a light sample for its direct light, with one more query a
+// indirect part where it has a cell (the later bounces; what stands in for it
+// where it has none, `gi_hit_cell`) and a light sample for its direct light, with one more query a
 // cache ray for its cell's own direct light. The queries of the
 // frame's light samples (`LightQuery`) are compacted into the light batch.
 //
@@ -284,11 +284,6 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
                 } else {
                     rest = lit.emitted;
                 }
-                // A cache ray's hit the cache has no light for: no bounced
-                // light from it (the probes' irradiance there would carry
-                // light into the cache across what its cells keep apart: a
-                // thin card's lit top into the shade under it).
-                if !probe && !lit.answered { cell.unlit = 1u; }
                 // The sides that take a light sample of their own: every side
                 // of a cache ray's hit (its direct light is its own), a
                 // probe's that the cache has no light for (lit on the spot).

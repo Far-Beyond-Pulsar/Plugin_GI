@@ -733,7 +733,6 @@ fn fold_cell(i: u32) {
     let p0 = radiance_cache_entry_point(e);
     let behind = 4.0 * (scene_surface_offset(p0, 0.0) + radiance_cache_size(e.key.tag & 31u) * 2.65e-5);
     var rays = 0u;
-    var bounced_rays = 0u;
     for (var k = 0u; k < CACHE_RAYS; k++) {
         let r = i * CACHE_RAYS + k;
         let pending = gi_pending[frame_gi.updated * GI_RAYS + r];
@@ -795,10 +794,7 @@ fn fold_cell(i: u32) {
             l += share * scene_unpack_radiance(pending.light) * scene_occlusion_through(shadow_hits[pending.row]);
         }
         indirect += l;
-        if cell.unlit == 0u {
-            bounced += scene_unpack_radiance(cell.bounced);
-            bounced_rays += 1u;
-        }
+        bounced += scene_unpack_radiance(cell.bounced);
         if cell.row != GI_NO_ROW {
             direct += scene_unpack_radiance(cell.light) * scene_occlusion_through(shadow_hits[cell.row]);
         }
@@ -827,7 +823,7 @@ fn fold_cell(i: u32) {
         if shade != GI_NO_ROW { through *= scene_occlusion_through(shadow_hits[shade]); }
         indirect += scene_unpack_radiance(lamps.lamps) * through;
     }
-    bounced *= BSDF_PI / f32(max(bounced_rays, 1u));
+    bounced *= BSDF_PI / f32(rays);
     direct /= f32(rays);
     let fresh = life.lit == 0u;
     let counts = select(life.counts, 0u, fresh);
@@ -841,12 +837,13 @@ fn fold_cell(i: u32) {
     // changed) or with its own change test (those cells still converging:
     // a part whose level moves is not settled).
     var bp = Part(vec3<f32>(e.bounced[0], e.bounced[1], e.bounced[2]), select((counts >> 16u) & 0xffu, 0u, restart), life_test(life.bounced, 1.0), ((counts >> 26u) & 1u) != 0u);
-    if bounced_rays > 0u {
-        bp = fold(bp, bounced, CACHE_BOUNCED);
-        if bp.n == CACHE_BOUNCED && !bp.restart {
-            atomicAdd(&w_drift, i32(round(bounced_drift(bp.test) * CACHE_DRIFT_ONE)));
-            atomicAdd(&w_drifting, 1u);
-        }
+    // Every ray counts, one whose hit the cache has no light for by what stands
+    // in for it (`gi_hit_cell`: the probes' irradiance as far as they hold the
+    // hit, nothing past an occluder).
+    bp = fold(bp, bounced, CACHE_BOUNCED);
+    if bp.n == CACHE_BOUNCED && !bp.restart {
+        atomicAdd(&w_drift, i32(round(bounced_drift(bp.test) * CACHE_DRIFT_ONE)));
+        atomicAdd(&w_drifting, 1u);
     }
     let nb = bp.n;
     let b = bp.v;

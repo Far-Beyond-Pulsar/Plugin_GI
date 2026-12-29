@@ -101,15 +101,13 @@ const GI_SIDE_LOBE: u32 = 4u;
 
 // What a hit sends back along its ray of the cache's light (`gi_hit_light`):
 // `reflected`, what it reflects diffusely of the irradiance on the side its
-// ray met and lets through of its far side's; `emitted`, what it emits; `answered`, the
-// cache lit every side that reflects or lets light through; `waiting`, a
+// ray met and lets through of its far side's; `emitted`, what it emits; `waiting`, a
 // side that does took the probes' while its cell is new (`GiHitCell`);
 // `own`, the sides whose direct light the reader takes from a light sample
 // of its own (`gi_hit_direct`; GI_SIDE_*).
 struct GiHitLight {
     reflected: vec3<f32>,
     emitted: vec3<f32>,
-    answered: bool,
     waiting: bool,
     own: u32,
     // The near side's `GiHitCell::miss`, `finer` and `claimed`.
@@ -166,7 +164,7 @@ fn gi_hit_light(at: vec3<f32>, dir: vec3<f32>, footprint: f32, surface: SceneSur
     let front = gi_hit_cell(at, side, s.normal, space, footprint, mark && !(specular_apart && dark), leaf, filtered && !dark);
     let direct_irrad = select(vec3<f32>(0.0), front.direct, !indirect_only && front.found && !front.fine);
     let direct_own = !indirect_only && (!front.found || front.fine);
-    var lit = GiHitLight(vec3<f32>(0.0), s.emissive, front.found || dark, front.waiting && !dark, 0u, front.miss, front.finer, front.claimed, direct_irrad, direct_own, vec4<f32>(front.indirect, select(0.0, 1.0, front.found)), PI * light_luminance(front.direct), front.samples);
+    var lit = GiHitLight(vec3<f32>(0.0), s.emissive, front.waiting && !dark, 0u, front.miss, front.finer, front.claimed, direct_irrad, direct_own, vec4<f32>(front.indirect, select(0.0, 1.0, front.found)), PI * light_luminance(front.direct), front.samples);
     if !dark {
         let direct = select(vec3<f32>(0.0), front.direct, !indirect_only && !front.fine);
         lit.reflected = refl * (front.indirect + direct);
@@ -181,7 +179,6 @@ fn gi_hit_light(at: vec3<f32>, dir: vec3<f32>, footprint: f32, surface: SceneSur
         if own_light && (!back.found || (!indirect_only && back.fine)) {
             lit.own |= GI_SIDE_FAR;
         }
-        lit.answered = lit.answered && back.found;
         lit.arrives += PI * light_luminance(back.direct);
         lit.samples = min(lit.samples, back.samples);
         lit.waiting = lit.waiting || back.waiting;
