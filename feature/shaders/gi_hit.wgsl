@@ -248,6 +248,10 @@ fn gi_hit_direct_with(surface: SceneSurface, dir: vec3<f32>, sample: LightSample
     let towards = light_sample_dir(sample);
     let radiance = light_sample_radiance(sample);
     let through = surface_transmission(s);
+    // Seen from behind (a point a lamp's ray met, from a surface past it): a
+    // sheet that lets no light through shows its back, which this light, on
+    // its face, does not reach.
+    if dot(face, dir) > 0.0 && all(through <= vec3<f32>(0.0)) { return d; }
     let cosine = dot(s.normal, towards);
     if cosine > 0.0 && (sides & (GI_SIDE_NEAR | GI_SIDE_LOBE)) != 0u {
         let cos_o = max(dot(s.normal, -dir), 0.0);

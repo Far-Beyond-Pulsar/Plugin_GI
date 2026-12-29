@@ -23,7 +23,7 @@ use helio_pass_gi::{GiQuality, GiSettings};
 mod mesh_scene;
 use mesh_scene::{
     adapter, furnace, indirect, read, read_texture, room, room_light, scene_db, spawn_box,
-    wait_for_pipelines,
+    wait_for_pipelines, FRAME,
 };
 
 const SIZE: u32 = 64;
@@ -105,7 +105,7 @@ impl Run {
             })
             .with_feature(direct)
             .with_feature(sky);
-        let renderer =
+        let mut renderer =
             RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
                 .with_graph(helio_mesh_host::presets::with(
                     helio_presets::Preset::Deferred,
@@ -119,6 +119,7 @@ impl Run {
                     SIZE,
                     config.surface_format,
                 );
+        renderer.set_frame_delta_override(Some(FRAME));
         let target = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: None,
