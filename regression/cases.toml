@@ -173,15 +173,16 @@ report_only = true
 [[case]]
 name = "gi_lamp_room"
 guards = """
-A panelled room lit by lamps in glass lanterns, the camera standing still: 16
+A panelled room lit by lamps in glass lanterns, the camera standing still: 48
 frames 40 apart (raw colour, view 250), so that the light's slow drift is in the
-mean. Catches light cut from the glass a centimetre from a lamp and given to what
-is near it: the counter's end glowed. Small (320x180): the glass is thinner than a
-pixel, where most of that came from."""
+mean (over 16, three runs of one version were 0.97 to 1.06 as bright). Catches
+light cut from the glass a centimetre from a lamp and given to what is near it:
+the counter's end glowed. Small (320x180): the glass is thinner than a pixel,
+where most of that came from."""
 exe = "lamp_room"
 package = "gi-examples"
 timeout_s = 600
-env = { HELIO_WINDOW_WIDTH = "320", HELIO_WINDOW_HEIGHT = "180", HELIO_DEBUG_MODE = "250", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "200", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_EVERY = "40" }
+env = { HELIO_WINDOW_WIDTH = "320", HELIO_WINDOW_HEIGHT = "180", HELIO_DEBUG_MODE = "250", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "200", HELIO_CAPTURE_FRAMES = "48", HELIO_CAPTURE_EVERY = "40" }
 
 [[case.metric]]
 type = "image"

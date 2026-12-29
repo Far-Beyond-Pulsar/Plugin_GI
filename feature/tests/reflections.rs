@@ -346,13 +346,21 @@ impl MirrorRoom {
     }
 }
 
+/// Base colour and metallic of a [`mirror_room`]'s other walls and occluder:
+/// dark matte paint, so that bounced light cannot mask a fault in the direct.
+const DARK: ([f32; 3], f32) = ([0.02; 3], 0.0);
+/// The same, reflecting nothing at all: a metal of no colour.
+const BLACK: ([f32; 3], f32) = ([0.0; 3], 1.0);
+
 /// [`MirrorRoom`] with a wall of base colour `albedo`, `roughness` and
-/// `metallic`, the reference's paths meeting at most `surfaces` surfaces;
-/// `None` without an adapter that has ray queries.
+/// `metallic` in a room of `others` ([`DARK`], [`BLACK`]), the reference's
+/// paths meeting at most `surfaces` surfaces; `None` without an adapter that
+/// has ray queries.
 fn mirror_room(
     albedo: [f32; 3],
     roughness: f32,
     metallic: f32,
+    others: ([f32; 3], f32),
     surfaces: u32,
 ) -> Option<MirrorRoom> {
     let adapter = adapter()?;
@@ -370,14 +378,22 @@ fn mirror_room(
     .unwrap();
     let (device, queue) = (Arc::new(device), Arc::new(queue));
     let mut scene = scene_db(&device, &queue);
-    // Dark matte floor/ceiling/side enclosure so indirect bounce cannot mask direct-light bugs.
+    // Floor, ceiling and sides.
     for (centre, half) in [
         (Vec3::new(0.0, -0.25, 1.0), Vec3::new(5.5, 0.25, 4.5)),
         (Vec3::new(0.0, 5.25, 1.0), Vec3::new(5.5, 0.25, 4.5)),
         (Vec3::new(-4.25, 2.5, 1.0), Vec3::new(0.25, 2.75, 4.5)),
         (Vec3::new(4.25, 2.5, 1.0), Vec3::new(0.25, 2.75, 4.5)),
     ] {
-        mesh_scene::spawn_surface_box(&mut scene.world, centre, half, [0.02; 3], 0.0, 0.95, 0.0);
+        mesh_scene::spawn_surface_box(
+            &mut scene.world,
+            centre,
+            half,
+            others.0,
+            0.0,
+            0.95,
+            others.1,
+        );
     }
     // Smooth silver mirror in front of the camera (z = -2.0) and a black-albedo
     // dielectric mirror strip on its upper band (y >= 2.2) to exercise
@@ -416,10 +432,10 @@ fn mirror_room(
         &mut scene.world,
         Vec3::new(-0.35, 1.5, 3.2),
         Vec3::new(0.35, 1.4, 0.25),
-        [0.02, 0.02, 0.02],
+        others.0,
         0.0,
         0.9,
-        0.0,
+        others.1,
     );
     // Small point lamp raised so its sub-pixel mirror specular spike sits between
     // the `lit` box (y=42%..68%) and the `black` box (y=10%..22%) while keeping
@@ -535,7 +551,7 @@ fn mirror_room(
 /// reflects via `bsdf_directional_albedo` without being treated as dark).
 #[test]
 fn mirror_reflects_a_shadowed_small_lamp_matching_reference() {
-    let Some(room) = mirror_room([0.8, 0.8, 0.8], 0.85, 0.0, 6) else {
+    let Some(room) = mirror_room([0.8, 0.8, 0.8], 0.85, 0.0, DARK, 6) else {
         return;
     };
     // Centre band of the silver mirror: the right quarter sees the unoccluded
@@ -572,11 +588,14 @@ fn mirror_reflects_a_shadowed_small_lamp_matching_reference() {
 /// the metal is as bright away from the highlight as in it.) The path tracer
 /// stops at the wall: past it the light is the lamp's own reflection in the
 /// mirror falling on the metal, a caustic no real-time path here carries,
-/// four times the highlight's tail. Within a quarter: the reflection's filter
-/// spreads a highlight that falls 200 times from the centre to the edge.
+/// four times the highlight's tail. The other walls are black for the same
+/// reason: at 2% they bring the metal's edge a fifth more light, which the
+/// frame has and paths of two surfaces have not. Within a quarter: the
+/// reflection's filter spreads a highlight that falls 200 times from the
+/// centre to the edge.
 #[test]
 fn a_rough_metal_seen_in_a_mirror_keeps_its_highlight() {
-    let Some(room) = mirror_room([0.9, 0.7, 0.4], 0.65, 1.0, 2) else {
+    let Some(room) = mirror_room([0.9, 0.7, 0.4], 0.65, 1.0, BLACK, 2) else {
         return;
     };
     let mut failed = Vec::new();
