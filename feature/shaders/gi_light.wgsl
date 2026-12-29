@@ -288,8 +288,7 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
                     // A hit the cache has no light for is lit by the probes,
                     // as far as what its cell holds bears them out at the
                     // cell's own place: they are slow to forget a light that
-                    // went out, and hold the glow a light sample brings too.
-                    // Never by more than they hold: a cell that raised its
+                    // went out. Never by more than they hold: a cell that raised its
                     // hits' light by its own would raise itself.
                     // One whose cell waits for its first light leaves its ray
                     // out: the cell says next time, and the probes know no
