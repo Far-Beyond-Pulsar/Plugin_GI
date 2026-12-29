@@ -459,13 +459,30 @@ pub fn preset() -> helio_presets::PresetGraph {
     helio_mesh_host::presets::with(helio_presets::Preset::Deferred, &features())
 }
 
+/// `HELIO_REFERENCE_DUMP=<prefix>`, before each frame: asks for the real-time
+/// scene colour the frame before `capture` takes its picture (the reference's
+/// view shown), and writes both at the picture ([`dump_reference`]).
+pub fn reference_dump(renderer: &helio::Renderer, capture: &SurfaceCapture) {
+    let Ok(prefix) = std::env::var("HELIO_REFERENCE_DUMP") else {
+        return;
+    };
+    if capture.upcoming() + 1 == capture.at() {
+        if let Some(reference) = renderer.offered(helio_pass_reference::REFERENCE_HANDLE) {
+            reference.request_snapshot();
+        }
+    }
+    if capture.upcoming() == capture.at() {
+        dump_reference(renderer, &prefix);
+    }
+}
+
 /// Writes the reference path tracer's image (`<prefix>_reference.f32`, its
 /// indirect diffuse `_diffuse.f32`) and the real-time snapshot
 /// (`_realtime.f32`, when taken), each `width`, `height` (u32) then RGBA
 /// f32 a pixel (the reference's sum and its count of paths): what
 /// `scripts/r2/reference_compare.py` reads. Waits for the GPU: a host's
 /// measurement, not a frame's work.
-pub fn dump_reference(renderer: &helio::Renderer, prefix: &str) {
+fn dump_reference(renderer: &helio::Renderer, prefix: &str) {
     let Some(image) = renderer
         .offered(helio_pass_reference::REFERENCE_HANDLE)
         .and_then(|reference| reference.image())

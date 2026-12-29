@@ -125,6 +125,11 @@ fn furnace_reflects_its_radiance(
         display.keep_tracing(true);
     }
 
+    // Metal walls give nearly all their light to each other again, so what the
+    // probes and the cache hold of it still climbs long after two pictures in
+    // a row look alike (1.96 after 48 frames, 1.99 after 240, 2.01 after 480,
+    // of 2.13).
+    let settles = if metallic > 0.5 { 240 } else { 48 };
     let start = Instant::now();
     let mut history: Vec<f32> = Vec::new();
     let truth = loop {
@@ -153,7 +158,7 @@ fn furnace_reflects_its_radiance(
             continue;
         }
         history.push(value);
-        if history.len() >= 48 {
+        if history.len() >= settles {
             let last = &history[history.len() - 24..];
             let (lo, hi) = last
                 .iter()
@@ -201,7 +206,7 @@ fn furnace_reflects_its_radiance(
     let traced = renderer
         .view_of(signal.input(0))
         .expect("the traced signal");
-    let (sample, samples) = mean(&read_texture(&device, &queue, traced.texture()), |w| {
+    let (last, samples) = mean(&read_texture(&device, &queue, traced.texture()), |w| {
         w >= 0.0
     });
     // Every path of a closed box of smooth walls goes on at every bounce
@@ -245,6 +250,21 @@ fn furnace_reflects_its_radiance(
         .map(|t| ((t[0] + t[1] + t[2]) / 3.0 / truth - 1.0).abs())
         .sum::<f32>()
         / lit as f32;
+    // One frame's samples are a noisy mean (one light sample stands for each
+    // hit's lamps: 1.93 and 1.96 of a mean of 1.99), so theirs is over frames.
+    const FRAMES: u32 = 24;
+    let mut sample = last / FRAMES as f32;
+    for _ in 1..FRAMES {
+        scene.world.flush_gpu_mirror(&queue);
+        rays.prepare(&scene.world).unwrap();
+        rays.publish(&mut renderer);
+        renderer.render(&camera, &target).unwrap();
+        let traced = renderer
+            .view_of(signal.input(0))
+            .expect("the traced signal");
+        let texels = read_texture(&device, &queue, traced.texture());
+        sample += mean(&texels, |w| w >= 0.0).0 / FRAMES as f32;
+    }
     eprintln!(
         "{quality:?} roughness {roughness} metallic {metallic} bounces {bounces} screen hits \
          {screen_hits}: truth {truth:.4}, samples {sample} ({samples}), filtered {value} \

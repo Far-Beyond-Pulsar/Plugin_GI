@@ -53,11 +53,12 @@ fn until(
     }
 }
 
-/// Every read found with at least the least history and its histories
-/// unchanged over two refresh periods: its cell is settled (its parts hold
+/// Every read found with at least the least history, and its histories once
+/// unchanged over two refresh periods, each in its own time: its cell is settled (its parts hold
 /// the histories their noise asks for, its bounced part's change test sees
 /// the cells it reads no longer move; only refreshes reach it, which keep
-/// them). Renders frames until then, under the wall-clock guard; the frames
+/// them). A change test noise trips in one cell now and then restarts that
+/// one, and says nothing of the others. Renders frames until then, under the wall-clock guard; the frames
 /// it took and the last reads.
 fn settle(h: &mut Harness, what: &str) -> (usize, Vec<CacheRead>) {
     settle_first(h, what, usize::MAX)
@@ -69,22 +70,28 @@ fn settle_first(h: &mut Harness, what: &str, judged: usize) -> (usize, Vec<Cache
     let start = Instant::now();
     let hold = 2 * refresh_period() as usize;
     let mut frames = 0;
-    let mut last: Vec<[u32; 2]> = Vec::new();
-    let mut still = 0;
+    // By read: its last histories, and the frames they have stood.
+    let mut held: Vec<([u32; 2], usize)> = Vec::new();
+    let mut settles: Vec<bool> = Vec::new();
     loop {
         let stats = h.frame_stats();
         frames += 1;
         let mut reads = h.cache_reads();
         reads.truncate(judged);
-        let histories: Vec<[u32; 2]> = reads.iter().map(|r| r.history).collect();
-        still = if histories == last { still + 1 } else { 0 };
-        last = histories;
+        held.resize(reads.len(), ([0; 2], 0));
+        settles.resize(reads.len(), false);
         let cells = stats.get("radiance_cache.cells").unwrap_or(0);
         let settled = stats.get("radiance_cache.settled").unwrap_or(0);
-        let found = reads.iter().all(|r| {
-            r.level.is_some() && r.history[0] >= HISTORY_MIN && r.history[1] >= HISTORY_MIN
-        });
-        if found && still >= hold {
+        for ((r, held), settles) in reads.iter().zip(&mut held).zip(&mut settles) {
+            let found =
+                r.level.is_some() && r.history[0] >= HISTORY_MIN && r.history[1] >= HISTORY_MIN;
+            *held = match r.history == held.0 {
+                true => (held.0, held.1 + 1),
+                false => (r.history, 0),
+            };
+            *settles |= found && held.1 >= hold;
+        }
+        if settles.iter().all(|settles| *settles) {
             println!("{what} after {frames} frames: {settled} of {cells} cells settled");
             return (frames, reads);
         }

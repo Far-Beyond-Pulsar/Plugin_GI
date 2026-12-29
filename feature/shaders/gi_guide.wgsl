@@ -73,10 +73,12 @@ const GUIDE_BRIGHT: f32 = 4.0;
 // from there: the cosine's rays serve that without noise.
 const GUIDE_LEAST: f32 = 0.002;
 const GUIDE_EVEN: f32 = 2.0;
-// The reach a new place is given, over its distance: a ray in a thousand's
-// share of the hemisphere (pi / 1000 = pi r^2). Its finds then narrow or
-// widen it.
+// The reach of a ray in a thousand's share of the hemisphere (pi / 1000 = pi
+// r^2), over its distance: what is narrower finds nothing by chance.
 const GUIDE_REACH: f32 = 0.0316;
+// How far the sky is, as a place (all of it one distance, or two finds in one
+// window would be two places): far over any cell's width.
+const GUIDE_SKY: f32 = 1e4;
 // The least reach, over its distance, and the most.
 const GUIDE_REACH_LEAST: f32 = 0.002;
 const GUIDE_REACH_MOST: f32 = 0.7;
@@ -111,7 +113,7 @@ struct GuidePlace {
     x: f32,
     y: f32,
     z: f32,
-    // The mean of its finds' squared distances from its middle.
+    // The mean of its finds' rays' squared distances from its middle.
     spread: f32,
     // The share of the cell's light it brings (0: no place).
     share: f32,

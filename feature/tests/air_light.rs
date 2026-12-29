@@ -130,9 +130,9 @@ fn the_air_under_a_cave_s_floor_is_as_dark_as_the_cave() {
     let words = helio_gi_api::PROBE_WORDS as usize;
     let mut probes = vec![0u32; helio_gi_api::PROBES as usize * words];
     // Half floats: the first harmonic of a radiance of 1 from every side
-    // (1 / 0.282095), and a distance of 1000 m.
+    // (1 / 0.282095), and hits a tenth of a spacing away (10, and its square).
     const ONE: u32 = 0x4317;
-    const FAR: u32 = 0x63D0;
+    const NEAR_HITS: u32 = 0x4900 | 0x5640 << 16;
     for (index, probe) in probes.chunks_exact_mut(words).enumerate() {
         let height = clipmap.position(index as u32).y;
         let outside = height > ROOF + 0.5;
@@ -143,10 +143,10 @@ fn the_air_under_a_cave_s_floor_is_as_dark_as_the_cave() {
             (probe[0], probe[1]) = (ONE | ONE << 16, ONE);
         }
         // Active, and updated once. The probes over the roof see none of the
-        // cave (their rays end at once).
+        // cave (their rays end at once), the cave's meet nothing near.
         probe[6] = 1 | 1 << 8;
-        if !outside {
-            probe[8..].fill(FAR | FAR << 16);
+        if outside {
+            probe[8..].fill(NEAR_HITS);
         }
     }
     use wgpu::util::DeviceExt;

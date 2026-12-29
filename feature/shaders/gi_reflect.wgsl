@@ -154,6 +154,8 @@ struct ReflectPath {
 @group(0) @binding(30) var previous_normal: texture_2d<f32>;
 @group(0) @binding(31) var<uniform> history_reprojection: HistoryReprojection;
 @group(0) @binding(32) var<storage, read_write> ray_origins: array<u32>;
+// The hits of the rays being written: none yet, a row with its ray.
+@group(0) @binding(52) var<storage, read_write> ray_hits: array<SceneHit>;
 @group(0) @binding(33) var<storage, read_write> light_header: array<atomic<u32>, 4>;
 @group(0) @binding(34) var<storage, read_write> light_queries: array<LightQuery>;
 @group(0) @binding(35) var<storage, read> light_samples: array<LightSample>;
@@ -379,6 +381,7 @@ fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
         let row = w_base + slot;
         rays[row] = ray;
         ray_origins[row] = SCENE_ORIGIN_SURFACE;
+        ray_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
         atomicStore(&rows_out[1u + row], i);
     }
     paths[i] = ReflectPath(vec3<f32>(0.0), -1.0, vec3<f32>(counts), scene_pack_unit(ray.dir));
@@ -579,7 +582,7 @@ fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegm
         out.own_origin = scene_hit_origin(hit);
         out.own_space = space;
         out.own_surface = surfaces[i];
-        out.own_query = light_query_point(point, footprint, s.normal, both, u, seed, space);
+        out.own_query = light_query_known(light_query_point(point, footprint, s.normal, both, u, seed, space), lit.arrives, lit.samples);
     }
     if share > 0.0 {
         out.throughput = lobe * share;
@@ -716,6 +719,7 @@ fn reflect_bounce(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_i
             // It leaves the hit: a pixel's word would have the voxels pass
             // solid cells within a drawn surface's error of its origin.
             ray_origins[row] = scene_hit_origin(hits[i]);
+            ray_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
             atomicStore(&rows_out[1u + row], texel);
         }
         want = step.own != 0u;
@@ -817,14 +821,14 @@ fn reflect_limited(i: u32, p: vec2<i32>, r: Receiver, lobe: Lobe, dir: vec3<f32>
     return keeps * brings + given;
 }
 
-// Where texel `row`'s own ray ended, and how far that is (the sky: far off).
-fn guide_met(row: u32) -> vec4<f32> {
+// What texel `row`'s own ray met, and the light it brought the pixel.
+fn guide_met(row: u32) -> GuideMet {
     let traced = reflect_frame.size.zw;
     let path = paths[row];
     let p = vec2<i32>(denoise_traced_pixel(vec2<u32>(row % traced.x, row / traced.x), reflect_frame.info.y, reflect_frame.info.x, reflect_frame.size.xy));
     let r = receiver(p);
-    if path.distance <= 0.0 || !r.valid { return vec4<f32>(0.0); }
-    return vec4<f32>(r.x + scene_unpack_unit(path.direction) * path.distance, path.distance);
+    let went = r.valid && path.distance > 0.0;
+    return GuideMet(r.x, scene_unpack_unit(path.direction), select(0.0, min(path.distance, GUIDE_SKY), went), light_luminance(path.radiance));
 }
 
 @compute @workgroup_size(64)
