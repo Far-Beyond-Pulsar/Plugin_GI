@@ -23,6 +23,7 @@ use helio_pass_gi::{GiQuality, GiSettings};
 mod mesh_scene;
 use mesh_scene::{
     adapter, furnace, indirect, read, read_texture, room, room_light, scene_db, spawn_box,
+    wait_for_pipelines,
 };
 
 const SIZE: u32 = 64;
@@ -157,6 +158,7 @@ impl Run {
     }
 
     fn frame(&mut self) {
+        wait_for_pipelines(GUARD);
         if let Some(motion) = self.motion {
             self.camera = motion(self.frames);
         }
@@ -258,6 +260,17 @@ impl Run {
                 return value;
             }
         }
+    }
+
+    /// Renders until some ray brings light, and gives the traced texels. (A
+    /// sky's texel has a hit distance too, the farthest: it says nothing of
+    /// whether the scene is drawn.)
+    fn until_lit(&mut self) -> usize {
+        self.until("light in the signal", |run| {
+            let [s0, _] = run.signal()?;
+            let lit = s0.chunks(4).any(|t| t[0] > 0.0);
+            lit.then_some(s0.len() / 4)
+        })
     }
 
     /// Renders until the mean luminance of the indirect diffuse moves by
@@ -997,10 +1010,7 @@ fn light_through_a_window(street: bool) {
     }) else {
         return;
     };
-    let texels = run.until("a signal", |run| {
-        let [s0, _] = run.signal()?;
-        s0.iter().any(|v| *v > 0.0).then_some(s0.len() / 4)
-    });
+    let texels = run.until_lit();
     let width = (texels as f64).sqrt() as usize;
     // (The camera's right is the scene's -x, its down +z.)
     let across = |x: usize| (1.0 - (x as f32 + 0.5) / width as f32 * 2.0) * 1.4 * (0.8f32).tan();
@@ -1071,10 +1081,7 @@ fn a_sun_kept_out_by_the_roof_brings_a_room_no_noise() {
                 world.insert(entity, sun);
             }
         })?;
-        run.until("a signal", |run| {
-            let [s0, _] = run.signal()?;
-            s0.iter().any(|v| *v > 0.0).then_some(())
-        });
+        run.until_lit();
         for _ in 0..96 {
             run.frame();
         }
