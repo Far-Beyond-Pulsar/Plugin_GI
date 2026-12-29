@@ -1000,14 +1000,14 @@ fn the_resolve_reads_the_probes_at_pixels() {
             texture_binding_view_dimension: None,
         })
     };
-    let (normal, depth) = (
-        texture(wgpu::TextureFormat::Rgba16Float, "normal"),
+    use helio_frame_api::gbuffer::{NORMAL_FORMAT, ORM_FORMAT};
+    // The ORM stays zero: no surface flags, so no backs.
+    let [normal_view, depth_view, orm_view] = [
+        texture(NORMAL_FORMAT, "normal"),
         texture(wgpu::TextureFormat::Depth32Float, "depth"),
-    );
-    let (normal_view, depth_view) = (
-        normal.create_view(&Default::default()),
-        depth.create_view(&Default::default()),
-    );
+        texture(ORM_FORMAT, "orm"),
+    ]
+    .map(|t| t.create_view(&Default::default()));
     let view = glam::camera::rh::view::look_to_mat4(
         Vec3::ZERO,
         Vec3::new(0.2, -0.3, -1.0).normalize(),
@@ -1043,10 +1043,8 @@ fn the_resolve_reads_the_probes_at_pixels() {
             depth_slice: None,
             ops: wgpu::Operations {
                 load: wgpu::LoadOp::Clear(wgpu::Color {
-                    r: 0.0,
-                    g: 1.0,
-                    b: 0.0,
-                    a: 0.0,
+                    r: f64::from(helio_frame_api::rays::stream::pack_unit([0.0, 1.0, 0.0])),
+                    ..Default::default()
                 }),
                 store: wgpu::StoreOp::Store,
             },
@@ -1070,8 +1068,7 @@ fn the_resolve_reads_the_probes_at_pixels() {
         &gpu.queue,
         &mut cmds,
         [&frame_buffer, &probes, &camera],
-        &normal_view,
-        &depth_view,
+        [&normal_view, &depth_view, &orm_view],
         size,
     );
     drop(cmds);

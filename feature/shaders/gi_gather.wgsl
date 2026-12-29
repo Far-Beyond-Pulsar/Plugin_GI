@@ -194,7 +194,7 @@ const NEAR_SLICES: u32 = 4u;
 @group(0) @binding(0) var<uniform> gather: GatherFrame;
 @group(0) @binding(1) var<storage, read> cameras: array<Camera>;
 @group(0) @binding(2) var gbuf_depth: texture_depth_2d;
-@group(0) @binding(3) var gbuf_normal: texture_2d<f32>;
+@group(0) @binding(3) var gbuf_normal: texture_2d<u32>;
 @group(0) @binding(4) var surface_tags: texture_2d<f32>;
 @group(0) @binding(5) var gbuf_orm: texture_2d<f32>;
 // The near field (`gather_near`): x V (what the signal is divided by at its
@@ -647,7 +647,7 @@ struct TexelRay {
 fn texel_ray(i: u32, p: vec2<i32>, frame: u32) -> TexelRay {
     let at = position_at(p);
     if at.w == 0.0 || remapped(p) { return TexelRay(no_ray(), 0u, vec3<f32>(0.0), vec3<f32>(0.0)); }
-    let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0).xyz);
+    let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0));
     let u = texel_sample(i, frame, 0u);
     let own = texel_guide(i, at.xyz, n);
     var g = guide_at(own.at, own.cell, at.xyz, n);
@@ -1054,7 +1054,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
     if i < traced.x * traced.y && lamps_any() && drawn(rays_in[i]) {
         let q = vec2<i32>(traced_pixel(vec2<u32>(i % traced.x, i / traced.x)));
         let x = position_at(q).xyz;
-        let n = helio_gbuffer_normal(textureLoad(gbuf_normal, q, 0).xyz);
+        let n = helio_gbuffer_normal(textureLoad(gbuf_normal, q, 0));
         let lamps = lamps_weighed(i, x, n, face_at(q));
         if any(lamps.light > vec3<f32>(0.0)) {
             let footprint = footprint_at(x);
@@ -1329,7 +1329,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let footprint = footprint_at(at.xyz);
-    let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0).xyz);
+    let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0));
     let ray = rays_in[i];
     if gather_answer.x == 0u || gather_answer.y == 0u || !drawn(ray) {
         // No light sampled this frame: the probes' irradiance at the traced
