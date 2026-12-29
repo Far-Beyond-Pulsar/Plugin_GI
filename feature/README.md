@@ -113,7 +113,8 @@ phase, and holds the whole update:
      probe ray, the work follows those hits;
    - a cache ray: its hit's emission into `gi_pending`, and apart
      (`gi_cell_pending`) what it reflects of the cache's indirect light there
-     or of what stands in for it (the bounced part's update),
+     or how much of its cell's own where the cache has none (the bounced
+     part's update),
      and a light query at the hit (`LightQuery`: its place, the ray's
      footprint there, its normal, lit from both sides when it lets light
      through, its space) and one at its cell's point.
@@ -384,8 +385,8 @@ and marked by the readers whose hits make the working set. GI publishes it
   `sqrt(2 pi / 128)`.
 - **Their light** (`GiLightPass`, `GiShadowPass`): a hit's emission (the
   sky's radiance table on a miss) and light sample and shadow ray; apart,
-  what the hit reflects of the cache's own light, or of what stands in for it
-  (below); the cell's own light sample and shadow ray a ray; and, a
+  what the hit reflects of the cache's own light, or of the cell's own where the
+  cache has none for it (below); the cell's own light sample and shadow ray a ray; and, a
   cell, what the lamps' rays bring it of what lamps light close by, with one
   shadow ray, the cell's own rays' hits there counting by what is left
   ("What a lamp lights close by"). By its own rays alone one cell in some took
@@ -401,13 +402,15 @@ and marked by the readers whose hits make the working set. GI publishes it
   cache's light: the later bounces) follows the cells it reads: 16
   updates, so bounces settle in a few dozen updates. A hit the cache has no
   light for (no screen's ray goes there: behind and under things, where it is
-  darker, more often than not) reflects the probes' irradiance as far as they hold
-  the hit, and nothing past an occluder that parts it from the cell there, so a thin
-  card's lit top does not light the shade under it. In Bistro's bar 4 of 10 hits
+  darker, more often than not) reflects the cell's own indirect light, as many
+  times as bright as the probes hold the hit beside the cell's place, 4 at most:
+  from the probes the shape, from the cell the level. In Bistro's bar 4 of 10 hits
   are such. Left out of the mean, they counted as bright as the hits the cache
   holds: the third and later bounces were 2 to 2.5 times the path tracer's in the
-  bar's corners, and 3 to 4 times the right light at the dark end of a corridor whose
-  lit end alone is on the screen (now 0.92 to 0.96, `tests/radiance_cache.rs`). A change test (fast
+  bar's corners, and 3 to 5 times the right light at the dark end of a corridor whose
+  lit end alone is on the screen (now 0.75 to 1.05, `tests/radiance_cache.rs`). By
+  the probes' own level a room kept a lamp's light for over 240 frames after it went
+  out (now 56), because a probe takes in 3% of an update every 21 frames. A change test (fast
   mean of 4 updates against the history's, of clamped luminance, 4
   standard deviations and 1% apart; the bounced part has its own) restarts a part at its next update. A
   ray that started inside a solid (the cell's point behind a corner's other
@@ -785,6 +788,6 @@ nothing read back; bind groups are kept while their inputs stay. Memory: 6 x 24^
 cache's slots and queue, entries, lives and lists (about 162 bytes a slot,
 40.5 MiB at 2^18); GI's stream's rows (84 bytes a ray, 17.4 MB), the light
 batch's (64 bytes a query, 15.3 MB), the shadow stream's (48 bytes a row,
-13.5 MB) and the pending light (16 bytes a ray, and 36 more a cache ray,
-4.5 MB). Measured: `docs/architecture/rendering.md` (Helio), section 5,
+13.5 MB) and the pending light (16 bytes a ray, and 40 more a cache ray,
+4.6 MB). Measured: `docs/architecture/rendering.md` (Helio), section 5,
 "The radiance cache".

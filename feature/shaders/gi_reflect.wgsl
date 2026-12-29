@@ -574,7 +574,7 @@ fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegm
     // The rest of the way: the hit lit here.
     let own = 1.0 - seen.a;
     let lit = gi_hit_light(at, ray.dir, footprint, surfaces[i], space, false, true, true, true, true);
-    out.light = lit.reflected + lit.emitted;
+    out.light = lit.reflected + lit.unlit * lit.probed + lit.emitted;
     let face = scene_surface_face(surfaces[i]);
     let v = -ray.dir;
     let s = bsdf_facing(scene_surface_unpack(surfaces[i]), face, v);

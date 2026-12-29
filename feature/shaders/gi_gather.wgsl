@@ -941,7 +941,7 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
             atomicAdd(&w_states[lit.miss], 1u);
             if lit.finer { atomicAdd(&w_states[GI_HIT_FINER], 1u); }
             if lit.claimed { atomicAdd(&w_states[select(GI_HIT_CLAIMED, GI_HIT_CLAIMED_FINER, lit.finer)], 1u); }
-            light.rest = scene_pack_radiance(lit.reflected);
+            light.rest = scene_pack_radiance(lit.reflected + lit.unlit * lit.probed);
             if any(lit.emitted > vec3<f32>(0.0)) {
                 emit_packed = scene_pack_radiance(lit.emitted);
                 pdf_query = light_pdf_query_of(

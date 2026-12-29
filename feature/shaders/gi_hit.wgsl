@@ -58,6 +58,8 @@ struct GiHitCell {
     claimed: bool,
     // The updates `direct` is the mean of (0: not known).
     samples: u32,
+    // `indirect` is the probes', not a cell's.
+    probes: bool,
 }
 
 // The probes' irradiance / pi at eye-relative hit `at` with normal `n`, as far
@@ -80,15 +82,15 @@ fn gi_hit_cell(at: vec3<f32>, side: vec3<f32>, n: vec3<f32>, space: u32, footpri
     if filtered { c = radiance_cache_filtered(p, side, space, leaf, c); }
     let finer = radiance_cache_present() && c.level < radiance_cache_read_level(p, footprint, leaf);
     let fine = c.found && radiance_cache_footprint_level(footprint) < i32(c.level);
-    if c.found { return GiHitCell(c.direct / PI, c.indirect / PI, true, false, RADIANCE_CACHE_MISS_NONE, finer, fine, false, c.history.x); }
-    if c.miss == RADIANCE_CACHE_MISS_UNEXPLORED { return GiHitCell(vec3<f32>(0.0), c.indirect / PI, false, false, c.miss, finer, false, false, 0u); }
-    if radiance_cache_miss_stays(c.miss) { return GiHitCell(vec3<f32>(0.0), vec3<f32>(0.0), false, false, c.miss, finer, false, false, 0u); }
+    if c.found { return GiHitCell(c.direct / PI, c.indirect / PI, true, false, RADIANCE_CACHE_MISS_NONE, finer, fine, false, c.history.x, false); }
+    if c.miss == RADIANCE_CACHE_MISS_UNEXPLORED { return GiHitCell(vec3<f32>(0.0), c.indirect / PI, false, false, c.miss, finer, false, false, 0u, false); }
+    if radiance_cache_miss_stays(c.miss) { return GiHitCell(vec3<f32>(0.0), vec3<f32>(0.0), false, false, c.miss, finer, false, false, 0u, false); }
     // Waiting: the cell the read went to is in the cache (this mark's claim,
     // or an earlier one) and has no value yet. A key the hash turned away
     // (both buckets full, the new cells' queue full: ABSENT) waits on
     // nothing.
     let waiting = c.miss == RADIANCE_CACHE_MISS_NEW;
-    return GiHitCell(vec3<f32>(0.0), gi_hit_probes(at, n), false, waiting, c.miss, finer, false, c.claimed, 0u);
+    return GiHitCell(vec3<f32>(0.0), gi_hit_probes(at, n), false, waiting, c.miss, finer, false, c.claimed, 0u, true);
 }
 
 // The sides of a hit (`GiHitLight::own`, `gi_hit_direct`): the one its ray
@@ -101,12 +103,16 @@ const GI_SIDE_LOBE: u32 = 4u;
 
 // What a hit sends back along its ray of the cache's light (`gi_hit_light`):
 // `reflected`, what it reflects diffusely of the irradiance on the side its
-// ray met and lets through of its far side's; `emitted`, what it emits; `waiting`, a
+// ray met and lets through of its far side's; `probed`, the probes' irradiance / pi
+// where it stands in for the near side's, and `unlit`, how much it reflects of
+// that (`reflected` holds none of it); `emitted`, what it emits; `waiting`, a
 // side that does took the probes' while its cell is new (`GiHitCell`);
 // `own`, the sides whose direct light the reader takes from a light sample
 // of its own (`gi_hit_direct`; GI_SIDE_*).
 struct GiHitLight {
     reflected: vec3<f32>,
+    probed: vec3<f32>,
+    unlit: vec3<f32>,
     emitted: vec3<f32>,
     waiting: bool,
     own: u32,
@@ -164,10 +170,15 @@ fn gi_hit_light(at: vec3<f32>, dir: vec3<f32>, footprint: f32, surface: SceneSur
     let front = gi_hit_cell(at, side, s.normal, space, footprint, mark && !(specular_apart && dark), leaf, filtered && !dark);
     let direct_irrad = select(vec3<f32>(0.0), front.direct, !indirect_only && front.found && !front.fine);
     let direct_own = !indirect_only && (!front.found || front.fine);
-    var lit = GiHitLight(vec3<f32>(0.0), s.emissive, front.waiting && !dark, 0u, front.miss, front.finer, front.claimed, direct_irrad, direct_own, vec4<f32>(front.indirect, select(0.0, 1.0, front.found)), PI * light_luminance(front.direct), front.samples);
+    var lit = GiHitLight(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), s.emissive, front.waiting && !dark, 0u, front.miss, front.finer, front.claimed, direct_irrad, direct_own, vec4<f32>(front.indirect, select(0.0, 1.0, front.found)), PI * light_luminance(front.direct), front.samples);
     if !dark {
         let direct = select(vec3<f32>(0.0), front.direct, !indirect_only && !front.fine);
-        lit.reflected = refl * (front.indirect + direct);
+        if front.probes {
+            lit.probed = front.indirect;
+            lit.unlit = refl;
+        } else {
+            lit.reflected = refl * (front.indirect + direct);
+        }
         if own_light && (!front.found || (!indirect_only && front.fine)) { lit.own |= GI_SIDE_NEAR; }
     }
     if leaf {
