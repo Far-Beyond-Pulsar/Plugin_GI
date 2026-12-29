@@ -63,8 +63,9 @@ pub struct GatherConfig {
 }
 
 impl GatherConfig {
-    /// The denoiser's signal the gather writes. Indirect light has no edges
-    /// of its own, so the filter's work may accumulate in its history.
+    /// The denoiser's signal the gather writes. Few rays find what lights a
+    /// place, so the filter's work accumulates in its history; the light's own
+    /// edges stop it there.
     pub fn signal(&self) -> Signal {
         Signal::irradiance("gi_pixels", self.block)
             .with_confidence()

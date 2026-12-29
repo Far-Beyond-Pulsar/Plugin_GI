@@ -209,7 +209,10 @@ fn gi_hit_light(at: vec3<f32>, dir: vec3<f32>, footprint: f32, surface: SceneSur
 // is as good as the other). A lamp lights what holds it from straight on: a
 // metal shade or a varnished panel throws that light back at the lamp, and
 // sent out evenly it was a third of the first bounce of a room lit so, in
-// every corner the lamps do not reach.
+// every corner the lamps do not reach. Nor is the lobe widened (a path
+// regularized): its light then reaches places it never does, 6% more of a bar's
+// first bounce. What a smooth one shows one ray in thousands (a caustic) is for
+// the limit on a ray's light (`guide_keeps`), as all else that rare.
 struct GiHitDirect {
     light: vec3<f32>,
     side: vec3<f32>,
@@ -217,16 +220,8 @@ struct GiHitDirect {
 }
 
 fn gi_hit_direct(surface: SceneSurface, dir: vec3<f32>, sample: LightSample, sides: u32) -> GiHitDirect {
-    return gi_hit_direct_with(surface, dir, sample, sides, 0.0, GI_PATH_ROUGHNESS);
+    return gi_hit_direct_with(surface, dir, sample, sides, 0.0, 0.0);
 }
-
-// The least roughness of a hit's lobe at the end of a diffuse ray. What a
-// smoother one shows of a lamp (a caustic) one ray in thousands finds, as many
-// times too bright: a path regularized (Kaplanyan and Dachsbacher, "Path Space
-// Regularization", 2013) keeps its light and gives it to the rays about it.
-// Cycles does by "Filter Glossy": alpha no less than sqrt(1 - pdf) / 2 after a
-// ray of density pdf, 0.44 for the cosine's in the mean (2 / 3 pi).
-const GI_PATH_ROUGHNESS: f32 = 0.666;
 
 // `gi_hit_direct` for a reader that traces `traced_spec_share` of the hit's
 // specular light with a ray of its own: the sample gives the rest, by a lobe no
