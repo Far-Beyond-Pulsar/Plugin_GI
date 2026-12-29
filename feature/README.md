@@ -608,13 +608,26 @@ wall in the sun beside a dark room raises its own limit in a few frames and
 keeps its light, and one in the shade has a low one.
 
 The light taken is owed to the cell's texels. An account holds it and gives it
-back the next frame, to each texel by what it gets (`guide_given`), as much
-again at most and the rest evenly; what they had is what leaves the account. So
-it is all there, once, and what lies in a screen's shade stays dark. (A running
-mean of what was taken gives a new cell's first finds back three times over: a
-room too bright for a second after each move.) What a texel gets counts what it
-is given back: by what it kept alone, a texel often cut would lower its own
-limit until little but the cut light was left.
+back the next frame, to each texel by what its own rays kept over its last 32
+frames (`guide_given`, `GatherKept::kept`); what they had is what leaves the
+account. So it is all there, once, and what lies in the shade stays dark. (A
+running mean of what was taken gives a new cell's first finds back three times
+over: a room too bright for a second after each move.)
+
+What a texel's limit goes by counts what it is given back: by what it kept alone,
+a texel often cut would lower its own limit until little but the cut light was
+left. What it is given back by leaves that out, or a texel in the shade that once
+had some of a find goes on having it. In Bistro's bar, lit by sunlit spots across
+the street that one ray in 15,000 finds, that loop and the light given to all
+alike put 0.009 of first-bounce light on the wall under a table that has 0.0004,
+and twice its light on the shaded side of a pillar (0.049 for 0.021; now 0.000 and
+0.028, 1920x1080 after 600 frames, RTX 4090).
+
+Where the rays of a cell keep less than an eighth of what is taken
+(`guide_tells`), which of them kept it is chance, and it goes to all alike: a dark
+room that a few specks of sun light and nothing else. Nothing in the cell says
+which of its texels see the specks, so some of their light is in the shade there
+(a quarter of the open floor's in a test whose floor is a few cells wide).
 
 What a ray met nearer than the cell is wide lights only a part of the cell, so the
 cell owes only that part of what is taken (`guide_owed`: how far it is over the
@@ -640,7 +653,7 @@ one ray of twenty:
   the ground: 0.8 of its light for a second after each stop, and 1.1 to 1.3 of
   theirs.
 - *By a mean.* Given back by what each ray had kept, the light was as uneven as
-  the rays.
+  the rays: it goes by the mean of a texel's last 32 frames.
 
 A cell of few rays would take one find for its light. So its board owes what is
 taken from it with it: all, less as the cell has had more finds

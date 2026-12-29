@@ -848,7 +848,8 @@ fn reflect_limited(i: u32, p: vec2<i32>, sent: u32, far: f32, brings: vec3<f32>)
     let gets = max(mean.even, 0.0);
     let y = light_luminance(brings);
     let keeps = guide_keeps(guide_most(part, gets), y);
-    guide_tell(cell, counter, at, (sent >> 14u) & 0xfu, part, guide_learned(sent_by), y, brings * (guide_owed(at, far) * (1.0 - keeps)), 1.0, true, gets, i, vec2<f32>(choice(i, 2u), choice(i, 3u)), reflect_frame.info.y);
+    guide_tell(cell, counter, at, (sent >> 14u) & 0xfu, part, guide_learned(sent_by), y, brings * (guide_owed(at, far) * (1.0 - keeps)), 1.0, true, i, vec2<f32>(choice(i, 2u), choice(i, 3u)), reflect_frame.info.y);
+    guide_tell_kept(counter, gets, choice(i, 4u));
     return keeps * brings + guide_given(mean, gets);
 }
 
