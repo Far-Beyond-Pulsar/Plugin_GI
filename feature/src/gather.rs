@@ -2033,7 +2033,7 @@ mod tests {
     /// allows, the cache's light as it was. Runs the gather's own functions on the GPU.
     #[test]
     fn a_kept_ray_is_the_ray_it_was_at_any_distance() {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let Ok(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         else {

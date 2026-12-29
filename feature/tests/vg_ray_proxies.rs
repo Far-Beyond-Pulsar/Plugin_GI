@@ -403,7 +403,7 @@ impl Harness {
     /// A device with ray queries, `build`'s scene and its renderer; `rays`
     /// gets the scene's VG runtime when `vg`.
     fn new(vg: bool, build: impl FnOnce(&mut World, &VgRuntime)) -> Option<Self> {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
