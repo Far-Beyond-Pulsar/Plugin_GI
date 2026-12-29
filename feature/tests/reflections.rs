@@ -19,15 +19,10 @@ use helio_pass_gi::{GiSettings, ReflectionQuality};
 use helio_pass_reference::ReferenceSettings;
 
 mod mesh_scene;
-use mesh_scene::{adapter, furnace_of, read_texture, scene_db, wait_for_pipelines};
+use mesh_scene::{adapter, furnace_of, read_texture, scene_db, wait_for_pipelines, FRAME};
 
 const SIZE: u32 = 128;
 const GUARD: Duration = Duration::from_secs(240);
-/// The time a frame stands for, whatever it takes here. The probes' and the
-/// cache's budgets are rates (`helio_gi_api::frame_pace`): by a fast card's own
-/// clock the frames these tests count hold a small part of the light's updates,
-/// and a fault that builds up over seconds is not there yet.
-const FRAME: f32 = 1.0 / helio_gi_api::BUDGET_RATE;
 /// A furnace (a closed box of albedo 1/2 glowing with radiance 1): with the
 /// frame's dielectric specular (`F0 = 0.04`), equilibrium radiance is slightly
 /// above `1 / (1 - 1/2) = 2` (checked directly against `helio-pass-reference`).

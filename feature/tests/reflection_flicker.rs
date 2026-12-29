@@ -20,7 +20,7 @@ use helio_pass_gi::GiSettings;
 
 mod mesh_scene;
 use mesh_scene::{
-    adapter, indirect, read, read_texture, scene_db, spawn_surface_box, wait_for_pipelines,
+    adapter, indirect, read, read_texture, scene_db, spawn_surface_box, wait_for_pipelines, FRAME,
 };
 
 const SIZE: u32 = 128;
@@ -137,7 +137,7 @@ impl Room {
         if temporal {
             config = config.with_tsr_quality(helio::TsrQuality::Native);
         }
-        let renderer =
+        let mut renderer =
             RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
                 .with_graph(helio_mesh_host::presets::with(
                     helio_presets::Preset::Deferred,
@@ -151,6 +151,7 @@ impl Room {
                     SIZE,
                     config.surface_format,
                 );
+        renderer.set_frame_delta_override(Some(FRAME));
         let target = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: None,

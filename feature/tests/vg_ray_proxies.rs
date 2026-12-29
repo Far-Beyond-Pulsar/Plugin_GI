@@ -25,6 +25,9 @@ use helio_pass_gi::{Clipmap, LEVEL_PROBES, PROBE_WORDS};
 use helio_vg_stream::{content_words, VgRuntime, VgeoBytes, VgeoSource};
 use pulsar_scenedb::{Entity, World};
 
+mod mesh_scene;
+use mesh_scene::{half, read, FRAME};
+
 fn scene_db(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) -> pulsar_scenedb::SceneDb {
     let mut scene_db = pulsar_scenedb::SceneDb::new();
     let ctx = pulsar_scenedb::gpu::EngineGpuContext::new(device.clone(), queue.clone());
@@ -326,39 +329,8 @@ fn room(world: &mut World, light: bool) {
     );
 }
 
-fn read(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> Vec<u32> {
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: buffer.size(),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, buffer.size());
-    queue.submit([encoder.finish()]);
-    staging
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    bytemuck::cast_slice(&staging.slice(..).get_mapped_range().unwrap()).to_vec()
-}
-
 const EYE: Vec3 = Vec3::new(0.3, 2.1, 2.6);
 const SPACING: f64 = 0.5;
-
-fn half(h: u32) -> f32 {
-    let (e, m) = ((h >> 10) & 31, h & 1023);
-    let v = if e == 0 {
-        m as f32 * 2f32.powi(-24)
-    } else {
-        (1.0 + m as f32 / 1024.0) * 2f32.powi(e as i32 - 15)
-    };
-    if h & 0x8000 != 0 {
-        -v
-    } else {
-        v
-    }
-}
 
 /// The finest level's updated, active probes in the box `lo`..`hi`, and
 /// their mean light (their DC terms' red plus green). Probe interpolation
@@ -375,7 +347,7 @@ fn probe_light(words: &[u32], lo: DVec3, hi: DVec3) -> (usize, f32) {
             continue;
         }
         probes += 1;
-        sum += half(words[at] & 0xffff) + half(words[at] >> 16);
+        sum += half(words[at] as u16) + half((words[at] >> 16) as u16);
     }
     (probes, sum / probes.max(1) as f32)
 }
@@ -429,7 +401,7 @@ impl Harness {
         // pixels' rays through the proxies.
         let config = RendererConfig::new(64, 64, wgpu::TextureFormat::Rgba8Unorm)
             .with_feature(helio_pass_gi::GiSettings::default());
-        let renderer =
+        let mut renderer =
             RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
                 .with_graph(helio_mesh_host::presets::with(
                     helio_presets::Preset::Deferred,
@@ -443,6 +415,7 @@ impl Harness {
                     config.height,
                     config.surface_format,
                 );
+        renderer.set_frame_delta_override(Some(FRAME));
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
