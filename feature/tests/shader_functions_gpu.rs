@@ -14,27 +14,26 @@ const KERNEL: &str = r#"
 
 // Stand-ins for the probes: `at.x` is how far they hold the point, `at.y` how
 // far they would without their visibility.
-fn gi_irradiance_with(at: vec3<f32>, n: vec3<f32>, visibility: bool) -> vec4<f32> {
+fn gi_irradiance_on(at: vec3<f32>, n: vec3<f32>, f: vec3<f32>, visibility: bool, glow: bool) -> vec4<f32> {
     if visibility { return vec4<f32>(select(vec3<f32>(0.0), vec3<f32>(1.0), at.x > 0.0), at.x); }
     return vec4<f32>(select(vec3<f32>(0.0), vec3<f32>(3.0), at.y > 0.0), at.y);
 }
 // The probes about the normal and about the lobe: `at.x` and `at.y`.
 struct GiTurned { irradiance: vec4<f32>, turned: vec3<f32> }
-fn gi_irradiance_turned(at: vec3<f32>, n: vec3<f32>, f: vec3<f32>, d: vec3<f32>, visibility: bool) -> GiTurned {
+fn gi_irradiance_turned(at: vec3<f32>, n: vec3<f32>, f: vec3<f32>, d: vec3<f32>, visibility: bool, glow: bool) -> GiTurned {
     return GiTurned(vec4<f32>(vec3<f32>(at.x), 1.0), vec3<f32>(at.y));
 }
 fn light_luminance(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
-fn gi_irradiance(at: vec3<f32>, n: vec3<f32>) -> vec4<f32> { return gi_irradiance_with(at, n, true); }
 
 @compute @workgroup_size(1)
 fn main() {
     let z = vec3<f32>(0.0, 0.0, 1.0);
     let none = vec4<f32>(0.0);
     let own = vec4<f32>(5.0, 5.0, 5.0, 1.0);
-    out[0] = reflect_probes(vec3<f32>(1.0, 1.0, 0.0), z, z, 0.5, none);
-    out[1] = reflect_probes(vec3<f32>(0.0, 1.0, 0.0), z, z, 0.5, none);
-    out[2] = reflect_probes(vec3<f32>(0.25, 0.5, 0.0), z, z, 0.5, none);
-    out[3] = reflect_probes(vec3<f32>(0.0, 0.0, 0.0), z, z, 0.5, none);
+    out[0] = reflect_probes(vec3<f32>(1.0, 1.0, 0.0), z, z, 0.5, none, true);
+    out[1] = reflect_probes(vec3<f32>(0.0, 1.0, 0.0), z, z, 0.5, none, true);
+    out[2] = reflect_probes(vec3<f32>(0.25, 0.5, 0.0), z, z, 0.5, none, true);
+    out[3] = reflect_probes(vec3<f32>(0.0, 0.0, 0.0), z, z, 0.5, none, true);
     let probes = vec4<f32>(3.0, 2.0, 1.0, 0.5);
     out[4] = reflect_layer(probes, vec3<f32>(9.0), 0.0);
     out[5] = reflect_layer(probes, vec3<f32>(1.0, 4.0, 5.0), 0.5);
@@ -42,12 +41,12 @@ fn main() {
     out[7] = vec4<f32>(gi_hit_probes(vec3<f32>(1.0, 1.0, 0.0), z), 0.0);
     out[8] = vec4<f32>(gi_hit_probes(vec3<f32>(0.01, 1.0, 0.0), z), 0.0);
     out[9] = vec4<f32>(gi_hit_probes(vec3<f32>(0.0, 1.0, 0.0), z), 0.0);
-    out[10] = reflect_probes(vec3<f32>(5.0, 5.0, 0.0), z, z, 0.5, own);
-    out[11] = reflect_probes(vec3<f32>(5.0, 8.0, 0.0), z, z, 0.5, own);
-    out[12] = reflect_probes(vec3<f32>(2.0, 3.0, 0.0), z, z, 0.5, own);
-    out[13] = reflect_probes(vec3<f32>(500.0, 600.0, 0.0), z, z, 0.5, own);
-    out[14] = reflect_probes(vec3<f32>(0.0, 0.0, 0.0), z, z, 0.5, own);
-    out[15] = reflect_probes(vec3<f32>(500.0, 600.0, 0.0), z, z, 0.5, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+    out[10] = reflect_probes(vec3<f32>(5.0, 5.0, 0.0), z, z, 0.5, own, true);
+    out[11] = reflect_probes(vec3<f32>(5.0, 8.0, 0.0), z, z, 0.5, own, true);
+    out[12] = reflect_probes(vec3<f32>(2.0, 3.0, 0.0), z, z, 0.5, own, true);
+    out[13] = reflect_probes(vec3<f32>(500.0, 600.0, 0.0), z, z, 0.5, own, true);
+    out[14] = reflect_probes(vec3<f32>(0.0, 0.0, 0.0), z, z, 0.5, own, true);
+    out[15] = reflect_probes(vec3<f32>(500.0, 600.0, 0.0), z, z, 0.5, vec4<f32>(0.0, 0.0, 0.0, 1.0), true);
 }
 "#;
 
@@ -145,7 +144,7 @@ fn a_point_hidden_from_the_probes_takes_neither_the_open_sky_nor_the_survivors_l
         function(include_str!("../shaders/gi_reflect.wgsl"), "reflect_layer"),
         function(
             helio_gi_api::GI_SAMPLE_SNIPPET.source,
-            "gi_irradiance_filled"
+            "gi_irradiance_filled_with"
         ),
         function(include_str!("../shaders/gi_hit.wgsl"), "gi_hit_probes"),
     );

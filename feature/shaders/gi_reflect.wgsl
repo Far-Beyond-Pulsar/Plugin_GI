@@ -233,11 +233,14 @@ fn reflect_traced_share(roughness: f32) -> f32 {
 // it is. The result is never over both together.
 //
 // Where the surface's own light is not known, the probes' stands in
-// (`gi_irradiance_filled`: not the open sky for a point they do not see).
-fn reflect_probes(at: vec3<f32>, v: vec3<f32>, n: vec3<f32>, roughness: f32, own: vec4<f32>) -> vec4<f32> {
+// (`gi_irradiance_filled_with`: not the open sky for a point they do not see).
+//
+// `glow`: with the probes' glow (`gi_sample`): the light of the surfaces that
+// glow comes to this one by no light sample.
+fn reflect_probes(at: vec3<f32>, v: vec3<f32>, n: vec3<f32>, roughness: f32, own: vec4<f32>, glow: bool) -> vec4<f32> {
     let dominant = normalize(mix(reflect(-v, n), n, roughness * roughness));
-    if own.w < 1.0 { return gi_irradiance_filled(at, dominant); }
-    let probes = gi_irradiance_turned(at, n, n, dominant, true);
+    if own.w < 1.0 { return gi_irradiance_filled_with(at, dominant, glow); }
+    let probes = gi_irradiance_turned(at, n, n, dominant, true, glow);
     let here = light_luminance(own.rgb);
     let theirs = light_luminance(probes.irradiance.rgb);
     var share = 1.0;
@@ -591,7 +594,7 @@ fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegm
         // from a light sample of its own; one that reflects mostly
         // diffusely takes the cell's irradiance for both.
         let highlight = light_luminance(lobe) > light_luminance(bsdf_diffuse_reflectance(s, max(dot(s.normal, v), 0.0)));
-        out.light += lobe * (1.0 - share) * (reflect_probes(at, v, s.normal, s.roughness, lit.indirect).rgb + select(lit.direct, vec3<f32>(0.0), highlight));
+        out.light += lobe * (1.0 - share) * (reflect_probes(at, v, s.normal, s.roughness, lit.indirect, false).rgb + select(lit.direct, vec3<f32>(0.0), highlight));
         if highlight {
             own_sides |= GI_SIDE_LOBE;
         } else if lit.direct_own {
@@ -917,7 +920,7 @@ fn reflect_apply(@builtin(global_invocation_id) id: vec3<u32>) {
         let word = id.y * reflect_frame.size.x + id.x;
         var own = vec4<f32>(0.0);
         if word < arrayLength(&indirect_diffuse) { own = indirect_diffuse_unpack(indirect_diffuse[word]); }
-        probes = reflect_probes(r.x - gi_trace.eye.xyz, v, r.n, r.roughness, own);
+        probes = reflect_probes(r.x - gi_trace.eye.xyz, v, r.n, r.roughness, own, frame_gi.pixels_sampled == 0u);
     }
     textureStore(layer_out, p, reflect_layer(probes, traced.rgb, shown));
 }

@@ -161,7 +161,7 @@ fn on_face(id: vec2<u32>, px: Pixel) -> Pixel {
 // The probes' irradiance / pi at a pixel, or its debug views'.
 fn probes_at(px: Pixel) -> vec4<f32> {
     let p = px.position - cameras[0].position_near.xyz;
-    var e = gi_irradiance_on(p, px.normal, px.face, true);
+    var e = gi_irradiance_on(p, px.normal, px.face, true, frame_gi.pixels_sampled == 0u);
     // What the probes cannot hold (a crease, the foot of a wall: every probe
     // around it is inside the geometry or behind it) is the cache's: its cells
     // lie on the surfaces themselves, so no light crosses a wall to reach
@@ -179,7 +179,7 @@ fn probes_at(px: Pixel) -> vec4<f32> {
         else {
             // Hidden from the probes and unknown to the cache: the probes' light
             // without their visibility stands in, not the open sky's ambient.
-            let open = gi_irradiance_on(p, px.normal, px.face, false);
+            let open = gi_irradiance_on(p, px.normal, px.face, false, frame_gi.pixels_sampled == 0u);
             if open.w > 0.0 { e = vec4<f32>(mix(open.rgb, e.rgb, e.w), 1.0); }
         }
     }
@@ -243,7 +243,7 @@ fn gathered_at(id: vec2<u32>, size: vec2<u32>, px: Pixel, block_near: f32) -> ve
         let o1 = textureLoad(gathered1, vec2<i32>(id), 0);
         var prior = vec4<f32>(0.0);
         if denoise_irradiance_samples(o0) < DENOISE_SETTLED_SAMPLES {
-            prior = gi_irradiance_on(px.position - cameras[0].position_near.xyz, n, px.face, true);
+            prior = gi_irradiance_on(px.position - cameras[0].position_near.xyz, n, px.face, true, frame_gi.pixels_sampled == 0u);
         }
         return vec4<f32>(denoise_irradiance_with_prior(o0, o1, n, prior.rgb * (PI * block_near), prior.a), 1.0);
     }

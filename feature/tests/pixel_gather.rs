@@ -189,6 +189,35 @@ impl Run {
         Some(sum / (texels.len() / 4) as f32)
     }
 
+    /// The mean over the box's probes of the light from all round they hold
+    /// (a radiance): what has bounced, and the glow they keep apart.
+    fn probes_mean(&self) -> (f32, f32) {
+        let words = self
+            .renderer
+            .buffer_of(helio_gi_api::GI_PROBES)
+            .expect("the probes");
+        let words = read(&self.device, &self.queue, words);
+        let eye = self.camera.eye;
+        let clipmap = helio_gi_api::Clipmap::around(eye, helio_gi_api::DEFAULT_FINEST_SPACING);
+        let (mut bounced, mut glow, mut probes) = (0.0, 0.0, 0);
+        for index in 0..helio_gi_api::PROBES {
+            let at = clipmap.position(index);
+            let record = &words[(index * helio_gi_api::PROBE_WORDS) as usize..];
+            // Active, updated, and a probe's place inside the walls.
+            let inside = at.abs().max_element() < 4.5 && at.y > 0.4;
+            if !inside || record[6] & 1 == 0 || record[6] >> 8 == 0 {
+                continue;
+            }
+            // The green of the first harmonic.
+            let mean = |at: usize| mesh_scene::half((record[at] >> 16) as u16) * 0.282095;
+            bounced += mean(0);
+            glow += mean(helio_gi_api::GLOW_WORD as usize);
+            probes += 1;
+        }
+        assert!(probes > 100, "{probes} probes in the box");
+        (bounced / probes as f32, glow / probes as f32)
+    }
+
     fn near_field(&self) -> Option<Vec<f32>> {
         let near = self.renderer.view_of(helio_pass_gi::gather::near_field())?;
         Some(read_texture(&self.device, &self.queue, near.texture()))
@@ -364,7 +393,8 @@ fn room_camera() -> Camera {
 /// pass sampling lights at the pixels, the indirect diffuse (irradiance / pi)
 /// is the bounced 1 (the direct light holds the rest); with direct light in
 /// closed form, or off, nothing else brings the walls' glow and it is 2. At
-/// every pixel, at every quality. Checked where the near field leaves the block whole (a block
+/// every pixel, at every quality. The probes hold the two apart, whatever the
+/// direct pass does: what has no light sample of its own reads both. Checked where the near field leaves the block whole (a block
 /// with an occluded pixel moves light between its pixels by the AO
 /// approximation, reported).
 #[test]
@@ -394,6 +424,11 @@ fn a_glowing_box_s_indirect_diffuse_is_its_radiance_at_every_quality() {
             return;
         };
         run.settle(&format!("{quality:?} {truth}"));
+        let (bounced, glow) = run.probes_mean();
+        eprintln!("the probes: {bounced:.4} bounced, {glow:.4} glow");
+        // (The bounced part within the radiance cache's 10%, below.)
+        assert!((bounced - 1.0).abs() < 0.10, "the probes' light: {bounced}");
+        assert!((glow - 1.0).abs() < 0.02, "the probes' glow: {glow}");
         let mean = run.mean(32);
         let open: Vec<bool> = match quality {
             GiQuality::Probes => vec![true; mean.len()],

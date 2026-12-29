@@ -13,6 +13,7 @@ use helio::{
     required_experimental_features, required_wgpu_features, required_wgpu_limits, Camera,
     RendererBuilder, RendererConfig,
 };
+use helio_light_api::{DirectQuality, DirectSettings};
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_pass_gi::{GiSettings, ReflectionQuality};
 use helio_pass_reference::ReferenceSettings;
@@ -48,6 +49,7 @@ fn furnace_reflects_its_radiance(
     metallic: f32,
     bounces: u32,
     screen_hits: bool,
+    direct: DirectQuality,
 ) {
     let Some(adapter) = adapter() else {
         return;
@@ -73,6 +75,10 @@ fn furnace_reflects_its_radiance(
             reflection_roughness: 0.6,
             reflection_bounces: bounces,
             reflection_screen_hits: screen_hits,
+            ..Default::default()
+        })
+        .with_feature(DirectSettings {
+            quality: direct,
             ..Default::default()
         })
         .with_feature(ReferenceSettings {
@@ -282,27 +288,69 @@ fn furnace_reflects_its_radiance(
 
 #[test]
 fn a_smooth_furnace_reflects_its_radiance() {
-    furnace_reflects_its_radiance(ReflectionQuality::Half, 0.08, 0.0, 1, false);
+    furnace_reflects_its_radiance(
+        ReflectionQuality::Half,
+        0.08,
+        0.0,
+        1,
+        false,
+        DirectSettings::default().quality,
+    );
 }
 
 #[test]
 fn a_glossy_furnace_reflects_its_radiance() {
-    furnace_reflects_its_radiance(ReflectionQuality::Half, 0.35, 0.0, 1, false);
+    furnace_reflects_its_radiance(
+        ReflectionQuality::Half,
+        0.35,
+        0.0,
+        1,
+        false,
+        DirectSettings::default().quality,
+    );
 }
 
 /// A metal's hit has no diffuse light: all it sends back besides what it
 /// emits is its specular lobe's, from the further rays and, past the last,
-/// the probes.
+/// the probes. They leave out the walls' own glow, which the hit's light sample
+/// brings: with it a metal showed it twice.
 #[test]
 fn a_metal_furnace_reflects_its_radiance_through_its_bounces() {
     for bounces in [0, 1, 3] {
-        furnace_reflects_its_radiance(ReflectionQuality::Half, 0.08, 1.0, bounces, false);
+        furnace_reflects_its_radiance(
+            ReflectionQuality::Half,
+            0.08,
+            1.0,
+            bounces,
+            false,
+            DirectQuality::Analytic,
+        );
     }
+}
+
+/// The same where the pixels sample the lights, the walls' glow among them.
+#[test]
+fn a_metal_furnace_reflects_its_radiance_under_sampled_lights() {
+    furnace_reflects_its_radiance(
+        ReflectionQuality::Half,
+        0.08,
+        1.0,
+        1,
+        false,
+        DirectQuality::Resampled,
+    );
 }
 
 #[test]
 fn full_resolution_reflections_reflect_the_furnace_s_radiance() {
-    furnace_reflects_its_radiance(ReflectionQuality::Full, 0.2, 0.0, 1, false);
+    furnace_reflects_its_radiance(
+        ReflectionQuality::Full,
+        0.2,
+        0.0,
+        1,
+        false,
+        DirectSettings::default().quality,
+    );
 }
 
 /// Hits the last frame showed take its lit colour: the furnace's radiance
@@ -311,7 +359,14 @@ fn full_resolution_reflections_reflect_the_furnace_s_radiance() {
 #[test]
 fn reflections_of_what_the_screen_showed_have_its_light() {
     for (roughness, metallic) in [(0.08, 0.0), (0.35, 0.0), (0.08, 1.0)] {
-        furnace_reflects_its_radiance(ReflectionQuality::Half, roughness, metallic, 1, true);
+        furnace_reflects_its_radiance(
+            ReflectionQuality::Half,
+            roughness,
+            metallic,
+            1,
+            true,
+            DirectSettings::default().quality,
+        );
     }
 }
 
@@ -592,7 +647,10 @@ fn mirror_reflects_a_shadowed_small_lamp_matching_reference() {
 /// reason: at 2% they bring the metal's edge a fifth more light, which the
 /// frame has and paths of two surfaces have not. Within a quarter: the
 /// reflection's filter spreads a highlight that falls 200 times from the
-/// centre to the edge.
+/// centre to the edge. The highlight is measured left of the lamp's own image
+/// in the mirror, which lies in it: narrower than a pixel and thousands of
+/// times brighter, it has what the pixel's middle happens to meet of it in the
+/// frame and its mean over the pixel in the path tracer.
 #[test]
 fn a_rough_metal_seen_in_a_mirror_keeps_its_highlight() {
     let Some(room) = mirror_room([0.9, 0.7, 0.4], 0.65, 1.0, BLACK, 2) else {
@@ -600,7 +658,7 @@ fn a_rough_metal_seen_in_a_mirror_keeps_its_highlight() {
     };
     let mut failed = Vec::new();
     for (name, xs, ys) in [
-        ("highlight", 60..75, 30..45),
+        ("highlight", 60..66, 30..45),
         ("middle", 60..75, 50..65),
         ("edge", 85..97, 50..65),
     ] {

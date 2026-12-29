@@ -61,9 +61,10 @@ struct GiHitCell {
 }
 
 // The probes' irradiance / pi at eye-relative hit `at` with normal `n`, as far
-// as they hold it.
+// as they hold it, without their glow: the reader's own light sample brings
+// the surfaces that glow, as it brings the lights.
 fn gi_hit_probes(at: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    let held = gi_irradiance(at, n);
+    let held = gi_irradiance_on(at, n, n, true, false);
     return held.rgb * held.a;
 }
 

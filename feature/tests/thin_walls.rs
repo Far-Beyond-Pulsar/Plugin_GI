@@ -155,12 +155,17 @@ fn integrated(gpu: &Gpu, eye: DVec3, rooms: &[Room]) -> [wgpu::Buffer; 2] {
         .as_quat()
         .to_array();
         let rays: Vec<DVec3> = (0..RAYS).map(|k| ray(k, q)).collect();
+        // Every other ray's light as its probe's glow, which the readers here
+        // add: walls keep out the one as the other.
+        let mut glows: Vec<[u32; 2]> = Vec::with_capacity(places.len() * rays.len());
         let pending: Vec<[u32; 4]> = places
             .iter()
             .flat_map(|&at| rays.iter().map(move |&d| (at, d)))
             .map(|(at, d)| {
-                let (t, rest) = meets(rooms, at, d);
-                [0, rest, t.to_bits(), NO_ROW]
+                let (t, light) = meets(rooms, at, d);
+                let glows_here = glows.len() % 2 == 1;
+                glows.push([if glows_here { light } else { 0 }, NO_ROW]);
+                [0, if glows_here { 0 } else { light }, t.to_bits(), NO_ROW]
             })
             .collect();
         let frame = storage(
@@ -172,7 +177,16 @@ fn integrated(gpu: &Gpu, eye: DVec3, rooms: &[Room]) -> [wgpu::Buffer; 2] {
             }),
         );
         let pending = storage(gpu, bytemuck::cast_slice(&pending));
-        let bound = [&frame, &probes, &list, &pending, &shadow_hits, &answered];
+        let glows = storage(gpu, bytemuck::cast_slice(&glows));
+        let bound = [
+            &frame,
+            &probes,
+            &list,
+            &pending,
+            &shadow_hits,
+            &answered,
+            &glows,
+        ];
         dispatch(gpu, &integrate, &bound, places.len() as u32);
         last = Some(frame);
     }

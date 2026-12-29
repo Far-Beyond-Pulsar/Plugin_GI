@@ -100,9 +100,9 @@
 @group(0) @binding(27) var<storage, read> densities: array<f32>;
 @group(0) @binding(28) var<storage, read> radiances: array<vec4<f32>>;
 // Each probe ray's packed material emission (`x`) and PDF query row (`y`, or
-// `GI_NO_ROW`), so `gi_shadow` drops the emission the pixels' direct light
-// already holds (`densities > 0.0`, where the pixels sample the lights) and
-// keeps the rest.
+// `GI_NO_ROW`): `gi_shadow` leaves here what light samples draw
+// (`densities > 0.0`) for the probe's glow (`gi_integrate`), and adds the rest
+// to the ray's own light.
 @group(0) @binding(29) var<storage, read_write> probe_emission: array<vec2<u32>>;
 
 // The frame's light tree (`gi_lamps`).
@@ -489,9 +489,12 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
         // A cache ray's cosine density along its direction, at its cell.
         var cell_normal = vec3<f32>(0.0, 1.0, 0.0);
         if probe {
+            // What no light sample draws is light like any other; the rest
+            // the probe keeps apart (its glow, `gi_integrate`).
             let pe = probe_emission[row];
-            if pe.y != GI_NO_ROW && (frame_gi.pixels_sampled == 0u || densities[pe.y] == 0.0) {
+            if pe.y != GI_NO_ROW && densities[pe.y] == 0.0 {
                 pending.rest = scene_pack_radiance(scene_unpack_radiance(pending.rest) + scene_unpack_radiance(pe.x));
+                probe_emission[row] = vec2<u32>(0u, GI_NO_ROW);
             }
         }
         if !probe {

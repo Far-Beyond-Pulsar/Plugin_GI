@@ -10,13 +10,15 @@ const GI_RAYS: u32 = 64u;
 // Probes updated a frame at most (`gi_lists`' update list).
 const GI_MAX_UPDATES: u32 = 2720u;
 // A probe's record in `gi_probes` (words): irradiance / pi as L1 spherical
-// harmonics (RGB, half floats in 6 words), its state, then its nearness
-// moments (8x8 octahedral texels: the mean and the mean square of the spacing
+// harmonics (RGB, half floats in 6 words), its state, its glow (harmonics
+// again: the light straight from the surfaces that glow and that light samples
+// draw, which the first ones leave out), then its nearness moments (8x8 octahedral texels: the mean and the mean square of the spacing
 // over the distance to what its rays met, 0 where they met nothing, as half
 // floats).
-const GI_PROBE_WORDS: u32 = 72u;
+const GI_PROBE_WORDS: u32 = 77u;
 const GI_STATE_WORD: u32 = 6u;
-const GI_MOMENTS_WORD: u32 = 8u;
+const GI_GLOW_WORD: u32 = 7u;
+const GI_MOMENTS_WORD: u32 = 13u;
 const GI_MOMENTS_SIDE: u32 = 8u;
 // State: bit 0 active (not inside solid ground), bit 1 its first update
 // held once for its cells (GI's readiness), bits 8.. the updates it has
@@ -67,7 +69,7 @@ struct GiFrame {
     reset: u32,
     // 1: the lights a ray meets are sampled at the view's pixels, whose direct
     // light holds them (the frame's `PixelsSampled`); 0: nothing else brings
-    // an emitter's light to a pixel, so what the probes' rays meet keeps it.
+    // an emitter's light to a pixel, so a pixel takes the probes' glow too.
     pixels_sampled: u32,
     // How much of a frame's budget this frame has (`frame_pace`), at most 1.
     pace: f32,

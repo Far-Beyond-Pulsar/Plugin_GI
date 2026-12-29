@@ -1263,7 +1263,7 @@ fn gather_validate(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
             }
             let most = max(now.x, k.cache.x);
             if now.y > 0.0 && most > 0.0 {
-                let gets = luminance(gi_irradiance(k.at - gi_trace.eye.xyz, k.normal).rgb);
+                let gets = luminance(gi_irradiance_on(k.at - gi_trace.eye.xyz, k.normal, k.normal, true, frame_gi.pixels_sampled == 0u).rgb);
                 let weight = most / (most + max(gets, 0.0));
                 let by = weight * (now.x - k.cache.x) / most;
                 found.w = weight;
@@ -1335,7 +1335,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         // No light sampled this frame: the probes' irradiance at the traced
         // pixel (a sample of no light would be taken as dark), the
         // denoiser's history kept.
-        input = denoise_irradiance_add(input, PI * gi_irradiance_on(at.xyz - gi_trace.eye.xyz, n, face_at(p), true).rgb, n);
+        input = denoise_irradiance_add(input, PI * gi_irradiance_on(at.xyz - gi_trace.eye.xyz, n, face_at(p), true, frame_gi.pixels_sampled == 0u).rgb, n);
         input.signal0.w = f32(side()) * footprint;
     } else {
         // Its ray and its further ones, all drawn alike: their mean.
@@ -1345,7 +1345,7 @@ fn gather_signal(@builtin(global_invocation_id) id: vec3<u32>) {
         var g = guide_at(own.at, own.cell, at.xyz, n);
         var mean = guide_mean_at(own.at, own.cell);
         // (A place new to the guide goes by the probes.)
-        if mean.even < 0.0 { mean.even = luminance(PI * gi_irradiance_on(at.xyz - gi_trace.eye.xyz, n, face_at(p), true).rgb); }
+        if mean.even < 0.0 { mean.even = luminance(PI * gi_irradiance_on(at.xyz - gi_trace.eye.xyz, n, face_at(p), true, frame_gi.pixels_sampled == 0u).rgb); }
         var cell = own.cell;
         if cell == GUIDE_NONE { cell = guide_claim(own.at.key); }
         var counter = cell;
