@@ -716,7 +716,6 @@ fn fold_cell(i: u32) {
     var direct = vec3<f32>(0.0);
     var indirect = vec3<f32>(0.0);
     var bounced = vec3<f32>(0.0);
-    var unlit = vec3<f32>(0.0);
     // How far along the cell's surface its rays found nothing in the way,
     // this update, along each way (`radiance_cache_holds`).
     let normal = radiance_cache_entry_normal(e);
@@ -796,7 +795,6 @@ fn fold_cell(i: u32) {
         }
         indirect += l;
         bounced += scene_unpack_radiance(cell.bounced);
-        unlit += scene_unpack_radiance(cell.unlit);
         if cell.row != GI_NO_ROW {
             direct += scene_unpack_radiance(cell.light) * scene_occlusion_through(shadow_hits[cell.row]);
         }
@@ -826,7 +824,6 @@ fn fold_cell(i: u32) {
         indirect += scene_unpack_radiance(lamps.lamps) * through;
     }
     bounced *= BSDF_PI / f32(rays);
-    unlit /= f32(rays);
     direct /= f32(rays);
     let fresh = life.lit == 0u;
     let counts = select(life.counts, 0u, fresh);
@@ -840,15 +837,11 @@ fn fold_cell(i: u32) {
     // changed) or with its own change test (those cells still converging:
     // a part whose level moves is not settled).
     var bp = Part(vec3<f32>(e.bounced[0], e.bounced[1], e.bounced[2]), select((counts >> 16u) & 0xffu, 0u, restart), life_test(life.bounced, 1.0), ((counts >> 26u) & 1u) != 0u);
-    // Every ray counts. A hit the cache has no light for (no screen's ray goes
-    // there: behind and under things, where it is darker, more often than not)
-    // reflects this cell's own indirect light, as many times as bright as the
-    // probes hold the hit beside this place (`gi_light`): from the probes the
-    // shape, from the cell the level. Left out of the mean, it counted as bright
-    // as the hits the cache holds. The probes' own level is slow (3% an update of 21
-    // frames) and holds the glow the hit's light sample brings too; and it
-    // would light the shade under a thin card by the card's lit top.
-    bp = fold(bp, bounced + unlit * bsdf_luminance(n.v + bp.v), CACHE_BOUNCED);
+    // Every ray counts, a hit's the cache has no light for too (`gi_light`: no
+    // screen's ray goes there, behind and under things, where it is darker, more
+    // often than not). Left out of the mean, it counted as bright as the hits
+    // the cache holds.
+    bp = fold(bp, bounced, CACHE_BOUNCED);
     if bp.n == CACHE_BOUNCED && !bp.restart {
         atomicAdd(&w_drift, i32(round(bounced_drift(bp.test) * CACHE_DRIFT_ONE)));
         atomicAdd(&w_drifting, 1u);

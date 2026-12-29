@@ -110,11 +110,6 @@
 @group(0) @binding(50) var<storage, read> light_tree_leaves: array<u32>;
 @group(0) @binding(51) var<storage, read> light_tree_info: LightTreeInfo;
 
-// The most times as bright as its cell's place a cache ray's hit without light
-// in the cache is taken to be: the probes hold a place they hardly see (a
-// corner's, a recess's) at next to nothing.
-const GI_UNLIT_MOST: f32 = 4.0;
-
 override GI_SHADOW_STAT: u32 = 0u;
 // Whether the probes claim and mark the cells their hits read: where there
 // is no pixels' gather (`GiConfig::pixels`), the probes are the cache's
@@ -235,7 +230,6 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     var rest = vec3<f32>(0.0);
     // A cache ray's hit: the light it reflects of the cache's own.
     var bounced = vec3<f32>(0.0);
-    var unlit = vec3<f32>(0.0);
     var hit_query: LightQuery;
     var cell_query: LightQuery;
     var probe_pdf_query: LightPdfQuery;
@@ -289,14 +283,18 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
                     }
                 } else {
                     rest = lit.emitted;
-                    // A hit the cache has no light for is lit by its cell's
-                    // own, as many times as bright as the probes hold it beside
-                    // the cell's place.
-                    unlit = lit.unlit;
-                    if any(unlit > vec3<f32>(0.0)) {
+                    // A hit the cache has no light for is lit by the probes,
+                    // as far as what its cell holds bears them out at the
+                    // cell's own place: they are slow to forget a light that
+                    // went out, and hold the glow a light sample brings too.
+                    // Never by more than they hold: a cell that raised its
+                    // hits' light by its own would raise itself.
+                    if any(lit.unlit > vec3<f32>(0.0)) {
                         let e = radiance_cache_entries[cache_list[r / CACHE_RAYS]];
-                        let here = light_luminance(gi_hit_probes(origin, radiance_cache_entry_normal(e)));
-                        if here > 0.0 { unlit *= lit.probed / max(here, light_luminance(lit.probed) / GI_UNLIT_MOST); }
+                        let here = BSDF_PI * light_luminance(gi_hit_probes(origin, radiance_cache_entry_normal(e)));
+                        let holds = light_luminance(vec3<f32>(e.indirect[0] + e.bounced[0], e.indirect[1] + e.bounced[1], e.indirect[2] + e.bounced[2]));
+                        let borne = select(1.0, holds / here, (e.history & 0xff00u) != 0u && holds < here);
+                        bounced += lit.unlit * lit.probed * borne;
                     }
                 }
                 // The sides that take a light sample of their own: every side
@@ -322,7 +320,6 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
         let way = scene_way_through(hit, ray_surfaces[row]);
         rest *= way;
         bounced *= way;
-        unlit *= way;
         probe_emit = scene_pack_radiance(scene_unpack_radiance(probe_emit) * way);
         if !probe {
             // The cell's own direct light: one light sample at the hit that
@@ -394,7 +391,6 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     if want_cell {
         cell.row = at;
         cell.bounced = scene_pack_radiance(bounced);
-        cell.unlit = scene_pack_radiance(unlit);
         light_queries[at] = cell_query;
         cell_pending[r] = cell;
     }
