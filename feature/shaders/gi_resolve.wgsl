@@ -69,17 +69,18 @@ const PI: f32 = 3.14159265;
 // leaves' where there is none (the G-buffer's channels bound here do not say
 // which the pixel is).
 fn cache_at(p: vec3<f32>, n: vec3<f32>) -> RadianceCacheIrradiance {
-    let c = radiance_cache_read(p, n, cameras[0].view_info.w, 0.0, false);
-    if c.found { return c; }
-    return radiance_cache_read(p, n, cameras[0].view_info.w, 0.0, true);
+    var c: RadianceCacheIrradiance;
+    for (var leaf = 0u; leaf < 2u && !c.found; leaf++) {
+        c = radiance_cache_read(p, n, cameras[0].view_info.w, 0.0, leaf == 1u);
+    }
+    return c;
 }
 
-// The cache's cell a ray meeting frame point `p` with normal `n` reads (in
+// The cache's cell `c` a ray meeting frame point `p` with normal `n` reads (in
 // the camera's space, any reach), as `gi_irradiance` holds light: its
 // irradiance / pi, weight 0 where no cell holds a value; darker toward its
 // cell's edges (along the two axes across its side).
-fn cache_view(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
-    let c = cache_at(p, n);
+fn cache_view(c: RadianceCacheIrradiance, p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     if !c.found { return vec4<f32>(0.0); }
     let q = radiance_cache_cells(p, c.level);
     let f = abs(q - floor(q) - 0.5);
@@ -166,9 +167,13 @@ fn probes_at(px: Pixel) -> vec4<f32> {
     // lie on the surfaces themselves, so no light crosses a wall to reach
     // them. Where the cache has none either the probes' hold stays, and the
     // lighting takes the sky's ambient for the rest.
-    if e.w < 1.0 {
+    let cells = resolve_view.x == RADIANCE_CACHE_VIEW;
+    if e.w < 1.0 || cells {
         let c = cache_at(px.position, px.normal);
-        if c.found {
+        if cells {
+            e = cache_view(c, px.position, px.normal);
+        }
+        else if c.found {
             e = vec4<f32>(mix(c.indirect / PI, e.rgb, e.w), 1.0);
         }
         else {
@@ -179,7 +184,6 @@ fn probes_at(px: Pixel) -> vec4<f32> {
         }
     }
     if resolve_view.x == GI_PROBES_VIEW { e = vec4<f32>(probe_view(p, px.normal), 1.0); }
-    if resolve_view.x == RADIANCE_CACHE_VIEW { e = cache_view(px.position, px.normal); }
     return e;
 }
 
@@ -187,18 +191,22 @@ fn store(at: u32, e: vec4<f32>) {
     out_irradiance[at] = vec2<u32>(pack2x16float(e.rg), pack2x16float(vec2<f32>(e.b, e.a)));
 }
 
-// Writes the back rows of the pixel at `id` where its surface passes light
-// through (`SURFACE_FLAG_TWO_SIDED`).
-fn store_behind(id: vec2<u32>, size: vec2<u32>, px: Pixel) {
-    if resolve_view.z == 0u { return; }
+// How many sides of the surface at pixel `id` take light: its back too where
+// it passes light through (`SURFACE_FLAG_TWO_SIDED`).
+fn lit_sides(id: vec2<u32>) -> u32 {
+    if resolve_view.z == 0u { return 1u; }
     let flags = u32(round(max(textureLoad(surface_extra, vec2<i32>(id), 0).a, 0.0)));
-    if (flags & GI_SURFACE_TWO_SIDED) == 0u { return; }
-    var back = px;
-    back.normal = -px.normal;
-    back.face = -px.face;
-    var e = vec4<f32>(0.0);
-    if px.lit { e = probes_at(back); }
-    store(size.x * size.y + id.y * size.x + id.x, e);
+    return select(1u, 2u, (flags & GI_SURFACE_TWO_SIDED) != 0u);
+}
+
+// Pixel `px` as its side `side` sees it (1: the back).
+fn on_side(px: Pixel, side: u32) -> Pixel {
+    var out = px;
+    if side == 1u {
+        out.normal = -px.normal;
+        out.face = -px.face;
+    }
+    return out;
 }
 
 @compute @workgroup_size(8, 8)
@@ -207,12 +215,14 @@ fn gi_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= size.x || id.y >= size.y { return; }
     let at = id.y * size.x + id.x;
     let px = pixel_at(id.xy, size);
-    store_behind(id.xy, size, px);
-    if !px.lit {
-        out_irradiance[at] = vec2<u32>(0u);
-        return;
+    let sides = lit_sides(id.xy);
+    // A loop, so the probes' and the cache's reads stand here once: a driver
+    // writes them out at every place that calls them.
+    for (var side = 0u; side < sides; side++) {
+        var e = vec4<f32>(0.0);
+        if px.lit { e = probes_at(on_side(px, side)); }
+        store(side * size.x * size.y + at, e);
     }
-    store(at, probes_at(px));
 }
 
 // The gathered irradiance at pixel `id` (surface `px`), or below 0 where
@@ -247,32 +257,40 @@ fn gathered_at(id: vec2<u32>, size: vec2<u32>, px: Pixel, block_near: f32) -> ve
     return vec4<f32>(denoise_irradiance_input(s0, s1, n0, n), 1.0);
 }
 
+// The irradiance / pi the front of pixel `id` (surface `px`) takes from the
+// gather, or below 0 where it takes the probes' instead. `near`: the near
+// field there.
+fn front_at(id: vec2<u32>, size: vec2<u32>, px: Pixel, near: vec2<f32>) -> vec4<f32> {
+    if resolve_view.x == GI_NEAR_FIELD_VIEW { return vec4<f32>(vec3<f32>(near.y), 1.0); }
+    if px.remapped { return vec4<f32>(-1.0); }
+    let e = gathered_at(id, size, px, near.x);
+    if e.w < 0.0 { return e; }
+    return vec4<f32>(e.rgb * near.y / PI, 1.0);
+}
+
 @compute @workgroup_size(8, 8)
 fn gi_resolve_pixels(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(gbuf_depth);
     if id.x >= size.x || id.y >= size.y { return; }
     let at = id.y * size.x + id.x;
     let px = on_face(id.xy, pixel_at(id.xy, size));
-    store_behind(id.xy, size, px);
-    if !px.lit {
-        out_irradiance[at] = vec2<u32>(0u);
-        return;
+    let sides = lit_sides(id.xy);
+    let probes_only = resolve_view.x == GI_PROBES_VIEW || resolve_view.x == RADIANCE_CACHE_VIEW;
+    // One loop, as in `gi_resolve`.
+    for (var side = 0u; side < sides; side++) {
+        var e = vec4<f32>(0.0);
+        if px.lit {
+            e.a = -1.0;
+            var near = vec2<f32>(1.0);
+            if side == 0u && !probes_only {
+                near = textureLoad(near_field, vec2<i32>(id.xy), 0).xy;
+                e = front_at(id.xy, size, px, near);
+            }
+            if e.a < 0.0 {
+                e = probes_at(on_side(px, side));
+                e = vec4<f32>(e.rgb * (near.x * near.y), e.a);
+            }
+        }
+        store(side * size.x * size.y + at, e);
     }
-    if resolve_view.x == GI_PROBES_VIEW || resolve_view.x == RADIANCE_CACHE_VIEW {
-        store(at, probes_at(px));
-        return;
-    }
-    let near = textureLoad(near_field, vec2<i32>(id.xy), 0).xy;
-    if resolve_view.x == GI_NEAR_FIELD_VIEW {
-        store(at, vec4<f32>(vec3<f32>(near.y), 1.0));
-        return;
-    }
-    var e = vec4<f32>(-1.0);
-    if !px.remapped { e = gathered_at(id.xy, size, px, near.x); }
-    if e.w < 0.0 {
-        let probes = probes_at(px);
-        store(at, vec4<f32>(probes.rgb * (near.x * near.y), probes.a));
-        return;
-    }
-    store(at, vec4<f32>(e.rgb * near.y / PI, 1.0));
 }
