@@ -7,6 +7,10 @@
 //!use gi_common
 //!use frame_hash
 //!use gi_rays
+//!use frame_light_samples
+//!use frame_light_records
+//!use frame_light_tree
+//!use gi_lamps
 // GI's radiance cache (README.md, "The radiance cache"): the frame's
 // `frame_radiance_cache` contract, published, kept and lit here.
 //
@@ -31,6 +35,8 @@
 // - `cache_rays`, a thread a ray: CACHE_RAYS rays a lit cell, cosine
 //   distributed about its normal from its point, into GI's stream after the
 //   probes' rays.
+// - `cache_lamps`, a thread a lamps' ray: LAMP_RAYS rays from the frame's lamps
+//   after those, for all the cells lit (`gi_lamps`).
 //
 // After GI's light and shadow passes lit the rays' hits (`gi_light.wgsl`)
 // and the shadow stream's tracers answered (`RadianceCacheFold`):
@@ -65,6 +71,12 @@
 // cell's clear distances).
 @group(0) @binding(16) var<storage, read> ray_surfaces: array<SceneSurface>;
 
+// The frame's light tree and rays (`gi_lamps`).
+@group(0) @binding(49) var<storage, read> light_tree_nodes: array<LightTreeNode>;
+@group(0) @binding(50) var<storage, read> light_tree_leaves: array<u32>;
+@group(0) @binding(51) var<storage, read> light_tree_info: LightTreeInfo;
+@group(0) @binding(17) var<uniform> gi_trace: GiTrace;
+
 // Cells lit a frame at most (the ray budget over CACHE_RAYS).
 override CACHE_CELLS: u32 = 8192u;
 // Frames between two updates of a settled cell at least, in light that holds
@@ -81,9 +93,10 @@ override CACHE_STAT_SETTLED: u32 = 0u;
 override CACHE_STAT_RAYS: u32 = 0u;
 override CACHE_STAT_STREAM: u32 = 0u;
 
-// A part's history (`cache.rs`): at least CACHE_HISTORY_MIN updates, at most
-// CACHE_HISTORY_MAX, between them as many as bring its value's relative
-// standard error to CACHE_ERROR; the bounced part's CACHE_BOUNCED.
+// A part's history (`cache.rs`): its value holds up to CACHE_HISTORY_MAX
+// updates; its cell is settled with as many as bring the relative standard
+// error to CACHE_ERROR, at least CACHE_HISTORY_MIN; the bounced part's
+// CACHE_BOUNCED.
 const CACHE_HISTORY_MIN: u32 = 16u;
 const CACHE_HISTORY_MAX: u32 = 64u;
 const CACHE_ERROR: f32 = 0.03;
@@ -174,7 +187,8 @@ const NEED_MOVING: u32 = 1u;
 // was last lit plus one (0: never); `counts`: the updates folded into its
 // direct (0..8), indirect (8..16) and bounced (16..24) parts, and the parts
 // that restart at their next update (24: direct, 25: indirect and bounced,
-// 26: bounced); each part's change test (the fast and slow mean of its
+// 26: bounced), and which ways its next low rays go (27..29, `cell_dir`: its
+// updates counted by four); each part's change test (the fast and slow mean of its
 // clamped luminance, their mean absolute deviation); `middle`: the direct and
 // the indirect part's middle means, a share of their slow ones (two half
 // floats: a share fits where a luminance may not). The walks read
@@ -188,6 +202,9 @@ struct CacheLife {
     bounced: array<f32, 3>,
     middle: u32,
 }
+
+// Whether a part of the cell restarts at its next update.
+fn life_restarts(life: CacheLife) -> bool { return ((life.counts >> 24u) & 7u) != 0u; }
 
 const LIFE_NONE: CacheLife = CacheLife(0u, 0u, array<f32, 3>(0.0, 0.0, 0.0), array<f32, 3>(0.0, 0.0, 0.0), array<f32, 3>(0.0, 0.0, 0.0), 0u);
 
@@ -219,7 +236,10 @@ fn life_row(t: vec4<f32>) -> array<f32, 3> {
 // A part's history from its change test (fast, slow, deviation): as many
 // updates as bring its value's relative standard error to CACHE_ERROR (the
 // standard deviation of an update 1.2533 mean absolute deviations), within
-// CACHE_HISTORY_MIN..CACHE_HISTORY_MAX. A part without light: the least.
+// CACHE_HISTORY_MIN..CACHE_HISTORY_MAX. A part without light: the least. It
+// says how soon a cell needs no more updates of its own, not how many its
+// value holds (`fold`): the test's luminance is clamped, so its deviation
+// knows nothing of the bright update a quiet part takes now and then.
 fn part_history(t: vec4<f32>) -> u32 {
     if !(t.y > 0.0) { return CACHE_HISTORY_MIN; }
     let relative = 1.2533 * t.z / t.y / CACHE_ERROR;
@@ -248,7 +268,7 @@ const CACHE_SETTLED: f32 = 0.875;
 
 // Whether a cell is settled: lit, no part restarting, its histories held.
 fn life_settled(life: CacheLife) -> bool {
-    return life.lit != 0u && (life.counts >> 24u) == 0u && life_held(life) >= CACHE_SETTLED;
+    return life.lit != 0u && !life_restarts(life) && life_held(life) >= CACHE_SETTLED;
 }
 
 // The bin of how long cell `s` went unused. One never lit counts as used
@@ -281,7 +301,7 @@ fn need_bin(s: u32, life: CacheLife) -> u32 {
     // A cell never lit, unless it waits for a mark to seat it
     // (`RADIANCE_CACHE_UNSEATED`: its rays have nowhere to start from).
     if life.lit == 0u { return select(NEED_NEW, 0u, radiance_cache_entries[s].point == RADIANCE_CACHE_UNSEATED); }
-    if (life.counts >> 24u) != 0u { return NEED_RESTART; }
+    if life_restarts(life) { return NEED_RESTART; }
     let turn = (radiance_cache_frame.origin_z.w + radiance_cache_mix(s)) % atomicLoad(&cache_plan[PLAN_REFRESH]);
     if turn == 0u { return NEED_REFRESH; }
     if life_doubted(life) { return NEED_CONVERGING; }
@@ -525,7 +545,8 @@ fn cache_end() {
     cache_args[4] = (rays + 63u) / 64u;
     cache_args[5] = 1u;
     cache_args[6] = 1u;
-    let count = frame_gi.updated * GI_RAYS + rays;
+    let lamps = select(0u, LAMP_RAYS, cells > 0u && lamps_any());
+    let count = frame_gi.updated * GI_RAYS + rays + lamps;
     let gi_header_groups = ray_stream_groups(count);
     gi_header[0] = gi_header_groups.x;
     gi_header[1] = gi_header_groups.y;
@@ -537,7 +558,7 @@ fn cache_end() {
     atomicAdd(&stats[CACHE_STAT_EVICTED], atomicLoad(&cache_plan[PLAN_EVICTED]));
     atomicAdd(&stats[CACHE_STAT_SETTLED], atomicLoad(&cache_plan[PLAN_SETTLED]));
     atomicAdd(&stats[CACHE_STAT_RAYS], rays);
-    atomicAdd(&stats[CACHE_STAT_STREAM], rays);
+    atomicAdd(&stats[CACHE_STAT_STREAM], rays + lamps);
 }
 
 // Cell `slot`'s ray `k` of this frame: cosine distributed about `n`
@@ -545,8 +566,9 @@ fn cache_end() {
 // stratified by the cosine's measure into two elevation halves (the outer:
 // below 45 degrees over the surface) and in azimuth. Rays 0 and 1 are low,
 // in the two opposite ways (`radiance_cache_along`'s eighths) that this
-// frame's turn names (`frame % 4` and 4 more), so every way of a cell's
-// surface is explored once in four consecutive frames' updates (its clear
+// update's turn names (the cell's updates modulo 4, and 4 more: by the frame
+// instead, a cell lit every second frame would never look half its ways), so
+// every way of a cell's surface is explored once in four updates (its clear
 // distances, `radiance_cache_holds`), and over those the low half's azimuth
 // is covered evenly; rays 2 and 3 are high, an azimuth half each. Jittered
 // within its stratum by the cell and the frame.
@@ -557,7 +579,7 @@ fn cell_dir(slot: u32, k: u32, n: vec3<f32>) -> vec3<f32> {
     var u: vec2<f32>;
     if k < 2u {
         // The way's eighth, centred on its axis (`radiance_cache_along`).
-        let way = (frame_number % 4u) + 4u * k;
+        let way = (((cache_life[slot].counts >> 27u) + radiance_cache_mix(slot)) % 4u) + 4u * k;
         u = vec2<f32>(0.5 + 0.5 * j.x, (f32(way) - 0.5 + j.y) / f32(RADIANCE_CACHE_WAYS));
     } else {
         u = vec2<f32>(0.5 * j.x, (f32(k - 2u) + j.y) * 0.5);
@@ -593,13 +615,31 @@ fn cache_rays(@builtin(global_invocation_id) id: vec3<u32>) {
     gi_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
 }
 
+fn lamps_eye() -> vec3<f32> { return gi_trace.eye.xyz; }
+fn lamps_space() -> u32 { return gi_trace.info.y; }
+
+// The lamps' rays for the cells lit (`gi_lamps`), after theirs.
+@compute @workgroup_size(64)
+fn cache_lamps(@builtin(global_invocation_id) id: vec3<u32>) {
+    let j = id.x;
+    let cells = min(atomicLoad(&cache_plan[CACHE_PLAN_CELLS]), CACHE_CELLS);
+    if j >= LAMP_RAYS || cells == 0u || !lamps_any() { return; }
+    let row = frame_gi.updated * GI_RAYS + cells * CACHE_RAYS + j;
+    gi_rays[row] = lamp_ray(lamp_choice(j, gi_trace.info.x), texel_sample(gi_trace.info.x, j, 0x3c6ef372u));
+    gi_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
+}
+
 // One part's fold: its value over a history `n` updates long (0: no value
 // yet), its change test (fast, slow, deviation, middle: `life_test`), whether it
 // restarts at this update; this frame's update `s`.
 //
-// The value is the plain mean of the updates since its last restart (at
-// most the part's history, `part_history`, of them): weights that depend on
-// the samples bias it (a history cut short after a bright update keeps that
+// The value is the plain mean of the updates since its last restart, at most
+// CACHE_HISTORY_MAX of them (`history`, where given) however few the test asks
+// for: a cell that meets a lamp's glass with one ray in thousands looks quiet
+// to the clamped test, and a mean of the 16 updates that asks for took a
+// sixteenth of that ray at once and showed it as a patch for seconds. The
+// updates past those asked for are its refreshes: they cost nothing more.
+// Weights that depend on the samples bias it (a history cut short after a bright update keeps that
 // update and weighs it more; one cut after it forgets it). The change test
 // runs on luminance clamped from above (one bright update cannot move it)
 // and only chooses to restart at the next update, whose sample the test has
@@ -611,8 +651,8 @@ struct Part {
     restart: bool,
 }
 
-// `history`: the part's history, or 0 for the one its noise asks for
-// (`part_history`).
+// `history`: the updates both the value and the test hold, or 0: the value
+// CACHE_HISTORY_MAX, the test what its noise asks for (`part_history`).
 fn fold(p: Part, s: vec3<f32>, history: u32) -> Part {
     let l = bsdf_luminance(s);
     if p.n == 0u {
@@ -635,9 +675,7 @@ fn fold(p: Part, s: vec3<f32>, history: u32) -> Part {
     let moved = m > CACHE_DETECT && life_apart(now, 1.0);
     // The level moved: the slow mean starts again at the fast one.
     let test = select(now, vec4<f32>(f, f, dev, f), moved);
-    // The value's history is the one this test asks for, so the walk's need
-    // (`need_bin`, from the same test) finds it full once it is.
-    let n = min(p.n + 1u, select(history, part_history(test), history == 0u));
+    let n = min(p.n + 1u, select(history, CACHE_HISTORY_MAX, history == 0u));
     return Part(p.v + (s - p.v) / f32(n), n, test, moved);
 }
 
@@ -748,12 +786,15 @@ fn fold_cell(i: u32) {
             }
             if !own { clear[w] = select(min(clear[w], reach), reach, clear[w] == 0.0); }
         }
+        let cell = cell_pending[r];
         var l = scene_unpack_radiance(pending.rest);
         if pending.row != GI_NO_ROW {
-            l += scene_unpack_radiance(pending.light) * scene_occlusion_through(shadow_hits[pending.row]);
+            // What the lamps' rays find of it is theirs (below).
+            var share = 1.0;
+            if cell.share < 1.0 && (cell.way == GI_NO_ROW || any(scene_occlusion_through(shadow_hits[cell.way]) > vec3<f32>(0.0))) { share = cell.share; }
+            l += share * scene_unpack_radiance(pending.light) * scene_occlusion_through(shadow_hits[pending.row]);
         }
         indirect += l;
-        let cell = cell_pending[r];
         if cell.unlit == 0u {
             bounced += scene_unpack_radiance(cell.bounced);
             bounced_rays += 1u;
@@ -778,6 +819,14 @@ fn fold_cell(i: u32) {
     // Cosine-distributed rays: irradiance is pi times their mean radiance;
     // the light samples' parts are irradiance already.
     indirect *= BSDF_PI / f32(rays);
+    // What the lamps' rays bring the cell, where its way is free.
+    let lamps = cell_pending[i * CACHE_RAYS];
+    if lamps.lamps_row != GI_NO_ROW {
+        var through = scene_occlusion_through(shadow_hits[lamps.lamps_row]);
+        let shade = gi_pending[lamps.lamps_from].rest;
+        if shade != GI_NO_ROW { through *= scene_occlusion_through(shadow_hits[shade]); }
+        indirect += scene_unpack_radiance(lamps.lamps) * through;
+    }
     bounced *= BSDF_PI / f32(max(bounced_rays, 1u));
     direct /= f32(rays);
     let fresh = life.lit == 0u;
@@ -833,7 +882,8 @@ fn fold_cell(i: u32) {
         pack2x16float(vec2<f32>(kept[4], kept[5])),
         pack2x16float(vec2<f32>(kept[6], kept[7])),
     );
-    let flags = (u32(d.restart) << 24u) | (u32(n.restart) << 25u) | (u32(bp.restart) << 26u);
+    let flags = (u32(d.restart) << 24u) | (u32(n.restart) << 25u) | (u32(bp.restart) << 26u)
+        | ((((counts >> 27u) + 1u) & 3u) << 27u);
     cache_life[slot] = CacheLife(radiance_cache_frame.origin_z.w + 1u, d.n | (n.n << 8u) | (nb << 16u) | flags, life_row(d.test), life_row(n.test), life_row(bp.test), life_middle(d.test, n.test));
     atomicAdd(&stats[CACHE_STAT_LIT], 1u);
 }
