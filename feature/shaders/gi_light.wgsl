@@ -231,9 +231,8 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
             } else {
                 pending.t = t;
                 // The hit's surface: the frame's `SurfaceData`, as a G-buffer
-                // texel holds it. GI's stream asks for
-                // `SurfaceDetail::Diffuse`: lit as Lambertian (`gi_hit`), on
-                // the side the ray met.
+                // texel holds it (GI's stream asks for
+                // `SurfaceDetail::Diffuse`), lit on the side the ray met.
                 let n = s.normal;
                 let footprint = width + spread * hit.t;
                 let through = surface_transmission(s);
@@ -275,7 +274,7 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
                     // takes it and light passes through.
                     let u = vec2<f32>(f32(frame_hash(seed ^ 0x68e31da4u) >> 8u), f32(frame_hash(seed ^ 0xb5297a4du) >> 8u)) / 16777216.0;
                     let both = (sides & GI_SIDE_FAR) != 0u && any(through > vec3<f32>(0.0));
-                    hit_query = light_query_point(at + eye, footprint, n, both, u, frame_hash(seed), space);
+                    hit_query = light_query_known(light_query_point(at + eye, footprint, n, both, u, frame_hash(seed), space), lit.arrives, lit.samples);
                     pending.light = sides;
                     waiting = probe && lit.waiting;
                     want_hit = true;
@@ -307,10 +306,12 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
                 sample_at = radiance_cache_entry_sample(e);
                 sample_n = scene_unpack_unit(e.sample_normal);
             }
-            cell_query = light_query_point(sample_at, wide, sample_n, false, u, frame_hash(cs), space);
+            let arrives = light_luminance(vec3<f32>(e.direct[0], e.direct[1], e.direct[2]));
+            let samples = e.history & 0xffu;
+            cell_query = light_query_known(light_query_point(sample_at, wide, sample_n, false, u, frame_hash(cs), space), arrives, samples);
             // What the ray met, asked as the cell's light technique sees it
             // from where the ray starts, the cell's own point.
-            pdf_queries[r] = light_pdf_query_of(light_query_point(origin + eye, wide, n, false, u, frame_hash(cs), space), row);
+            pdf_queries[r] = light_pdf_query_of(light_query_known(light_query_point(origin + eye, wide, n, false, u, frame_hash(cs), space), arrives, samples), row);
         }
     }
     pending.rest = scene_pack_radiance(rest);

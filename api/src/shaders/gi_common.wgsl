@@ -10,8 +10,10 @@ const GI_RAYS: u32 = 64u;
 // Probes updated a frame at most (`gi_lists`' update list).
 const GI_MAX_UPDATES: u32 = 2720u;
 // A probe's record in `gi_probes` (words): irradiance / pi as L1 spherical
-// harmonics (RGB, half floats in 6 words), its state, then its distance
-// moments (8x8 octahedral texels: mean, mean^2 as half floats).
+// harmonics (RGB, half floats in 6 words), its state, then its nearness
+// moments (8x8 octahedral texels: the mean and the mean square of the spacing
+// over the distance to what its rays met, 0 where they met nothing, as half
+// floats).
 const GI_PROBE_WORDS: u32 = 72u;
 const GI_STATE_WORD: u32 = 6u;
 const GI_MOMENTS_WORD: u32 = 8u;
