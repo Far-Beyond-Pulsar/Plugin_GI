@@ -162,7 +162,8 @@ phase, and holds the whole update:
    in a thousand times counted for as many.
 6. **`GiShadowPass`** (`gi_shadow`, a workgroup a probe, then a lane a cache
    ray): a hit's sample off its surface on the sides that take it
-   (`gi_hit_direct`: `base * radiance * cos / pi` on the side its ray met;
+   (`gi_hit_direct`: through the frame's BSDF on the side its ray met, the lobe
+   no narrower than `GI_PATH_ROUGHNESS`, which a pixel's ray does without;
    from behind, the frame BSDF's thin lobe, `bsdf_eval`) and a cell's as
    irradiance at the cell (`radiance * cos`), each waiting on a shadow ray
    from its side. Shadow

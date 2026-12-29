@@ -312,14 +312,14 @@ fn main() {
             let z = (f32(i / 256u) + 0.5) / 128.0;
             let a = 2.0 * PI * (f32(i % 256u) + 0.5) / 256.0;
             let l = vec3<f32>(sqrt(1.0 - z * z) * vec2<f32>(cos(a), sin(a)), z);
-            sum += gi_hit_direct(row, -v, lamp(l), GI_SIDE_NEAR).light.x;
+            sum += gi_hit_direct(row, -v, lamp(l), GI_SIDE_NEAR, 0.0).light.x;
         }
         out[4u * k] = vec4<f32>(sum * 2.0 * PI / (128.0 * 256.0), bsdf_directional_albedo(s, v.z).x, 0.0, 0.0);
         // A lamp straight above it, seen from 10, 40 and 75 degrees.
         let angles = array<f32, 3>(0.1745, 0.6981, 1.309);
         for (var j = 0u; j < 3u; j++) {
             let w = vec3<f32>(sin(angles[j]), 0.0, cos(angles[j]));
-            out[4u * k + 1u + j] = vec4<f32>(gi_hit_direct(row, -w, lamp(n), GI_SIDE_NEAR).light.x, bsdf_eval(s, w, n).x, 0.0, 0.0);
+            out[4u * k + 1u + j] = vec4<f32>(gi_hit_direct(row, -w, lamp(n), GI_SIDE_NEAR, 0.0).light.x, bsdf_eval(s, w, n).x, 0.0, 0.0);
         }
     }
 }

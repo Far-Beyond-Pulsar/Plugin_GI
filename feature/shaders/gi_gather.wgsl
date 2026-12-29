@@ -578,7 +578,7 @@ fn lamps_weighed(i: u32, x: vec3<f32>, n: vec3<f32>, face: vec3<f32>) -> LampsLi
         let d2 = dot(to, to);
         if d2 < 1e-12 || dot(n, to) <= 0.0 || dot(face, to) <= 0.0 { continue; }
         let dir = to / sqrt(d2);
-        let gives = lamp_gives(hit_light[row].lamps_from, point, dir, d2, n, hits[row], surfaces[row], light_samples[sampled]);
+        let gives = lamp_gives(hit_light[row].lamps_from, point, dir, d2, n, hits[row], surfaces[row], light_samples[sampled], 0.0);
         if gives.cosine <= 0.0 { continue; }
         if !guided {
             let own = texel_guide(i, x, n);
@@ -1099,7 +1099,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
             var chosen_direct: GiHitDirect;
             for (var j = 0u; j < k; j++) {
                 let cand = light_samples[base_row + j];
-                let d = gi_hit_direct(surface, ray.dir, cand, sides);
+                let d = gi_hit_direct(surface, ray.dir, cand, sides, 0.0);
                 let w = select(0.0, luminance(d.light) * light_tree_holds(query, light_sample_light(cand)), d.lit);
                 if w > 0.0 {
                     sum_w += w;

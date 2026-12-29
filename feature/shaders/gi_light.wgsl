@@ -454,7 +454,7 @@ fn cell_lamps(e: RadianceCacheEntry, first: u32, seed: u32) -> CellLamps {
         let d2 = dot(to, to);
         if d2 < 1e-12 || dot(n, to) <= 0.0 { continue; }
         let dir = to / sqrt(d2);
-        let gives = lamp_gives(found.light, point, dir, d2, n, ray_hits[row], ray_surfaces[row], light_samples[found.row]);
+        let gives = lamp_gives(found.light, point, dir, d2, n, ray_hits[row], ray_surfaces[row], light_samples[found.row], GI_PATH_ROUGHNESS);
         if gives.cosine <= 0.0 { continue; }
         // The balance heuristic: this side's share over its density.
         let own = density_there(f32(CACHE_RAYS) * dot(n, dir) / PI, gives.face, dir, d2);
@@ -528,7 +528,7 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
             // A cache ray's light waits on no shadow ray; a probe's hit lit
             // on the spot keeps that it was, and whether its cell was new.
             pending.row = select(GI_NO_ROW, GI_ROW_INDEX | waiting, probe);
-            let direct = gi_hit_direct(ray_surfaces[row], ray.dir, sample, pending.light);
+            let direct = gi_hit_direct(ray_surfaces[row], ray.dir, sample, pending.light, GI_PATH_ROUGHNESS);
             pending.light = 0u;
             if direct.lit {
                 let p = ray.origin + ray.dir * ray_hits[row].t;
