@@ -12,7 +12,7 @@
 //
 // A texel's ray goes to one of them with probability `a` (evenly in the cone
 // round it, a place by its share), and by the cosine otherwise. It counts by
-// the density of the whole mixture along the way it went (`guide_density`),
+// the density of the whole mixture along the way it went (`guide_along`),
 // whichever drew it: the mean is what cosine rays alone have, whatever the
 // guide holds. No sample of a place is then larger than what it brings over
 // its share of the rays.
@@ -28,8 +28,9 @@
 // late frames, so a surface brighter than those round it keeps its light; a
 // ray's `guide_most`: by what the cosine's would bring) is taken from it and
 // owed to the cell's texels, which have it back as soon as
-// they can carry it, each by what it gets: no light is lost or paid twice, none
-// is a dot, and what lies in the shade stays there.
+// they can carry it, each by what it gets: none is paid twice or is a dot, and
+// what lies in the shade stays there. (The cell owes a part of what is taken of
+// light from nearer than it is wide, `guide_owed`; the rest is the texel's own.)
 //
 // What the cells hold and what a frame tells them are two buffers: every texel
 // reads the first and none of it is atomic, or a thousand texels would queue for
@@ -158,6 +159,8 @@ struct GuideCell {
 struct GuideAt {
     key: u32,
     middle: vec3<f32>,
+    // The cell's width.
+    size: f32,
     board: u32,
     board_middle: vec3<f32>,
 }
@@ -191,6 +194,7 @@ fn guide_cell_at(x: vec3<f32>, n: vec3<f32>, d: f32, texel: f32, space: u32, see
     return GuideAt(
         guide_key(q, level, kind),
         middle,
+        size,
         guide_key(on, level + GUIDE_BOARD, kind + GUIDE_IS_BOARD),
         (vec3<f32>(on) + 0.5) * wide,
     );
@@ -214,7 +218,10 @@ struct Guide {
     shares: array<f32, GUIDE_PLACES>,
     sum: f32,
     part: f32,
-    // `GuideCell`'s (`even` below 0: not known).
+}
+
+// What a cell's texels go by: `GuideCell`'s (`even` below 0: not known).
+struct GuideMean {
     even: f32,
     by_own: vec3<f32>,
     alike: vec3<f32>,
@@ -247,11 +254,7 @@ fn guide_place_at(cell: u32, k: u32) -> vec3<f32> {
 // `n`) uses it.
 fn guide_of(cell: u32, middle: vec3<f32>, x: vec3<f32>, n: vec3<f32>) -> Guide {
     var g: Guide;
-    g.even = -1.0;
     if cell == GUIDE_NONE { return g; }
-    if guide[cell].frames > 0u { g.even = guide[cell].even; }
-    g.by_own = vec3<f32>(guide[cell].by_own[0], guide[cell].by_own[1], guide[cell].by_own[2]);
-    g.alike = vec3<f32>(guide[cell].alike[0], guide[cell].alike[1], guide[cell].alike[2]);
     for (var k = 0u; k < GUIDE_PLACES; k++) {
         let share = guide[cell].places[k].share;
         if share <= 0.0 { continue; }
@@ -299,6 +302,18 @@ fn guide_at(at: GuideAt, cell: u32, x: vec3<f32>, n: vec3<f32>) -> Guide {
     return guide_of(guide_find(at.board), at.board_middle, x, n);
 }
 
+// What the texels of the cell `cell`, which `at` names, go by.
+fn guide_mean_at(at: GuideAt, cell: u32) -> GuideMean {
+    var by = cell;
+    if !guide_learned(cell) { by = guide_find(at.board); }
+    if by == GUIDE_NONE { return GuideMean(-1.0, vec3<f32>(0.0), vec3<f32>(0.0)); }
+    return GuideMean(
+        select(-1.0, guide[by].even, guide[by].frames > 0u),
+        vec3<f32>(guide[by].by_own[0], guide[by].by_own[1], guide[by].by_own[2]),
+        vec3<f32>(guide[by].alike[0], guide[by].alike[1], guide[by].alike[2]),
+    );
+}
+
 fn guide_in_cone(cone: vec4<f32>, dir: vec3<f32>) -> bool {
     let off = dir - cone.xyz;
     return cone.w > 0.0 && dot(off, off) <= 2.0 * cone.w;
@@ -308,18 +323,18 @@ fn guide_in_cone(cone: vec4<f32>, dir: vec3<f32>) -> bool {
 // that, the cell's mean counting for GUIDE_OWN frames more. One sample brings
 // GUIDE_MOST times it at most: a texel that gets more than its surroundings
 // raises its own limit within a few frames.
-fn guide_gets(g: Guide, level: f32, frames: f32) -> f32 {
-    return mix(g.even, level, frames / (frames + GUIDE_OWN));
+fn guide_gets(even: f32, level: f32, frames: f32) -> f32 {
+    return mix(even, level, frames / (frames + GUIDE_OWN));
 }
 
-// The most a ray sent by `g` brings a texel that gets `gets`. The guide leaves
-// the cosine 1 - `part` of the rays, so each counts 1 / (1 - `part`) times what
+// The most a ray brings a texel that gets `gets`, whose places get `part` of its
+// rays. The guide leaves the cosine 1 - `part` of them, so each counts 1 / (1 - `part`) times what
 // it would alone (3 at most): the limit is on what it would. By what it counts,
 // a wall that fills a sixth of a floor's view, which no cone holds whole, is over
 // it with every ray, and too well found to be learned as a place: its colour went
 // to all the floor round it.
-fn guide_most(g: Guide, gets: f32) -> f32 {
-    return GUIDE_MOST * gets / (1.0 - g.part);
+fn guide_most(part: f32, gets: f32) -> f32 {
+    return GUIDE_MOST * gets / (1.0 - part);
 }
 
 // The share of a sample's light it keeps (the rest is counted:
@@ -328,23 +343,39 @@ fn guide_keeps(most: f32, brings: f32) -> f32 {
     return select(1.0, most / brings, brings > most);
 }
 
-// The part a texel that gets `gets` has back of what was taken from the cell's.
-fn guide_given(g: Guide, gets: f32) -> vec3<f32> {
-    return g.by_own * gets + g.alike;
+// The part of what is taken from a ray that is owed to the texels of its cell,
+// `at`, where what it met is `far` away: what is near lights as wide a part of
+// the cell as it is far. The glass posts of a lantern light each other from a
+// finger's breadth, with a hundred times what is round them gets, and a wall
+// beside them had it all.
+fn guide_owed(at: GuideAt, far: f32) -> f32 {
+    return min(far / at.size, 1.0);
 }
 
-// The density (a solid angle) with which a surface's ray goes along unit `dir`,
-// where the surface's own way of drawing one (a cosine's, a lobe's) has density
-// `alone`.
-fn guide_density(g: Guide, alone: f32, dir: vec3<f32>) -> f32 {
-    var density = (1.0 - g.part) * alone;
-    if g.sum <= 0.0 { return density; }
-    var cones = g.cones;
-    var shares = g.shares;
+// The part a texel that gets `gets` has back of what was taken from the cell's.
+fn guide_given(mean: GuideMean, gets: f32) -> vec3<f32> {
+    return mean.by_own * gets + mean.alike;
+}
+
+// How a surface's ray goes along a direction: the density (a solid angle) it does
+// with, and the first of its places that holds it (GUIDE_PLACES: none).
+struct GuideAlong {
+    density: f32,
+    place: u32,
+}
+
+// A surface's ray along unit `dir`, where the surface's own way of drawing one (a
+// cosine's, a lobe's) has density `alone`.
+fn guide_along(g: ptr<function, Guide>, alone: f32, dir: vec3<f32>) -> GuideAlong {
+    var along = GuideAlong((1.0 - (*g).part) * alone, GUIDE_PLACES);
+    if (*g).sum <= 0.0 { return along; }
     for (var k = 0u; k < GUIDE_PLACES; k++) {
-        if guide_in_cone(cones[k], dir) { density += g.part * shares[k] / g.sum * guide_cone_density(cones[k]); }
+        let cone = (*g).cones[k];
+        if !guide_in_cone(cone, dir) { continue; }
+        along.density += (*g).part * (*g).shares[k] / (*g).sum * guide_cone_density(cone);
+        along.place = min(along.place, k);
     }
-    return density;
+    return along;
 }
 
 // The density of a ray sent into `cone`.
@@ -354,20 +385,19 @@ fn guide_cone_density(cone: vec4<f32>) -> f32 {
 
 // The place of `g` that `pick` (in [0, 1)) sends a ray to, `u` its place in
 // the cone; w 0: the cosine's.
-fn guide_draw(g: Guide, pick: f32, u: vec2<f32>) -> vec4<f32> {
-    if pick >= g.part { return vec4<f32>(0.0); }
-    var cones = g.cones;
-    var shares = g.shares;
-    var left = pick / g.part * g.sum;
+fn guide_draw(g: ptr<function, Guide>, pick: f32, u: vec2<f32>) -> vec4<f32> {
+    if pick >= (*g).part { return vec4<f32>(0.0); }
+    var left = pick / (*g).part * (*g).sum;
     var chosen = GUIDE_NONE;
     for (var k = 0u; k < GUIDE_PLACES; k++) {
-        if shares[k] <= 0.0 { continue; }
+        let share = (*g).shares[k];
+        if share <= 0.0 { continue; }
         chosen = k;
-        if left < shares[k] { break; }
-        left -= shares[k];
+        if left < share { break; }
+        left -= share;
     }
     if chosen == GUIDE_NONE { return vec4<f32>(0.0); }
-    let cone = cones[chosen];
+    let cone = (*g).cones[chosen];
     let less = u.x * cone.w;
     let across = sqrt(max(less * (2.0 - less), 0.0));
     let axis = cone.xyz;

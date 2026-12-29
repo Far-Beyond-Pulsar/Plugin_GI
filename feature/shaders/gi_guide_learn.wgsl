@@ -161,13 +161,14 @@ fn guide_tell_beside(cell: u32, counter: u32, brings: f32, over: vec3<f32>, u: f
     }
 }
 
-// What a ray of row `row` along `dir` brought (`brings`, a luminance; `over`,
+// What a ray of row `row` brought (`brings`, a luminance; `over`,
 // the light taken from it), one of a texel's that is `part` of its light
 // (`first`: the first of them, which counts the texel), told to cell `cell`, the
-// one `at` names, and counted by `counter` (`guide_counter`); `g`, the guide it
-// was sent by, `own` whether that was the cell's (its board's otherwise); `u`:
-// two draws; `frame`: this one. `gets`: `guide_gets`.
-fn guide_tell(cell: u32, counter: u32, at: GuideAt, g: Guide, own: bool, dir: vec3<f32>, brings: f32, over: vec3<f32>, part: f32, first: bool, gets: f32, row: u32, u: vec2<f32>, frame: u32) {
+// one `at` names, and counted by `counter` (`guide_counter`); `place`, the one of
+// the guide it was sent by that it went to (`GuideAlong`), `sent` the part of the
+// rays that guide's places get, `own` whether it was the cell's (its board's
+// otherwise); `u`: two draws; `frame`: this one. `gets`: `guide_gets`.
+fn guide_tell(cell: u32, counter: u32, at: GuideAt, place: u32, sent: f32, own: bool, brings: f32, over: vec3<f32>, part: f32, first: bool, gets: f32, row: u32, u: vec2<f32>, frame: u32) {
     if !(brings >= 0.0) || brings > 3e38 { return; }
     if cell != GUIDE_NONE {
         guide_tell_most(cell, brings);
@@ -191,17 +192,14 @@ fn guide_tell(cell: u32, counter: u32, at: GuideAt, g: Guide, own: bool, dir: ve
         if first { atomicAdd(&guide_told[counter].rays, u32(GUIDE_BOARD_RAY)); }
         return;
     }
-    var cones = g.cones;
-    for (var k = 0u; k < GUIDE_PLACES; k++) {
-        if guide_in_cone(cones[k], dir) {
-            if own {
-                atomicAdd(&guide_told[cell].place_light[k], light);
-                atomicMax(&guide_told[cell].place_find[k], guide_draw_word(w, u.y, row));
-            }
-            return;
+    if place < GUIDE_PLACES {
+        if own {
+            atomicAdd(&guide_told[cell].place_light[place], light);
+            atomicMax(&guide_told[cell].place_find[place], guide_draw_word(w, u.y, row));
         }
+        return;
     }
-    if guide[cell].even < 0.0 || brings * (1.0 - g.part) <= GUIDE_BRIGHT * guide[cell].even { return; }
+    if guide[cell].even < 0.0 || brings * (1.0 - sent) <= GUIDE_BRIGHT * guide[cell].even { return; }
     atomicAdd(&guide_told[cell].bright, light);
     atomicMax(&guide_told[cell].find, guide_draw_word(w, u.y, row));
     let board = guide_claim(at.board);

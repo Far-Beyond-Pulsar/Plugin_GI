@@ -96,7 +96,7 @@ const LAMPS_WEIGHED: u32 = 4;
 pub const OCCLUSION_START: f32 = 0.002;
 
 /// A kept ray's bytes (`GatherKept`).
-const KEPT_BYTES: u64 = 40;
+const KEPT_BYTES: u64 = 44;
 /// A texel's hit light's bytes (`GatherHitLight`).
 const HIT_LIGHT_BYTES: u64 = 40;
 
