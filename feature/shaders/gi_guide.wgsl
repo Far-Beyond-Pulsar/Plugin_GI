@@ -28,9 +28,10 @@
 // late frames, so a surface brighter than those round it keeps its light; a
 // ray's `guide_most`: by what the cosine's would bring) is taken from it and
 // owed to the cell's texels, which have it back as soon as
-// they can carry it, each by what it gets: none is paid twice or is a dot, and
-// what lies in the shade stays there. (The cell owes a part of what is taken of
-// light from nearer than it is wide, `guide_owed`; the rest is the texel's own.)
+// they can carry it, each by what its own rays kept of late: none is paid twice
+// or is a dot, and what lies in the shade stays there. (The cell owes a part of
+// what is taken of light from nearer than it is wide, `guide_owed`; the rest is
+// the texel's own.)
 //
 // What the cells hold and what a frame tells them are two buffers: every texel
 // reads the first and none of it is atomic, or a thousand texels would queue for
@@ -101,6 +102,9 @@ const GUIDE_OWN: f32 = 8.0;
 // fit). A cell that has long found nothing bright finds the sun a million times
 // over its unit: what is taken of it is told in steps this many times as wide.
 const GUIDE_TALL: f32 = 32768.0;
+// What a cell's rays keep tells who sees the light that is taken from them where it
+// is this part of it at least (1 over this; `guide_tells`).
+const GUIDE_TELLS: f32 = 8.0;
 // The rays a cell's board's mean counts for beside its own: a cell of few rays
 // would take one find of a thousand times its mean for its light.
 const GUIDE_PRIOR: f32 = 4096.0;
@@ -132,13 +136,13 @@ struct GuideCell {
     // it has learned from (at most GUIDE_FRAMES).
     unit: f32,
     frames: u32,
-    // What a ray's texel gets and what is taken of that, and what the texels
-    // say they get (`guide_gets`), all in the mean, the rays they are the means
-    // of (a frame's 1 / GUIDE_FRAMES less each frame), and the rays of a frame
-    // in the mean.
+    // What a ray's texel gets and what is taken of that, and what the texels'
+    // rays kept of late (`guide_tell_kept`), all in the mean, the rays they are
+    // the means of (a frame's 1 / GUIDE_FRAMES less each frame), and the rays of
+    // a frame in the mean.
     mean: f32,
     taken: f32,
-    gets: f32,
+    kept: f32,
     held: f32,
     rate: f32,
     // The light taken and not given back yet, and what of it a texel has back
@@ -146,8 +150,8 @@ struct GuideCell {
     owed: array<f32, 3>,
     rest: array<f32, 3>,
     // What the cell's texels go by, with the board's (GUIDE_PRIOR): the mean,
-    // and of what was taken the part that goes back by what a texel gets
-    // (`guide_gets`), over that, and the part all get alike.
+    // and of what was taken what goes back by what a texel's rays kept, over
+    // that, and to all alike.
     even: f32,
     by_own: array<f32, 3>,
     alike: array<f32, 3>,
@@ -352,9 +356,11 @@ fn guide_owed(at: GuideAt, far: f32) -> f32 {
     return min(far / at.size, 1.0);
 }
 
-// The part a texel that gets `gets` has back of what was taken from the cell's.
-fn guide_given(mean: GuideMean, gets: f32) -> vec3<f32> {
-    return mean.by_own * gets + mean.alike;
+// What a texel whose rays kept `kept` of late has back of what was taken from
+// the cell's (what they had back is not in it: a texel in the shade that once had
+// some would go on having it).
+fn guide_given(mean: GuideMean, kept: f32) -> vec3<f32> {
+    return mean.by_own * kept + mean.alike;
 }
 
 // How a surface's ray goes along a direction: the density (a solid angle) it does

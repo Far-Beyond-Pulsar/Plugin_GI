@@ -450,6 +450,66 @@ fn a_lit_box_converges_to_its_radiosity_solution() {
     }
 }
 
+/// A corridor lit at one end, whose marking reader sees the lit end alone (a
+/// camera that looks into a corner, a dark shop behind a street): most of
+/// the hits of the rays from a cell far down it are where the cache has no
+/// light. They count, by the probes' irradiance there: the cells keep the
+/// brute-force radiosity solution's light within 25% (what the probes, a metre
+/// apart in a corridor of 2.5 m, are off beside a wall). Left out of the mean, such a hit counts as bright as those at
+/// the lit end, which the cache holds, and the cells had 2.8 to 4.8 times their
+/// light.
+#[test]
+fn a_hit_without_a_cell_counts() {
+    let mut setup = Setup::default();
+    let c = setup.world_eye();
+    let (lo, hi) = (
+        c + DVec3::new(-1.25, -1.25, -1.5),
+        c + DVec3::new(1.25, 1.25, 7.5),
+    );
+    let light = c + DVec3::new(0.0, 0.5, -0.5);
+    setup.lights = vec![common::point_light(
+        (light - setup.origin).as_vec3(),
+        INTENSITY,
+        RANGE,
+    )];
+    let query = |offset: DVec3, normal: Vec3| CacheQuery {
+        world: c + offset,
+        normal,
+        space: space_of_slot(0),
+    };
+    let queries = vec![
+        query(DVec3::new(0.2, -1.25, 4.6), Vec3::Y),
+        query(DVec3::new(1.25, 0.2, 5.3), Vec3::NEG_X),
+        query(DVec3::new(-0.3, 1.25, 5.9), Vec3::NEG_Y),
+    ];
+    let Some(mut h) = harness(setup, vec![Shape::room(lo, hi, HALF)]) else {
+        return;
+    };
+    let mut marks = walls(lo, hi, 0.125, space_of_slot(0));
+    marks.retain(|m| m.world.z < lo.z + 3.0);
+    h.read_cache([queries.clone(), marks].concat(), true);
+    settle_first(&mut h, "the corridor's cells settle", queries.len());
+    let reads = mean_reads(&mut h, 128);
+    let truth = box_indirect(
+        lo,
+        hi,
+        f64::from(HALF),
+        (light, f64::from(INTENSITY), f64::from(RANGE)),
+        &queries
+            .iter()
+            .map(|q| (q.world, q.normal.as_dvec3()))
+            .collect::<Vec<_>>(),
+        4,
+    );
+    let of: Vec<f64> = reads
+        .iter()
+        .zip(&truth)
+        .map(|((_, indirect), want)| f64::from(indirect.x) / want)
+        .collect();
+    println!("of the radiosity solution {truth:.4?}: {of:.3?}");
+    assert!(of.iter().all(|of| (of - 1.0).abs() < 0.25), "{of:.3?}");
+}
+
 /// A plate 5 cm thick under the sun, black ground below and no sky: the
 /// plate's two sides at one place, read from 25 m away (the eye angle's cell
 /// there a metre wide, far wider than the plate), stay apart: the top holds

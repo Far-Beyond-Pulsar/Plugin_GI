@@ -294,7 +294,7 @@ fn reflect_ray(x: vec3<f32>, face: vec3<f32>, lobe: Lobe, along: vec3<f32>, widt
     let cone = scene_cone_in_space(
         scene_ray_cone(width, min(spread + max(lobe.alpha.x, lobe.alpha.y), REFLECT_SPREAD_LIMIT), RAY_MASK_ALL),
         space);
-    return SceneRay(x + face * scene_surface_offset(x, width), GI_RAY_REACH, direction, cone);
+    return SceneRay(x + face * scene_surface_offset(x, 0.0), GI_RAY_REACH, direction, cone);
 }
 
 // Whether `lobe` is wide enough to find a small bright place by chance: wider
@@ -577,7 +577,7 @@ fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegm
     // The rest of the way: the hit lit here.
     let own = 1.0 - seen.a;
     let lit = gi_hit_light(at, ray.dir, footprint, surfaces[i], space, false, true, true, true, true);
-    out.light = lit.reflected + lit.emitted;
+    out.light = lit.reflected + lit.unlit * lit.probed + lit.emitted;
     let face = scene_surface_face(surfaces[i]);
     let v = -ray.dir;
     let s = bsdf_facing(scene_surface_unpack(surfaces[i]), face, v);
@@ -851,7 +851,8 @@ fn reflect_limited(i: u32, p: vec2<i32>, sent: u32, far: f32, brings: vec3<f32>)
     let gets = max(mean.even, 0.0);
     let y = light_luminance(brings);
     let keeps = guide_keeps(guide_most(part, gets), y);
-    guide_tell(cell, counter, at, (sent >> 14u) & 0xfu, part, guide_learned(sent_by), y, brings * (guide_owed(at, far) * (1.0 - keeps)), 1.0, true, gets, i, vec2<f32>(choice(i, 2u), choice(i, 3u)), reflect_frame.info.y);
+    guide_tell(cell, counter, at, (sent >> 14u) & 0xfu, part, guide_learned(sent_by), y, brings * (guide_owed(at, far) * (1.0 - keeps)), 1.0, true, i, vec2<f32>(choice(i, 2u), choice(i, 3u)), reflect_frame.info.y);
+    guide_tell_kept(counter, gets, choice(i, 4u));
     return keeps * brings + guide_given(mean, gets);
 }
 

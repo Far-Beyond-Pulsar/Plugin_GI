@@ -263,8 +263,7 @@ fn a_bumped_surface_takes_no_light_of_the_probes_from_under_its_face() {
 /// What a hit sends back of a lamp's light goes where its surface throws it. The specular lobe's part
 /// was sent out evenly: the metal shade that holds a lamp gave a third of a bar's first bounce to corners
 /// that see it from the side. Over every way the light may come from it is still all of the surface's
-/// reflectance (however smooth: a mirror's lobe is widened, not dimmed), and a rough surface's is the
-/// frame's BSDF, which the path tracer goes by.
+/// reflectance, and from anywhere it is the frame's BSDF, which the path tracer goes by.
 #[test]
 fn a_hit_throws_a_lamp_s_light_where_its_surface_does() {
     let Some(gpu) = device() else {
@@ -286,7 +285,6 @@ fn a_hit_throws_a_lamp_s_light_where_its_surface_does() {
         line("const GI_SIDE_NEAR:"),
         line("const GI_SIDE_FAR:"),
         line("const GI_SIDE_LOBE:"),
-        line("const GI_PATH_ROUGHNESS:"),
         "struct GiHitDirect { light: vec3<f32>, side: vec3<f32>, lit: bool }".to_string(),
         function(&hit, "gi_hit_direct"),
         function(&hit, "gi_hit_direct_with"),
@@ -294,7 +292,7 @@ fn a_hit_throws_a_lamp_s_light_where_its_surface_does() {
 @group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
 
 // A copper's, a varnish's and a plaster's: metalness and roughness.
-const SURFACES = array<vec2<f32>, 4>(vec2<f32>(1.0, 0.05), vec2<f32>(1.0, 0.8), vec2<f32>(0.0, 0.1), vec2<f32>(0.0, 0.9));
+const SURFACES = array<vec2<f32>, 4>(vec2<f32>(1.0, 0.3), vec2<f32>(1.0, 0.8), vec2<f32>(0.0, 0.3), vec2<f32>(0.0, 0.9));
 
 fn lamp(way: vec3<f32>) -> LightSample {
     return LightSample(vec3<f32>(1.0), 1.0, scene_pack_unit(way), 0.0, 0u, 1u);
@@ -313,14 +311,14 @@ fn main() {
             let z = (f32(i / 256u) + 0.5) / 128.0;
             let a = 2.0 * PI * (f32(i % 256u) + 0.5) / 256.0;
             let l = vec3<f32>(sqrt(1.0 - z * z) * vec2<f32>(cos(a), sin(a)), z);
-            sum += gi_hit_direct(row, -v, lamp(l), GI_SIDE_NEAR).light.x;
+            sum += gi_hit_direct(row, -v, lamp(l), GI_SIDE_NEAR, 0.0).light.x;
         }
         out[4u * k] = vec4<f32>(sum * 2.0 * PI / (128.0 * 256.0), bsdf_directional_albedo(s, v.z).x, 0.0, 0.0);
         // A lamp straight above it, seen from 10, 40 and 75 degrees.
         let angles = array<f32, 3>(0.1745, 0.6981, 1.309);
         for (var j = 0u; j < 3u; j++) {
             let w = vec3<f32>(sin(angles[j]), 0.0, cos(angles[j]));
-            out[4u * k + 1u + j] = vec4<f32>(gi_hit_direct(row, -w, lamp(n), GI_SIDE_NEAR).light.x, bsdf_eval(s, w, n).x, 0.0, 0.0);
+            out[4u * k + 1u + j] = vec4<f32>(gi_hit_direct(row, -w, lamp(n), GI_SIDE_NEAR, 0.0).light.x, bsdf_eval(s, w, n).x, 0.0, 0.0);
         }
     }
 }
@@ -344,10 +342,9 @@ fn main() {
         .iter()
         .enumerate()
     {
-        // (A widened metal reflects some of it twice, and keeps a little more: a twentieth here.)
         let [all, albedo, ..] = v[4 * k];
         assert!(
-            (all / albedo - 1.0).abs() < 0.08,
+            (all / albedo - 1.0).abs() < 0.03,
             "{name}: {all} of all the light, not {albedo}"
         );
         let [near, middle, side] = [1, 2, 3].map(|j| v[4 * k + j]);
@@ -360,14 +357,13 @@ fn main() {
                 near[0]
             );
         }
-        // Rougher than the least a path ends on: the path tracer's.
-        if k % 2 == 1 {
-            for [have, want, ..] in [near, middle, side] {
-                assert!(
-                    (have / want - 1.0).abs() < 0.1,
-                    "{name}: {have}, not {want}"
-                );
-            }
+        // From everywhere the path tracer's (the row holds the roughness in 8 bits:
+        // half a step at 0.3 is 3% of the lobe's peak).
+        for [have, want, ..] in [near, middle, side] {
+            assert!(
+                (have / want - 1.0).abs() < 0.04,
+                "{name}: {have}, not {want}"
+            );
         }
     }
 }
