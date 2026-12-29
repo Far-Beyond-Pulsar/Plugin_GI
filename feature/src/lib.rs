@@ -12,7 +12,8 @@
 //! 1. [`GiPass`]: the probes that came into the clipmap reset, this frame's
 //!    probe rays into GI's stream ([`gi_stream`]).
 //! 2. [`RadianceCache`]: the cells no reader marked lately evicted, this
-//!    frame's cells to light listed, their rays after the probes'.
+//!    frame's cells to light listed, their rays after the probes', and the
+//!    rays that leave from the lamps for them.
 //! 3. The kinds' tracers answer the stream (`stream::trace`): each ray's
 //!    nearest hit and its surface.
 //! 4. [`GiLightPass`]: every hit's light from the cache (a probe's hit all of
@@ -90,35 +91,45 @@ pub use helio_gi_api::{
 
 /// GI's rays (`SceneRay`, a row a ray): the probes' first, probe-major (64 a
 /// probe in update-list order, `MAX_RAYS` at most), then the radiance
-/// cache's (`CacheConfig::rays` at most, `cache::RAYS_PER_CELL` a cell): the
+/// cache's (`CacheConfig::rays` at most, `cache::RAYS_PER_CELL` a cell), then
+/// the lamps' for its cells (`gi_lamps.wgsl`, `gather::LAMP_RAYS`): the
 /// nearest hit and its surface, one stream so every tracer's fixed cost a
 /// stream (a dispatch a volume, a binned material pass a program) is paid
 /// once. Not runs: each probe ray starts behind its probe along its own
 /// direction (`gi_update.wgsl`), and a stream's runs are the whole stream's.
 pub fn gi_stream(config: &GiConfig) -> Stream {
-    Stream::new("gi", RayClass::Nearest, MAX_RAYS + config.cache.rays)
-        .with_detail(SurfaceDetail::Diffuse)
+    Stream::new(
+        "gi",
+        RayClass::Nearest,
+        MAX_RAYS + config.cache.rays + gather::LAMP_RAYS,
+    )
+    .with_detail(SurfaceDetail::Diffuse)
 }
 
 /// The shadow rays of GI's stream's hits: toward each cache ray's hit's
 /// light sample and its cell's, and each probe ray's hit's lit on the spot,
 /// as many rows as there are such rays this frame, packed from 0 (the shadow
 /// pass writes the count on the GPU), at most two a cache ray and one a
-/// probe ray.
+/// probe ray; and toward the lamps' side of the cells' light (`gi_lamps.wgsl`):
+/// one a cell, one a cache ray whose hit is close to a lamp with an extent and
+/// one a lamps' ray that met what such a lamp lights.
 pub fn shadow_stream(cache: &CacheConfig) -> Stream {
     Stream::new(
         "radiance_cache_shadow",
         RayClass::Occlusion,
-        MAX_RAYS + 2 * cache.rays,
+        MAX_RAYS + 3 * cache.rays + cache.cells() + gather::LAMP_RAYS,
     )
 }
 
 /// GI's stream's hits asking the frame for one light sample each:
 /// a cache ray's at its hit and at its cell, a probe ray's hit the cache has
-/// no light for (lit on the spot); as many queries as that this frame,
-/// packed from 0 (the light pass writes the count on the GPU).
+/// no light for (lit on the spot), a lamps' ray's; as many queries as
+/// that this frame, packed from 0 (the light pass writes the count on the GPU).
 pub fn light_batch(cache: &CacheConfig) -> LightBatch {
-    LightBatch::new("radiance_cache", MAX_RAYS + 2 * cache.rays)
+    LightBatch::new(
+        "radiance_cache",
+        MAX_RAYS + 2 * cache.rays + gather::LAMP_RAYS,
+    )
 }
 
 /// The density questions about the cache rays' and probe hits' emissions
@@ -194,6 +205,15 @@ const GI_RAYS_SNIPPET: helio_core::shader::ShaderSnippet =
 /// the pixels' rays) lights its hits with.
 pub(crate) const GI_HIT_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use gi_hit", "../shaders/gi_hit.wgsl");
+
+/// What the frame's lamps light close by, found from the lamps
+/// (`gi_lamps.wgsl`, `//!use gi_lamps`): for the pixels' gather and for the
+/// radiance cache's cells.
+pub(crate) const GI_LAMPS_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use gi_lamps", "../shaders/gi_lamps.wgsl");
+/// What the points those rays met send to a surface (`gi_lamps_lit.wgsl`).
+pub(crate) const GI_LAMPS_LIT_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use gi_lamps_lit", "../shaders/gi_lamps_lit.wgsl");
 
 /// Frames after its first scheduled update that a probe is updated again. A
 /// probe that came in is the first to look where it looks: its hits make the
@@ -1517,20 +1537,36 @@ mod tests {
         let config = GiConfig::default();
         let rays = gi_stream(&config);
         assert_eq!(rays.class, RayClass::Nearest);
-        // Every probe ray, then the cache's.
-        assert_eq!(rays.capacity, MAX_RAYS + config.cache.rays);
+        // Every probe ray, then the cache's, then the lamps'.
+        let lamps = gather::LAMP_RAYS;
+        assert_eq!(rays.capacity, MAX_RAYS + config.cache.rays + lamps);
         assert_eq!(rays.run, 1);
         let shadows = shadow_stream(&config.cache);
         assert_eq!(shadows.run, 1);
         assert_eq!(shadows.class, RayClass::Occlusion);
         // Two shadow rays and two light queries a cache ray at most (its
-        // hit's and its cell's), one a probe ray (its hit lit on the spot).
-        assert_eq!(shadows.capacity, MAX_RAYS + 2 * config.cache.rays);
+        // hit's and its cell's), one a probe ray (its hit lit on the spot) and
+        // one a lamps' ray; and the ways between hits, cells and lamps.
+        let ways = config.cache.rays + config.cache.cells();
+        assert_eq!(
+            shadows.capacity,
+            MAX_RAYS + 2 * config.cache.rays + ways + lamps
+        );
         assert_eq!(
             light_batch(&config.cache).capacity,
-            MAX_RAYS + 2 * config.cache.rays
+            MAX_RAYS + 2 * config.cache.rays + lamps
         );
         assert_ne!(rays.rays, shadows.rays);
+        assert!(GI_LAMPS_SNIPPET
+            .source
+            .contains(&format!("const LAMP_RAYS: u32 = {lamps}u;")));
+        assert_eq!(
+            GI_RAYS_SNIPPET
+                .source
+                .split_once("struct CachePending {")
+                .map(|(_, rest)| 4 * rest.split_once('}').unwrap().0.matches(",\n").count() as u64),
+            Some(cache::CELL_PENDING_BYTES)
+        );
     }
 }
 
