@@ -890,6 +890,56 @@ fn a_light_switched_off_leaves_the_cache_within_a_bound() {
     assert!(frames <= bound, "{frames} frames, bound {bound}");
 }
 
+/// The budgets are a rate: after as many seconds at 165 Hz as at 60, a box a
+/// lamp just lit takes no more rays a second and holds the same light.
+#[test]
+fn a_faster_frame_has_its_share_of_the_budgets() {
+    /// Seconds until every probe that came in has had its first updates.
+    const STARTS: f32 = 2.0;
+    const MEASURED: f32 = 1.0;
+    let measure = |rate: f32| {
+        let (setup, b) = lit_box_setup(DVec3::new(1000.0, 2.0, -500.0));
+        let mut h = harness(setup, vec![Shape::room(b.lo, b.hi, HALF)])?;
+        h.graph.set_delta_time(1.0 / rate);
+        h.read_cache(
+            [
+                b.queries.clone(),
+                walls(b.lo, b.hi, 0.125, space_of_slot(0)),
+            ]
+            .concat(),
+            true,
+        );
+        h.frames((STARTS * rate) as usize);
+        let mut rays = 0;
+        for _ in 0..(MEASURED * rate) as usize {
+            rays += h.frame_stats().get("rays.gi").unwrap_or(0);
+        }
+        let light: Vec<Vec3> = mean_reads(&mut h, (0.25 * rate) as usize)[..b.queries.len()]
+            .iter()
+            .map(|(d, i)| *d + *i)
+            .collect();
+        println!("{rate} Hz: {} rays a frame", rays as f32 / rate / MEASURED);
+        Some((rays as f32, light))
+    };
+    let (Some(slow), Some(fast)) = (measure(60.0), measure(165.0)) else {
+        return;
+    };
+    // Fewer where cells the budget has room for settled in fewer seconds.
+    assert!(
+        fast.0 < 1.05 * slow.0,
+        "{} rays in {MEASURED} s at 165 Hz, {} at 60",
+        fast.0,
+        slow.0
+    );
+    // The indirect light's own bound (the lit box's test).
+    for (f, s) in fast.1.iter().zip(&slow.1) {
+        assert!(
+            (*f - *s).abs().max_element() < 0.1 * s.max_element(),
+            "{f} at 165 Hz, {s} at 60"
+        );
+    }
+}
+
 /// A furnace: a room 100 m across glowing with radiance 1 and reflecting
 /// nothing, so every update of every cell is exactly pi; reads at four of
 /// its walls.

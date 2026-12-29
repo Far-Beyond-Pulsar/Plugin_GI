@@ -10,7 +10,7 @@ use helio_gi_api::{
     Clipmap, GpuFrame, DEFAULT_FINEST_SPACING, GI_COMMON_SNIPPET, GI_SAMPLE_SNIPPET, LEVEL_PROBES,
     PROBES, PROBE_WORDS,
 };
-use helio_pass_gi::RAYS;
+use helio_pass_gi::{MAX_UPDATES, RAYS};
 use wgpu::util::DeviceExt;
 
 /// A probe's updates: enough that its distances have settled.
@@ -21,6 +21,8 @@ const LEVELS: u32 = 3;
 /// A radiance of 1 (`scene_pack_radiance`).
 const ONE: u32 = 256 | 256 << 9 | 256 << 18 | 16 << 27;
 const NO_ROW: u32 = u32::MAX;
+/// Where `gi_lists` says how many probes update (`GI_LIST_COUNT`).
+const LIST_COUNT: usize = (MAX_UPDATES + PROBES + MAX_UPDATES) as usize;
 
 /// A closed room, its walls `thick` and black, in a world of radiance 1.
 struct Room {
@@ -133,8 +135,10 @@ fn integrated(gpu: &Gpu, eye: DVec3, rooms: &[Room]) -> [wgpu::Buffer; 2] {
     );
     let integrate = pipeline(gpu, &module, "gi_integrate");
     let probes = storage(gpu, &vec![0; (PROBES * PROBE_WORDS * 4) as usize]);
-    let list: Vec<u32> = (0..LEVELS * LEVEL_PROBES).collect();
+    let mut list: Vec<u32> = (0..LEVELS * LEVEL_PROBES).collect();
     let places: Vec<DVec3> = list.iter().map(|&i| clipmap.position(i)).collect();
+    list.resize(LIST_COUNT, 0);
+    list.push(places.len() as u32);
     let list = storage(gpu, bytemuck::cast_slice(&list));
     let shadow_hits = storage(gpu, &[0; 16]);
     let answered = storage(gpu, bytemuck::cast_slice(&[1u32; 4]));
@@ -164,7 +168,6 @@ fn integrated(gpu: &Gpu, eye: DVec3, rooms: &[Room]) -> [wgpu::Buffer; 2] {
             bytemuck::bytes_of(&GpuFrame {
                 levels: clipmap.levels(eye),
                 rotation: q,
-                updated: places.len() as u32,
                 ..bytemuck::Zeroable::zeroed()
             }),
         );

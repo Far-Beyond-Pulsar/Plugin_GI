@@ -180,7 +180,7 @@ fn lamp_rays_count(cached: u32) -> u32 {
 @compute @workgroup_size(64)
 fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let probe = wg.x < GI_MAX_UPDATES;
-    if probe && wg.x >= frame_gi.updated { return; }
+    if probe && wg.x * GI_RAYS >= cache_plan[CACHE_PLAN_ROW] { return; }
     if li == 0u {
         atomicStore(&w_rows, 0u);
         atomicStore(&w_pdf_rows, 0u);
@@ -215,7 +215,7 @@ fn gi_light(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
         r = first + li;
         live = r < cached;
         lamp = !live && r - cached < lamp_rays_count(cached);
-        row = frame_gi.updated * GI_RAYS + r;
+        row = cache_plan[CACHE_PLAN_ROW] + r;
         if live {
             let ray = gi_rays[row];
             origin = ray.origin - eye;
@@ -457,7 +457,7 @@ fn cell_lamps(e: RadianceCacheEntry, first: u32, seed: u32) -> CellLamps {
 @compute @workgroup_size(64)
 fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let probe = wg.x < GI_MAX_UPDATES;
-    if probe && wg.x >= frame_gi.updated { return; }
+    if probe && wg.x * GI_RAYS >= cache_plan[CACHE_PLAN_ROW] { return; }
     if li == 0u {
         atomicStore(&w_rows, 0u);
         w_cache = cache_rays_count();
@@ -469,7 +469,7 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
     let r = first + li;
     let live = probe || r < cached;
     let lamp = !live && r - cached < lamps;
-    let row = select(frame_gi.updated * GI_RAYS + r, wg.x * GI_RAYS + li, probe);
+    let row = select(cache_plan[CACHE_PLAN_ROW] + r, wg.x * GI_RAYS + li, probe);
     var pending = GiPending(0u, 0u, 0.0, GI_NO_ROW);
     var cell = gi_cell_none();
     // Up to four shadow rays: the hit's, the hit's way to its lamp, the cell's,
@@ -579,7 +579,7 @@ fn gi_shadow(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
         }
         if !probe && r % CACHE_RAYS == 0u && lamps > 0u && space == lamps_space() {
             let e = radiance_cache_entries[cache_list[r / CACHE_RAYS]];
-            let brings = cell_lamps(e, frame_gi.updated * GI_RAYS + cached, frame_hash(row ^ gi_trace.info.x ^ 0x5bd1e995u));
+            let brings = cell_lamps(e, cache_plan[CACHE_PLAN_ROW] + cached, frame_hash(row ^ gi_trace.info.x ^ 0x5bd1e995u));
             if any(brings.light > vec3<f32>(0.0)) {
                 // As far off its surface as its own rays start.
                 let x = radiance_cache_entry_point(e);
