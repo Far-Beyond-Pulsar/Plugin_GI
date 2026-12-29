@@ -21,7 +21,7 @@ use helio_mats::host_rows::MaterialComponent;
 use helio_mesh_host::ray_proxies::{VgRayProxySettings, VirtualGeometryMesh};
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_mesh_host::{MeshComponent, StaticObjectComponent};
-use helio_pass_gi::{Clipmap, GiPass, LEVEL_PROBES, PROBE_WORDS};
+use helio_pass_gi::{Clipmap, LEVEL_PROBES, PROBE_WORDS};
 use helio_vg_stream::{content_words, VgRuntime, VgeoBytes, VgeoSource};
 use pulsar_scenedb::{Entity, World};
 

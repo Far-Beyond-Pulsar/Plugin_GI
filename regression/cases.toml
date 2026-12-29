@@ -1,5 +1,5 @@
 # The GI plugin's render regression cases: Pulsar-Native's `tools/render_regress`
-# (`just render-regress`; Pulsar `.agents/RENDER_REGRESSION.md`) runs each as its
+# (`just render-regress`; Pulsar `docs/public/docs/engine-dev/rendering/render-regression.md`) runs each as its
 # own GPU run of a gi-examples executable and measures its frames. `refs/<case>/`
 # holds the stored values (`expect.toml`: reference, noise floor, tolerance) and
 # the reduced reference images; `render_regress bless <case>` refreshes them.
@@ -82,8 +82,7 @@ guards = """
 The interior at GI's default quality (per-pixel indirect diffuse, the radiance
 cache, the denoiser): view 23, 64 frames 16 apart from frame 2000 averaged, against the
 path tracer and its stored image. Catches the denoiser losing the mean, the
-gather's reservoir weighed at a receiver other than the one its sample was
-taken at (r3's 1.095 of the reference against 1.024), the cache's cells or its
+gather's two ways to a lamp's light not adding up to one, the cache's cells or its
 hits' share moving.
 Not in the gate (run it by name): when it was stored GI's probe schedule followed
 read-backs, so the state at a frame depended on the machine's timing (on a
@@ -170,6 +169,24 @@ type = "log"
 id = "gpu_graphics_ms"
 prefix = "[timings] __graph_graphics "
 report_only = true
+
+[[case]]
+name = "gi_lamp_room"
+guards = """
+A panelled room lit by lamps in glass lanterns, the camera standing still: 16
+frames 40 apart (raw colour, view 250), so that the light's slow drift is in the
+mean. Catches light cut from the glass a centimetre from a lamp and given to what
+is near it: the counter's end glowed. Small (320x180): the glass is thinner than a
+pixel, where most of that came from."""
+exe = "lamp_room"
+package = "gi-examples"
+timeout_s = 600
+env = { HELIO_WINDOW_WIDTH = "320", HELIO_WINDOW_HEIGHT = "180", HELIO_DEBUG_MODE = "250", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "200", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_EVERY = "40" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
 
 [[case]]
 name = "gi_cathedral_reference_direct"

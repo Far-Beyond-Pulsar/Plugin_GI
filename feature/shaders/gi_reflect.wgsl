@@ -16,6 +16,8 @@
 //!use frame_hash
 //!use gi_rays
 //!use gi_hit
+//!use gi_guide
+//!use gi_guide_learn
 // Traced reflections (README.md, "Reflections"): a ray a block of internal
 // pixels along a direction drawn from the pixel's specular lobe,
 // followed from smooth surface to smooth surface for the bounces the settings
@@ -34,7 +36,8 @@
 //
 // - `reflect_rays` (a texel): its traced pixel's ray into the stream
 //   `gi_reflections`: a visible normal of the pixel's GGX lobe (Dupuy and
-//   Benyoub 2023), the view mirrored about it. No ray for the sky, a pixel a
+//   Benyoub 2023), the view mirrored about it, or into one of the places
+//   such rays have learned light comes from (`reflect_guide`). No ray for the sky, a pixel a
 //   remap drew, or a surface rougher than the traced limit: that texel's path
 //   holds no sample from the start, and the stream has no row for it.
 // - `reflect_bounce` (a ray, once a bounce): what bounce `REFLECT_BOUNCE`'s
@@ -85,7 +88,7 @@ struct ReflectOwnHit {
     // rgb: path throughput * own_scale before direct light; w: traced_spec_share.
     direct: vec4<f32>,
     // x: texel, y: sides | (space << 16u), z: shadow ray row (`REFLECT_NONE` if none),
-    // w: next node in the texel's `hit_head` list.
+    // w: next node in the texel's list (`ReflectKept::hits`).
     links: vec4<u32>,
     surface: SceneSurface,
 }
@@ -103,10 +106,19 @@ struct ReflectPath {
     // The pixel's own ray's hit distance (65504: the sky); below zero: no
     // sample.
     distance: f32,
-    // The share of the next ray's light that reaches the pixel.
+    // The share of the next ray's light that reaches the pixel (its own ray's:
+    // what it counts by the way it was drawn).
     throughput: vec3<f32>,
     // The pixel's own ray's direction (`scene_pack_unit`).
     direction: u32,
+}
+
+// What a texel keeps beside its path: the first of its hits that light themselves
+// (`ReflectOwnHit::links`; REFLECT_NONE: none), and how its ray was sent
+// (`sent_pack`).
+struct ReflectKept {
+    hits: atomic<u32>,
+    sent: u32,
 }
 
 @group(0) @binding(0) var<uniform> reflect_frame: ReflectFrame;
@@ -150,6 +162,8 @@ struct ReflectPath {
 @group(0) @binding(30) var previous_normal: texture_2d<f32>;
 @group(0) @binding(31) var<uniform> history_reprojection: HistoryReprojection;
 @group(0) @binding(32) var<storage, read_write> ray_origins: array<u32>;
+// The hits of the rays being written: none yet, a row with its ray.
+@group(0) @binding(52) var<storage, read_write> ray_hits: array<SceneHit>;
 @group(0) @binding(33) var<storage, read_write> light_header: array<atomic<u32>, 4>;
 @group(0) @binding(34) var<storage, read_write> light_queries: array<LightQuery>;
 @group(0) @binding(35) var<storage, read> light_samples: array<LightSample>;
@@ -158,10 +172,16 @@ struct ReflectPath {
 @group(0) @binding(38) var<storage, read_write> shadow_hits: array<SceneHit>;
 @group(0) @binding(40) var<storage, read_write> shadow_header: array<atomic<u32>, 4>;
 @group(0) @binding(41) var<storage, read> shadow_answers: array<SceneHit>;
-@group(0) @binding(42) var<storage, read_write> hit_head: array<atomic<u32>>;
+@group(0) @binding(42) var<storage, read_write> kept: array<ReflectKept>;
 // The frame's indirect diffuse (`helio_frame_api::lighting::INDIRECT_DIFFUSE`),
 // or one empty element.
 @group(0) @binding(43) var<storage, read> indirect_diffuse: array<vec2<u32>>;
+// The drawn face at a pixel (`history::FACE`, `history_face`).
+@group(0) @binding(46) var surface_face: texture_2d<u32>;
+// Where the reflections' light comes from in each part of the scene
+// (`gi_guide`), and what this frame's rays tell of it.
+@group(0) @binding(47) var<storage, read_write> guide: array<GuideCell>;
+@group(0) @binding(48) var<storage, read_write> guide_told: array<GuideTold>;
 
 // The share of the screen, from its border, over which a hit goes from its
 // own lighting to the screen's colour, so nothing switches at the edge.
@@ -217,7 +237,7 @@ fn reflect_traced_share(roughness: f32) -> f32 {
 fn reflect_probes(at: vec3<f32>, v: vec3<f32>, n: vec3<f32>, roughness: f32, own: vec4<f32>) -> vec4<f32> {
     let dominant = normalize(mix(reflect(-v, n), n, roughness * roughness));
     if own.w < 1.0 { return gi_irradiance_filled(at, dominant); }
-    let probes = gi_irradiance_turned(at, n, dominant, true);
+    let probes = gi_irradiance_turned(at, n, n, dominant, true);
     let here = light_luminance(own.rgb);
     let theirs = light_luminance(probes.irradiance.rgb);
     var share = 1.0;
@@ -225,24 +245,100 @@ fn reflect_probes(at: vec3<f32>, v: vec3<f32>, n: vec3<f32>, roughness: f32, own
     return vec4<f32>(max(own.rgb + share * (probes.turned - probes.irradiance.rgb), vec3<f32>(0.0)), 1.0);
 }
 
-// A reflection ray off surface `s` at frame point `x` seen from `v`, started
-// off the surface along `off`: the view mirrored about a visible normal of its
-// lobe drawn by `u`, a cone `width` wide there that spreads by what the lobe
-// adds to `spread`, in coordinate space `space`.
-fn reflect_ray(x: vec3<f32>, off: vec3<f32>, s: SurfaceData, v: vec3<f32>, u: vec2<f32>, width: f32, spread: f32, space: u32) -> SceneRay {
+// Surface `s`'s specular lobe seen from `v`.
+struct Lobe {
+    frame: BsdfFrame,
+    view: vec3<f32>,
+    alpha: vec2<f32>,
+}
+
+fn lobe_of(s: SurfaceData, v: vec3<f32>) -> Lobe {
     let frame = bsdf_frame(s);
-    let local = bsdf_local_view(frame, v);
-    let alpha = bsdf_alphas(s);
-    let h = bsdf_sample_visible_normal(local, alpha, u);
-    var wi = reflect(-local, h);
+    return Lobe(frame, bsdf_local_view(frame, v), bsdf_alphas(s));
+}
+
+// The view mirrored about a visible normal of `lobe` drawn by `u`.
+fn lobe_draw(lobe: Lobe, u: vec2<f32>) -> vec3<f32> {
+    let h = bsdf_sample_visible_normal(lobe.view, lobe.alpha, u);
+    var wi = reflect(-lobe.view, h);
     // A microfacet that turns the ray under the surface carries no light:
     // the mirror's direction stands for it.
-    if wi.z <= 1e-3 { wi = reflect(-local, vec3<f32>(0.0, 0.0, 1.0)); }
-    let direction = normalize(bsdf_to_world(frame, wi));
+    if wi.z <= 1e-3 { wi = reflect(-lobe.view, vec3<f32>(0.0, 0.0, 1.0)); }
+    return normalize(bsdf_to_world(lobe.frame, wi));
+}
+
+// The density (a solid angle) with which `lobe_draw` goes along unit `dir`.
+fn lobe_density(lobe: Lobe, dir: vec3<f32>) -> f32 {
+    let wi = bsdf_to_local(lobe.frame, dir);
+    if wi.z <= 0.0 { return 0.0; }
+    return bsdf_visible_normal_pdf(lobe.view, wi, lobe.alpha);
+}
+
+// The ray along `direction` off a surface at frame point `x`, started off the
+// drawn face (its normal `face`, on the viewer's side), a cone `width` wide
+// there that spreads by what the lobe adds to `spread`, in coordinate space
+// `space`.
+//
+// A normal map or smoothed normals can mirror the view into the drawn face:
+// from there a ray meets the surface it left, and a floor shows its own light
+// along every bump. Such a ray goes on as the face mirrors it, close over the
+// surface, where Cycles bends the normal to send it
+// (`ensure_valid_specular_reflection`).
+fn reflect_ray(x: vec3<f32>, face: vec3<f32>, lobe: Lobe, along: vec3<f32>, width: f32, spread: f32, space: u32) -> SceneRay {
+    var direction = along;
+    let over = dot(direction, face);
+    if over < 0.0 { direction -= 2.0 * over * face; }
     let cone = scene_cone_in_space(
-        scene_ray_cone(width, min(spread + max(alpha.x, alpha.y), REFLECT_SPREAD_LIMIT), RAY_MASK_ALL),
+        scene_ray_cone(width, min(spread + max(lobe.alpha.x, lobe.alpha.y), REFLECT_SPREAD_LIMIT), RAY_MASK_ALL),
         space);
-    return SceneRay(x + off * scene_surface_offset(x, width), GI_RAY_REACH, direction, cone);
+    return SceneRay(x + face * scene_surface_offset(x, width), GI_RAY_REACH, direction, cone);
+}
+
+// Whether `lobe` is wide enough to find a small bright place by chance: wider
+// than what one find stands for. A narrower one finds the same as its
+// neighbours every time.
+fn lobe_is_wide(lobe: Lobe) -> bool {
+    return max(lobe.alpha.x, lobe.alpha.y) > GUIDE_REACH;
+}
+
+// The cell of the reflections' guide that texel `i` uses this frame at surface
+// point `x` (normal `n`; README.md, "Reflections").
+fn texel_cell(i: u32, x: vec3<f32>, n: vec3<f32>) -> GuideAt {
+    return guide_cell_at(x, n, distance(x, reflect_frame.eye.xyz), reflect_frame.tuning.y * f32(reflect_frame.info.x),
+        reflect_frame.info.w, i ^ frame_hash(reflect_frame.info.y ^ 0x2545f491u));
+}
+
+// The guide `g` as `lobe` uses it. A rough lobe finds a small bright place (a
+// sunlit spot, a window at its edge) as rarely as the gather's cosine does, and
+// each find was a pale dot. A place wider than the lobe is there gets no rays: the
+// lobe's own find it.
+fn lobe_guide(g: ptr<function, Guide>, lobe: Lobe) {
+    (*g).sum = 0.0;
+    for (var k = 0u; k < GUIDE_PLACES; k++) {
+        let share = (*g).shares[k];
+        if share <= 0.0 { continue; }
+        let cone = (*g).cones[k];
+        let along = lobe_density(lobe, cone.xyz);
+        if along <= 0.0 || along >= guide_cone_density(cone) {
+            (*g).shares[k] = 0.0;
+            (*g).cones[k] = vec4<f32>(0.0);
+        } else {
+            (*g).sum += share;
+        }
+    }
+    (*g).part = guide_part((*g).sum);
+}
+
+// How a texel's ray was sent, for its light (`reflect_limited`), so that the guide
+// is not read twice: its cell (14 bits; GUIDE_CELLS: none yet), the place it went to
+// (`GuideAlong`, 4) and the part of the rays the places get (14, below 1), or
+// REFLECT_NONE: by its lobe alone.
+fn sent_pack(cell: u32, place: u32, part: f32) -> u32 {
+    return min(cell, GUIDE_CELLS) | (place << 14u) | (u32(part * 16383.0 + 0.5) << 18u);
+}
+
+fn choice(i: u32, k: u32) -> f32 {
+    return frame_unit(frame_hash(frame_hash(i ^ (k * 0x85ebca6bu)) ^ reflect_frame.info.y * 0x27d4eb2fu));
 }
 
 fn reflect_no_ray() -> SceneRay {
@@ -262,11 +358,42 @@ fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
     var r: Receiver;
     if inside { r = receiver(p); }
     let want = r.valid && r.roughness < reflect_frame.tuning.x;
+    var counts = 1.0;
+    var sent = REFLECT_NONE;
     if want {
         let v = normalize(reflect_frame.eye.xyz - r.x);
         let pixel = reflect_frame.tuning.y * max(dot(r.x - reflect_frame.eye.xyz, reflect_frame.forward.xyz), 0.0);
-        ray = reflect_ray(r.x, r.n, surface_data(vec3<f32>(1.0), r.n, r.roughness, 0.0, vec3<f32>(0.0)), v,
-            texel_sample(i, reflect_frame.info.y, 7u), f32(side) * pixel, 0.0, reflect_frame.info.w);
+        let frame = reflect_frame.info.y;
+        let face = history_face(textureLoad(surface_face, p, 0).r);
+        let lobe = lobe_of(surface_data(vec3<f32>(1.0), r.n, r.roughness, 0.0, vec3<f32>(0.0)), v);
+        let u = texel_sample(i, frame, 7u);
+        var along = lobe_draw(lobe, u);
+        let wide = lobe_is_wide(lobe);
+        var g: Guide;
+        var cell = GUIDE_NONE;
+        var went = GuideAlong(0.0, GUIDE_PLACES);
+        if wide {
+            let at = texel_cell(i, r.x, r.n);
+            cell = guide_find(at.key);
+            g = guide_at(at, cell, r.x, r.n);
+            lobe_guide(&g, lobe);
+            let guided = guide_draw(&g, choice(i, 1u), u);
+            if guided.w > 0.0 { along = guided.xyz; }
+            // It counts by the density of the whole mixture, whichever drew it.
+            // (The mirror's direction stands for one of no density.)
+            let alone = lobe_density(lobe, along);
+            went = guide_along(&g, alone, along);
+            if alone > 0.0 { counts = alone / went.density; } else if guided.w > 0.0 { counts = 0.0; } else { counts = 1.0 / (1.0 - g.part); }
+            // The drawn face hides a place behind it. (The lobe's own ray is
+            // bent.)
+            if guided.w > 0.0 && dot(along, face) <= 0.0 { counts = 0.0; }
+        }
+        ray = reflect_ray(r.x, face, lobe, along, f32(side) * pixel, 0.0, reflect_frame.info.w);
+        if wide {
+            // (A bent ray is a find of where it went.)
+            if dot(along, face) < 0.0 { went.place = guide_along(&g, 0.0, ray.dir).place; }
+            sent = sent_pack(cell, went.place, g.part);
+        }
     }
     // The workgroup's rays in one block of the stream: neighbours' together.
     var slot = 0u;
@@ -282,11 +409,12 @@ fn reflect_rays(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
         let row = w_base + slot;
         rays[row] = ray;
         ray_origins[row] = SCENE_ORIGIN_SURFACE;
+        ray_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
         atomicStore(&rows_out[1u + row], i);
-    } else {
-        paths[i] = ReflectPath(vec3<f32>(0.0), -1.0, vec3<f32>(1.0), scene_pack_unit(ray.dir));
     }
-    atomicStore(&hit_head[i], REFLECT_NONE);
+    paths[i] = ReflectPath(vec3<f32>(0.0), -1.0, vec3<f32>(counts), scene_pack_unit(ray.dir));
+    atomicStore(&kept[i].hits, REFLECT_NONE);
+    kept[i].sent = sent;
 }
 
 var<workgroup> w_rows: atomic<u32>;
@@ -325,7 +453,7 @@ fn reflect_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_i
         if direct.lit {
             let p = oh.point_footprint.xyz;
             let footprint = oh.point_footprint.w;
-            shadow = gi_shadow_ray(p + direct.side * scene_surface_offset(p, footprint), sample, footprint, space);
+            shadow = gi_shadow_ray(p, direct.side, sample, footprint, space);
             asked = scene_occlusion_ask(sample.light, bitcast<u32>(oh.dir_origin.w));
             oh.direct = vec4<f32>(oh.direct.rgb * direct.light, 0.0);
             want = true;
@@ -341,7 +469,7 @@ fn reflect_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_i
     workgroupBarrier();
     if want {
         oh.links.z = w_base + slot;
-        oh.links.w = atomicExchange(&hit_head[oh.links.x], i);
+        oh.links.w = atomicExchange(&kept[oh.links.x].hits, i);
         shadow_rays[w_base + slot] = shadow;
         shadow_hits[w_base + slot] = asked;
         hit_light[i] = oh;
@@ -483,13 +611,14 @@ fn reflect_segment(i: u32, texel: u32, ray: SceneRay, more: bool) -> ReflectSegm
         out.own_origin = scene_hit_origin(hit);
         out.own_space = space;
         out.own_surface = surfaces[i];
-        out.own_query = light_query_point(point, footprint, s.normal, both, u, seed, space);
+        out.own_query = light_query_known(light_query_point(point, footprint, s.normal, both, u, seed, space), lit.arrives, lit.samples);
     }
     if share > 0.0 {
         out.throughput = lobe * share;
         let side = select(face, -face, dot(face, ray.dir) > 0.0);
-        out.next = reflect_ray(point, side, s, v,
-            texel_sample(texel, reflect_frame.info.y, 8u + REFLECT_BOUNCE), footprint, scene_ray_spread(ray), space);
+        let lobe_there = lobe_of(s, v);
+        out.next = reflect_ray(point, side, lobe_there, lobe_draw(lobe_there, texel_sample(texel, reflect_frame.info.y, 8u + REFLECT_BOUNCE)),
+            footprint, scene_ray_spread(ray), space);
     }
     out.light = out.light * own + seen.rgb * seen.a;
     out.throughput *= own;
@@ -518,16 +647,14 @@ fn reflect_step(i: u32, texel: u32, more: bool) -> ReflectStep {
     // A tracer that could not answer for geometry it knows (its misses would
     // show the sky through it): the path is no sample.
     let answered = reflect_answer.x != 0u;
-    var path: ReflectPath;
+    var path = paths[texel];
     if REFLECT_BOUNCE == 0u {
         var distance = -1.0;
         if ray.t_max > 0.0 && answered {
             let t = hits[i].t;
             distance = select(min(t, 65000.0), 65504.0, t <= 0.0);
         }
-        path = ReflectPath(vec3<f32>(0.0), distance, vec3<f32>(1.0), scene_pack_unit(ray.dir));
-    } else {
-        path = paths[texel];
+        path.distance = distance;
     }
     var next = reflect_no_ray();
     var own = 0u;
@@ -618,7 +745,10 @@ fn reflect_bounce(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_i
         if step.next.t_max > 0.0 {
             let row = atomicAdd(&rows_out[0], 1u);
             rays[row] = step.next;
-            ray_origins[row] = SCENE_ORIGIN_SURFACE;
+            // It leaves the hit: a pixel's word would have the voxels pass
+            // solid cells within a drawn surface's error of its origin.
+            ray_origins[row] = scene_hit_origin(hits[i]);
+            ray_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
             atomicStore(&rows_out[1u + row], texel);
         }
         want = step.own != 0u;
@@ -678,7 +808,7 @@ fn reflect_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let path = paths[texel];
     var rgb = path.radiance;
     if reflect_answer.y != 0u {
-        var node = atomicLoad(&hit_head[texel]);
+        var node = atomicLoad(&kept[texel].hits);
         for (var k = 0u; k < 8u && node != REFLECT_NONE; k++) {
             let oh = hit_light[node];
             if oh.links.z != REFLECT_NONE {
@@ -687,8 +817,65 @@ fn reflect_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
             node = oh.links.w;
         }
     }
+    let sent = kept[texel].sent;
+    if path.distance >= 0.0 && sent != REFLECT_NONE {
+        let p = vec2<i32>(denoise_traced_pixel(id.xy, reflect_frame.info.y, reflect_frame.info.x, reflect_frame.size.xy));
+        rgb = reflect_limited(texel, p, sent, path.distance, rgb);
+    }
     textureStore(signal0, id.xy, vec4<f32>(min(rgb, vec3<f32>(65000.0)), path.distance));
     textureStore(signal1, id.xy, vec4<f32>(scene_unpack_unit(path.direction), 0.0));
+}
+
+// What texel `i` keeps of the light `brings` its ray, `sent`, found `far` away, with what
+// it has back of what others lost (`gi_guide`), and the ray told to its cell. Its
+// limit and its part go by what its cell gets, not by its own late frames as the
+// gather's do: a lobe that meets the glass round a lamp (a million times the
+// room's light) let more of it through each time, and stayed a white disc.
+fn reflect_limited(i: u32, p: vec2<i32>, sent: u32, far: f32, brings: vec3<f32>) -> vec3<f32> {
+    let r = receiver(p);
+    let at = texel_cell(i, r.x, r.n);
+    let known = sent & 0x3fffu;
+    let sent_by = select(known, GUIDE_NONE, known == GUIDE_CELLS);
+    let part = f32(sent >> 18u) / 16383.0;
+    var mean = guide_mean_at(at, sent_by);
+    // (A place new to the guide goes by the pixel's indirect light.)
+    let word = u32(p.y) * reflect_frame.size.x + u32(p.x);
+    if mean.even < 0.0 && word < arrayLength(&indirect_diffuse) { mean.even = light_luminance(indirect_diffuse_unpack(indirect_diffuse[word]).rgb); }
+    var cell = sent_by;
+    if cell == GUIDE_NONE { cell = guide_claim(at.key); }
+    var counter = cell;
+    if guide_new(cell) { counter = guide_counter(cell, guide_find(at.board)); }
+    let gets = max(mean.even, 0.0);
+    let y = light_luminance(brings);
+    let keeps = guide_keeps(guide_most(part, gets), y);
+    guide_tell(cell, counter, at, (sent >> 14u) & 0xfu, part, guide_learned(sent_by), y, brings * (guide_owed(at, far) * (1.0 - keeps)), 1.0, true, gets, i, vec2<f32>(choice(i, 2u), choice(i, 3u)), reflect_frame.info.y);
+    return keeps * brings + guide_given(mean, gets);
+}
+
+// What texel `row`'s own ray met, and the light it brought the pixel.
+fn guide_met(row: u32) -> GuideMet {
+    let traced = reflect_frame.size.zw;
+    let path = paths[row];
+    let p = vec2<i32>(denoise_traced_pixel(vec2<u32>(row % traced.x, row / traced.x), reflect_frame.info.y, reflect_frame.info.x, reflect_frame.size.xy));
+    let r = receiver(p);
+    let went = r.valid && path.distance > 0.0;
+    return GuideMet(r.x, scene_unpack_unit(path.direction), select(0.0, min(path.distance, GUIDE_SKY), went), light_luminance(path.radiance));
+}
+
+@compute @workgroup_size(64)
+fn reflect_guide(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x < GUIDE_CELLS { guide_learn(id.x, reflect_frame.info.y); }
+}
+
+@compute @workgroup_size(64)
+fn reflect_guide_boards(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x < GUIDE_CELLS { guide_learn_board(id.x, reflect_frame.info.y); }
+}
+
+@compute @workgroup_size(64)
+fn reflect_guide_take(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x < GUIDE_CELLS { guide_take(id.x, reflect_frame.info.y); }
+    if id.x == 0u { guide_learn_scene(); }
 }
 
 // The traced light at pixel `p`: rgb, and a 1 where it has any.

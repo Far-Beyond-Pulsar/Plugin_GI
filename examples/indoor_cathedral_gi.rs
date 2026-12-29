@@ -159,10 +159,7 @@ struct AppState {
     /// `HELIO_STILL=1`: the lights hold still (no flicker; their rows are
     /// still written every frame, unchanged). `HELIO_STILL=2`: and their
     /// rows stop being written after 60 frames, so the scene's buffers hold
-    /// and a reference path tracer's sum keeps accumulating. (With nothing
-    /// written, the meshes' occlusion culling keeps the pews, altar and
-    /// chandeliers culled: an open fault of the Hi-Z history, rendering.md
-    /// section 4, so compare the real-time image of a `1` run.)
+    /// and a reference path tracer's sum keeps accumulating.
     still: u32,
     lights_written: u32,
     /// The scene's meshes for ray queries (the GI probes trace them).
@@ -583,8 +580,7 @@ impl ApplicationHandler for App {
             &mut renderer,
             helio_bake_host::bake_scene_from_world(&scene_db.world),
             BakeConfig::fast("indoor_cathedral")
-                .with_store(helio_bake_host::disk_store("bake_cache"))
-                .with_pvs(),
+                .with_store(helio_bake_host::disk_store("bake_cache")),
         )
         .expect("bake the cathedral");
 
@@ -936,18 +932,7 @@ impl AppState {
         self.rays.publish(&self.scene_db.world, &mut renderer);
 
         if std::env::var_os("HELIO_CAPTURE").is_some() {
-            // `HELIO_REFERENCE_DUMP=<prefix>`: the real-time scene colour
-            // snapshotted the frame before the capture (the reference's view
-            // shown), and the reference's sums at the capture.
-            let dump = std::env::var("HELIO_REFERENCE_DUMP").ok();
-            if dump.is_some() && self.capture.upcoming() + 1 == self.capture.at() {
-                if let Some(display) = renderer.offered(helio_pass_reference::REFERENCE_HANDLE) {
-                    display.request_snapshot();
-                }
-            }
-            if let Some(prefix) = dump.filter(|_| self.capture.upcoming() == self.capture.at()) {
-                common::dump_reference(&renderer, &prefix);
-            }
+            common::reference_dump(&renderer, &self.capture);
             let output = match self.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(texture)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,

@@ -157,10 +157,6 @@ pub struct GiSettings {
     /// What the indirect diffuse at a pixel is: the probes', or the pixels'
     /// gather at a ray budget ([`GiQuality`]).
     pub quality: GiQuality,
-    /// Whether the pixels' gather reuses its samples across frames and
-    /// neighbours (ReSTIR GI). Off: one plain cosine-distributed ray a traced
-    /// pixel, as noisy as that (the estimate reuse is checked against).
-    pub pixel_reuse: bool,
     /// Candidate light-tree samples evaluated by weighted RIS per pixel-gather
     /// hit before casting 1 shadow ray (1 to 16, default 4).
     pub pixel_hit_samples: u32,
@@ -185,7 +181,6 @@ impl Default for GiSettings {
             cache_rays: None,
             cache_cell_angle: None,
             quality: GiQuality::DEFAULT,
-            pixel_reuse: true,
             pixel_hit_samples: DEFAULT_PIXEL_HIT_SAMPLES,
             reflections: ReflectionQuality::DEFAULT,
             reflection_roughness: DEFAULT_REFLECTION_ROUGHNESS,
@@ -221,7 +216,6 @@ impl GiSettings {
                 GiQuality::Probes => None,
                 GiQuality::Pixels(block) => Some(GatherConfig {
                     block,
-                    reuse: self.pixel_reuse,
                     hit_samples: self.pixel_hit_samples.clamp(1, 16),
                 }),
             },
@@ -289,17 +283,9 @@ pub static GI: Group = Group {
             QUALITIES,
             "pixels_16",
             "Indirect diffuse at a pixel: the probes' (cheapest), or rays from the pixels \
-             themselves (one a block of 16, 4 or every pixel), lit from the radiance cache, \
-             reused across frames and neighbours and denoised: contact detail and occlusion the \
+             themselves (one a block of 16, 4 or every pixel), lit from the radiance cache \
+             and denoised: contact detail and occlusion the \
              probes cannot resolve",
-        ),
-        toggle(
-            "pixel_reuse",
-            "GI Sample Reuse",
-            "Global Illumination",
-            true,
-            "The pixels' rays reuse their samples across frames and neighbours (ReSTIR GI): \
-             less noise for the same rays",
         ),
         integer(
             "pixel_hit_samples",
@@ -389,7 +375,6 @@ impl GiSettings {
             "radiance_cache_rays" => self.cache_rays = optional().map(|n| n as u32),
             "radiance_cache_cell_angle" => self.cache_cell_angle = optional().map(|n| n as u32),
             "quality" => self.quality = GiQuality::from_key(text()).unwrap_or(GiQuality::DEFAULT),
-            "pixel_reuse" => self.pixel_reuse = flag(),
             "pixel_hit_samples" => self.pixel_hit_samples = (number() as u32).clamp(1, 16),
             "reflections" => {
                 self.reflections =
@@ -411,13 +396,11 @@ mod tests {
     fn a_runs_choices_go_over_the_hosts() {
         let chosen = GiSettings::default().with_choices(|key| match key {
             "quality" => Some("probes".into()),
-            "pixel_reuse" => Some("0".into()),
             "radiance_cache_cell_angle" => Some("80".into()),
             "reflections" => Some("off".into()),
             _ => None,
         });
         assert_eq!(chosen.quality, GiQuality::from_key("probes").unwrap());
-        assert!(!chosen.pixel_reuse);
         assert_eq!(chosen.cache_cell_angle, Some(80));
         assert_eq!(chosen.reflections, ReflectionQuality::Off);
         assert_eq!(
@@ -492,7 +475,6 @@ mod tests {
             GiSettings::default().config().pixels,
             Some(GatherConfig {
                 block: TraceBlock::Sixteen,
-                reuse: true,
                 hit_samples: DEFAULT_PIXEL_HIT_SAMPLES,
             })
         );
