@@ -33,6 +33,11 @@
 //! statistics. A cache ray's hit on a sampled light and its cell's light
 //! sample are weighted against each other (the balance heuristic), both the
 //! cell's direct light.
+//!
+//! The lamps' rays for the cache's cells (`gi_lamps.wgsl`) are GI's stream's
+//! last: what they met is lit by a light query of its own lamp, and
+//! [`GiShadowPass`] draws for each cell one of four of them by what it brings,
+//! with a shadow ray to it, weighed against the cell's own rays.
 
 use helio_core::graph::ports::{Access, Buffer, Io, Opt, Port, PortDecl, Texture};
 use helio_core::{PassContext, PassIo, PortReads, RenderPass, Result as HelioResult};
@@ -48,8 +53,8 @@ use helio_frame_api::rays::radiance_cache::{self, RadianceCacheFrame};
 use helio_frame_api::rays::stream::{self, Stream, StreamBuffers, StreamPorts};
 use helio_frame_api::sampling::HASH_SNIPPET;
 
-use crate::cache::{CACHE_LIST, CACHE_PLAN, CELL_PENDING};
-use crate::gather::optional_surfaces;
+use crate::cache::{CACHE_LIST, CACHE_PLAN, CELL_PENDING, CELL_PENDING_BYTES};
+use crate::gather::{bind_tree, no_tree, optional_surfaces, LampPorts, LAMP_RAYS};
 use crate::written;
 use crate::{
     buffer, compute, entry, storage, uniform, GiConfig, FRAME_BYTES, GI_ANSWERED,
@@ -58,7 +63,7 @@ use crate::{
 };
 
 /// The snippets `gi_light.wgsl` is built with.
-pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 14] = [
+pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 19] = [
     HASH_SNIPPET,
     SKY_SNIPPET,
     SKY_RADIANCE_SNIPPET,
@@ -73,6 +78,11 @@ pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 14] = [
     GI_SAMPLE_SNIPPET,
     GI_RAYS_SNIPPET,
     crate::GI_HIT_SNIPPET,
+    light_samples::RECORDS_SNIPPET,
+    light_samples::TREE_SNIPPET,
+    helio_frame_api::reservoir::SNIPPET,
+    crate::GI_LAMPS_SNIPPET,
+    crate::GI_LAMPS_LIT_SNIPPET,
 ];
 
 fn module(device: &wgpu::Device) -> wgpu::ShaderModule {
@@ -107,9 +117,6 @@ const CACHE_HIT_STATS: [&str; crate::HIT_STATES.len()] = [
     "CACHE_HIT_STAT_7",
     "CACHE_HIT_STAT_8",
 ];
-
-/// `CachePending`'s bytes (`gi_rays.wgsl`).
-const CELL_PENDING_BYTES: u64 = 20;
 
 /// The cache's bindings both passes declare (17..23 of `gi_light.wgsl`).
 fn cache_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
@@ -184,6 +191,7 @@ struct LightPorts {
     cells: Port<Buffer>,
     batch: LightBatchPorts,
     pdfs: LightPdfBatchPorts,
+    tree: LampPorts,
 }
 
 struct LightRows {
@@ -213,6 +221,7 @@ pub struct GiLightPass {
     light: helio_core::shader::DeferredCompute,
     header: helio_core::shader::DeferredCompute,
     no_atmosphere: wgpu::Buffer,
+    no_tree: wgpu::Buffer,
     sky_radiance_sampler: wgpu::Sampler,
     cache: helio_core::gpu_cache::GpuCache,
 }
@@ -238,6 +247,7 @@ impl GiLightPass {
         ];
         entries.extend(crate::sky_radiance_layout(4, 24));
         entries.extend(cache_entries());
+        entries.extend(LampPorts::entries());
         entries
     }
 
@@ -283,6 +293,7 @@ impl GiLightPass {
             cells: io.publish("gi_cell_pending", CELL_PENDING),
             batch: batch.declare_owner(&mut io),
             pdfs: pdf_batch.declare_owner(&mut io),
+            tree: LampPorts::declare(&mut io),
         };
         Self {
             decls: io.into_ports(),
@@ -308,6 +319,7 @@ impl GiLightPass {
                 SKY_FRAME_BYTES,
                 uniform_usage,
             ),
+            no_tree: no_tree(device),
             sky_radiance_sampler: sky_radiance_sampler(device),
             cache: helio_core::gpu_cache::GpuCache::new(),
             rays,
@@ -397,6 +409,8 @@ impl RenderPass for GiLightPass {
                 CELL_PENDING_BYTES,
             ),
         });
+        let tree = self.io.tree.read(ctx, &self.no_tree);
+        let [nodes, leaves, info] = bind_tree(&tree);
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
@@ -434,6 +448,9 @@ impl RenderPass for GiLightPass {
                     entry(25, &pdfs.header),
                     entry(26, &pdfs.queries),
                     entry(29, probe_emission),
+                    nodes,
+                    leaves,
+                    info,
                 ],
             },
         );
@@ -448,9 +465,10 @@ impl RenderPass for GiLightPass {
         });
         pass.set_bind_group(0, Some(&group), &[]);
         pass.set_pipeline(&self.light);
-        // A workgroup a probe, then one for 64 cache rays; those past this
-        // frame's counts return at once.
-        let cache_groups = (self.cache_cells * crate::cache::RAYS_PER_CELL).div_ceil(64);
+        // A workgroup a probe, then one for 64 of the cache's and the lamps'
+        // rays; those past this frame's counts return at once.
+        let cache_groups =
+            (self.cache_cells * crate::cache::RAYS_PER_CELL + LAMP_RAYS).div_ceil(64);
         pass.dispatch_workgroups(MAX_UPDATES + cache_groups, 1, 1);
         pass.set_pipeline(&self.header);
         pass.dispatch_workgroups(1, 1, 1);
@@ -486,6 +504,7 @@ struct ShadowPorts {
     radiances: Port<Buffer>,
     cache: CachePorts,
     shadows: StreamPorts,
+    tree: LampPorts,
 }
 
 pub struct GiShadowPass {
@@ -498,6 +517,7 @@ pub struct GiShadowPass {
     /// The shadow stream's header, and this frame's rows.
     shadow_header: wgpu::Buffer,
     buffers: Option<StreamBuffers>,
+    no_tree: wgpu::Buffer,
     layout: wgpu::BindGroupLayout,
     shadow: helio_core::shader::DeferredCompute,
     header: helio_core::shader::DeferredCompute,
@@ -524,6 +544,7 @@ impl GiShadowPass {
             storage(29, false),
         ];
         entries.extend(cache_entries());
+        entries.extend(LampPorts::entries());
         entries
     }
 
@@ -569,6 +590,7 @@ impl GiShadowPass {
             radiances: io.optional(pdf_batch.radiances, pdf_batch.radiances_contract()),
             cache: CachePorts::declare(&mut io, false),
             shadows: shadows.declare_owner(&mut io),
+            tree: LampPorts::declare(&mut io),
         };
         Self {
             decls: io.into_ports(),
@@ -584,6 +606,7 @@ impl GiShadowPass {
             layout,
             shadow_header: stream::header_buffer(device, "GI shadow header"),
             buffers: None,
+            no_tree: no_tree(device),
             stats: stats.buffer().clone(),
             cache: helio_core::gpu_cache::GpuCache::new(),
             cache_cells: config.cache.cells(),
@@ -643,6 +666,8 @@ impl RenderPass for GiShadowPass {
             &self.io.shadows,
             &self.shadow_header,
         ));
+        let tree = self.io.tree.read(ctx, &self.no_tree);
+        let [nodes, leaves, info] = bind_tree(&tree);
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
@@ -671,6 +696,9 @@ impl RenderPass for GiShadowPass {
                     entry(21, &list),
                     entry(22, &cells),
                     entry(23, &rays),
+                    nodes,
+                    leaves,
+                    info,
                 ],
             },
         );
@@ -683,9 +711,10 @@ impl RenderPass for GiShadowPass {
         });
         pass.set_bind_group(0, Some(&group), &[]);
         pass.set_pipeline(&self.shadow);
-        // A workgroup a probe, then one for 64 cache rays; those past this
-        // frame's counts return at once.
-        let cache_groups = (self.cache_cells * crate::cache::RAYS_PER_CELL).div_ceil(64);
+        // A workgroup a probe, then one for 64 of the cache's and the lamps'
+        // rays; those past this frame's counts return at once.
+        let cache_groups =
+            (self.cache_cells * crate::cache::RAYS_PER_CELL + LAMP_RAYS).div_ceil(64);
         pass.dispatch_workgroups(MAX_UPDATES + cache_groups, 1, 1);
         pass.set_pipeline(&self.header);
         pass.dispatch_workgroups(1, 1, 1);

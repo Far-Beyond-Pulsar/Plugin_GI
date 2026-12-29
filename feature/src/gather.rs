@@ -85,10 +85,9 @@ const VALIDATE_TILE: u32 = 16;
 const MORE_RAYS: u32 = 7;
 /// The lamps' rays a frame: over the denoiser's 32 frames of history, 4096
 /// directions for a lamp alone in the scene, a patch 5 cm across at a metre
-/// each. Traced once for the whole view, less than a thousandth of its rays.
-const LAMP_RAYS: u32 = 128;
-/// How many of them a texel weighs a frame.
-const LAMPS_WEIGHED: u32 = 4;
+/// each. Traced once for the whole view, less than a thousandth of its rays; as
+/// many again for the radiance cache's cells (`gi_lamps.wgsl`).
+pub(crate) const LAMP_RAYS: u32 = 128;
 /// How near a surface the gather resolves occlusion (metres): its rays start
 /// `gi_ray_offset` off their pixel's surface (2 mm and f32's rounding there);
 /// nearer than a block's footprint, the near field resolves it at every
@@ -181,7 +180,6 @@ struct GpuGatherFrame {
     eye: [f32; 4],
     previous_eye: [f32; 4],
     more: [u32; 4],
-    lamps: [u32; 4],
 }
 
 const GATHER_FRAME_BYTES: u64 = std::mem::size_of::<GpuGatherFrame>() as u64;
@@ -191,7 +189,7 @@ const TAGS: u32 = 4;
 const PIXELS_SAMPLED: u32 = 8;
 
 /// The snippets `gi_gather.wgsl` is built with.
-pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 23] = [
+pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 25] = [
     HASH_SNIPPET,
     SKY_SNIPPET,
     SKY_RADIANCE_SNIPPET,
@@ -215,6 +213,8 @@ pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 23] = [
     GI_HIT_SNIPPET,
     GI_GUIDE_SNIPPET,
     GI_GUIDE_LEARN_SNIPPET,
+    crate::GI_LAMPS_SNIPPET,
+    crate::GI_LAMPS_LIT_SNIPPET,
 ];
 
 /// The guide's WGSL (`gi_guide.wgsl`, `//!use gi_guide`), and what teaches it
@@ -671,7 +671,7 @@ impl RenderPass for GiGatherPass {
                 flags,
                 ctx.camera_data.view_info[3],
             ],
-            retrace: [RETRACE_PERIOD, phase, 0, 0],
+            retrace: [RETRACE_PERIOD, phase, first_lamp, 0],
             forward: [
                 forward[0],
                 forward[1],
@@ -683,7 +683,6 @@ impl RenderPass for GiGatherPass {
             eye: [eye.x, eye.y, eye.z, 0.0],
             previous_eye: [previous_eye.x, previous_eye.y, previous_eye.z, 0.0],
             more: [count, more_rows(n), MORE_RAYS, 0],
-            lamps: [first_lamp, LAMP_RAYS, LAMPS_WEIGHED, 0],
         };
         Ok(())
     }
@@ -877,29 +876,29 @@ impl AnswerWord {
 }
 
 /// The frame's light tree as the lamps' rays read it (49..51 of
-/// `gi_gather.wgsl`): its nodes, leaves and counts.
+/// `gi_gather.wgsl`, `gi_cache.wgsl` and `gi_light.wgsl`): its nodes, leaves and counts.
 #[derive(Clone, Copy)]
-struct LampPorts([Opt<Buffer>; 3]);
+pub(crate) struct LampPorts([Opt<Buffer>; 3]);
 
 impl LampPorts {
-    fn declare(io: &mut Io) -> Self {
+    pub(crate) fn declare(io: &mut Io) -> Self {
         Self([LIGHT_TREE_NODES, LIGHT_TREE_LEAVES, LIGHT_TREE_INFO].map(|c| io.maybe(c.name, c)))
     }
 
-    fn entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+    pub(crate) fn entries() -> [wgpu::BindGroupLayoutEntry; 3] {
         [storage(49, true), storage(50, true), storage(51, true)]
     }
 
     /// The tree's buffers, or `none` where the frame has no tree (no light
-    /// of any kind to ask for: `gather.lamps` is zero).
-    fn read(&self, ctx: &PassContext, none: &wgpu::Buffer) -> [wgpu::Buffer; 3] {
+    /// of any kind to ask for: zeroed, it has no lamps).
+    pub(crate) fn read(&self, ctx: &PassContext, none: &wgpu::Buffer) -> [wgpu::Buffer; 3] {
         self.0
             .map(|port| ctx.try_buffer(port).unwrap_or_else(|| none.clone()))
     }
 }
 
 /// What stands in for the light tree's buffers where there is none.
-fn no_tree(device: &wgpu::Device) -> wgpu::Buffer {
+pub(crate) fn no_tree(device: &wgpu::Device) -> wgpu::Buffer {
     let bytes = light_samples::LightTreeInfo::BYTES.max(light_samples::LightTreeNode::BYTES);
     buffer(
         device,
@@ -909,7 +908,7 @@ fn no_tree(device: &wgpu::Device) -> wgpu::Buffer {
     )
 }
 
-fn bind_tree(tree: &[wgpu::Buffer; 3]) -> [wgpu::BindGroupEntry<'_>; 3] {
+pub(crate) fn bind_tree(tree: &[wgpu::Buffer; 3]) -> [wgpu::BindGroupEntry<'_>; 3] {
     [
         entry(49, &tree[0]),
         entry(50, &tree[1]),

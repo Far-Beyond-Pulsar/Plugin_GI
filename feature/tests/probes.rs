@@ -60,10 +60,10 @@ fn with_nothing_to_trace_gi_builds_nothing() {
 }
 
 /// The node is GI's stream's generators (the probes' rays, the radiance
-/// cache's), its tracers, the hits' light (the cache's light batch's
-/// generator), the frame's light choice (the lights' records and the tree
-/// built once, then the batch's evaluation pass), the
-/// shadow stream's generator, its tracers, the probes'
+/// cache's, after the lights' records and the tree built once, which its
+/// lamps' rays leave by), its tracers, the hits' light (the cache's light
+/// batch's generator), the frame's light choice (the batch's evaluation
+/// pass), the shadow stream's generator, its tracers, the probes'
 /// integration and the cache's fold, in that order.
 #[test]
 fn the_node_traces_both_streams_between_its_passes() {
@@ -74,11 +74,11 @@ fn the_node_traces_both_streams_between_its_passes() {
         common::pass_names(&h.graph),
         [
             "GI",
+            "LightRecords",
+            "LightTree",
             "RadianceCache",
             "AnalyticTracer",
             "GILight",
-            "LightRecords",
-            "LightTree",
             "LightSample",
             "GIShadow",
             "AnalyticTracer",

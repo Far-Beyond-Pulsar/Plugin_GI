@@ -60,7 +60,11 @@ struct GiTrace {
 // radiance cache at the hit or the probes' where it has none, through it
 // from its far side, what it emits; the sky on a miss); and the ray's
 // distance from its origin (a probe's: from the probe): above 0 a hit, 0 a
-// miss, below 0 a hit on an inside at minus that.
+// miss, below 0 a hit on an inside at minus that. A lamps' ray's (LAMP_RAYS
+// rows after the cache's rays', `gi_lamps`) are its lamp's leaf in the light
+// tree, the row of the shadow stream what that lamp gives its hit waits on
+// (GI_NO_ROW: none), the density with which such rays find the hit and its row
+// of the light batch (GI_NO_ROW: it met nothing).
 struct GiPending {
     light: u32,
     rest: u32,
@@ -80,13 +84,28 @@ struct GiPending {
 // lit top into the shade under it); `emitted` what the ray's hit emits of a
 // light the cell's light sample may draw too (an emitter a sampler samples),
 // its share by multiple importance sampling against that sample's density
-// (`scene_pack_radiance`): the cell's direct light, not its indirect.
+// (`scene_pack_radiance`): the cell's direct light, not its indirect. Of what
+// lamps light close by, the lamps' rays bring a cell a part (`gi_lamps`):
+// `share` is what stays the ray's of its hit's own light sample's light, as far
+// as the lamp's rays reach the hit (`way`: that shadow row; GI_NO_ROW: they do);
+// and on a cell's first ray `lamps` is what they bring it (an irradiance), from
+// lamps' ray `lamps_from` (its row of the stream), waiting on `lamps_row`
+// (GI_NO_ROW: nothing).
 struct CachePending {
     light: u32,
     row: u32,
     bounced: u32,
     unlit: u32,
     emitted: u32,
+    share: f32,
+    way: u32,
+    lamps: u32,
+    lamps_row: u32,
+    lamps_from: u32,
+}
+
+fn gi_cell_none() -> CachePending {
+    return CachePending(0u, GI_NO_ROW, 0u, 0u, 0u, 1.0, GI_NO_ROW, 0u, GI_NO_ROW, 0u);
 }
 
 // A texel's unit square sample on frame `frame`: Roberts' R2 (the plastic
