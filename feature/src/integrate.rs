@@ -23,7 +23,7 @@ use helio_frame_api::sampling::HASH_SNIPPET;
 use crate::written;
 use crate::{
     compute, entry, pipeline_layout, storage, uniform, FRAME_BYTES, GI_ANSWERED, GI_COMMON_SNIPPET,
-    GI_FRAME, GI_LISTS, GI_PENDING, GI_PROBES, GI_RAYS_SNIPPET, MAX_UPDATES,
+    GI_FRAME, GI_LISTS, GI_PENDING, GI_PROBES, GI_PROBE_EMISSION, GI_RAYS_SNIPPET, MAX_UPDATES,
 };
 
 /// The snippets `gi_integrate.wgsl` is built with.
@@ -44,6 +44,7 @@ struct IntegratePorts {
     pending: Port<Buffer>,
     shadow_hits: Port<Buffer>,
     answered: Port<Buffer>,
+    probe_emission: Port<Buffer>,
 }
 
 pub struct GiIntegratePass {
@@ -58,7 +59,7 @@ pub struct GiIntegratePass {
 }
 
 impl GiIntegratePass {
-    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
         [
             uniform(0, FRAME_BYTES),
             storage(1, false),
@@ -66,6 +67,7 @@ impl GiIntegratePass {
             storage(3, true),
             storage(4, true),
             storage(5, true),
+            storage(6, true),
         ]
     }
 
@@ -95,6 +97,7 @@ impl GiIntegratePass {
             pending: io.optional("gi_pending", GI_PENDING),
             shadow_hits: io.optional(shadows.hits, shadows.hits_contract()),
             answered: io.optional("gi_answered", GI_ANSWERED),
+            probe_emission: io.optional("gi_probe_emission", GI_PROBE_EMISSION),
         };
         Self {
             decls: io.into_ports(),
@@ -120,14 +123,24 @@ impl RenderPass for GiIntegratePass {
         if !self.answers.iter().all(|a| a.complete()) {
             return Ok(());
         }
-        let (Some(frame), Some(probes), Some(lists), Some(pending), Some(shadows), Some(answered)) = (
+        let (
+            Some(frame),
+            Some(probes),
+            Some(lists),
+            Some(pending),
+            Some(shadows),
+            Some(answered),
+            Some(emission),
+        ) = (
             written(ctx, self.io.frame),
             written(ctx, self.io.probes),
             written(ctx, self.io.lists),
             written(ctx, self.io.pending),
             written(ctx, self.io.shadow_hits),
             written(ctx, self.io.answered),
-        ) else {
+            written(ctx, self.io.probe_emission),
+        )
+        else {
             return Ok(());
         };
         self.cache.end_frame();
@@ -143,6 +156,7 @@ impl RenderPass for GiIntegratePass {
                     entry(3, &pending),
                     entry(4, &shadows),
                     entry(5, &answered),
+                    entry(6, &emission),
                 ],
             },
         );

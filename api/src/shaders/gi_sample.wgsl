@@ -3,11 +3,17 @@
 // position, by facing and by visibility (their nearness moments), blended
 // into the next level near its grid's edge. Needs `gi_common`, and
 // `frame_gi` and `gi_probes` bound.
+//
+// `glow`: with the light that comes straight from the surfaces that glow and
+// that light samples draw (a probe's record keeps it apart). A reader that
+// takes those surfaces' light from a light sample of its own (a ray's hit; a
+// pixel where `GiFrame::pixels_sampled`) leaves it out, or it would have it
+// twice. The functions without the argument are for the readers that have no
+// such sample (the air, a particle, a transparent surface): all the light.
 
-// Probe `index`'s light: a column of L1 harmonics of irradiance / pi for red,
-// green and blue (`gi_light_irradiance`).
-fn gi_probe_light(index: u32) -> mat3x4<f32> {
-    let at = index * GI_PROBE_WORDS;
+// The L1 harmonics from word `at` of `gi_probes` on: a column of irradiance /
+// pi for red, green and blue (`gi_light_irradiance`).
+fn gi_probe_harmonics(at: u32) -> mat3x4<f32> {
     let a = gi_half2(gi_probes[at]);
     let b = gi_half2(gi_probes[at + 1u]);
     let c = gi_half2(gi_probes[at + 2u]);
@@ -19,6 +25,14 @@ fn gi_probe_light(index: u32) -> mat3x4<f32> {
         vec4<f32>(a.y, c.x, d.y, f.x),
         vec4<f32>(b.x, c.y, e.x, f.y),
     );
+}
+
+// Probe `index`'s light, with its `glow` or without.
+fn gi_probe_light(index: u32, glow: bool) -> mat3x4<f32> {
+    let at = index * GI_PROBE_WORDS;
+    var light = gi_probe_harmonics(at);
+    if glow { light += gi_probe_harmonics(at + GI_GLOW_WORD); }
+    return light;
 }
 
 // The irradiance / pi of `light` in direction `n`.
@@ -46,7 +60,7 @@ fn gi_sh_basis_on(n: vec3<f32>, f: vec3<f32>) -> vec4<f32> {
 
 // Probe `index`'s irradiance / pi in direction `n`.
 fn gi_probe_irradiance(index: u32, n: vec3<f32>) -> vec3<f32> {
-    return gi_light_irradiance(gi_probe_light(index), n);
+    return gi_light_irradiance(gi_probe_light(index, true), n);
 }
 
 // Probe `index`'s nearness moments toward unit direction `d` (bilinear over
@@ -122,14 +136,14 @@ fn gi_level_irradiance(level: u32, p: vec3<f32>, n: vec3<f32>) -> GiLevelSample 
 // nearness moments) counted or not: without it every active probe around the
 // point holds it by its position and facing alone.
 fn gi_level_irradiance_with(level: u32, p: vec3<f32>, n: vec3<f32>, visibility: bool) -> GiLevelSample {
-    return gi_level_irradiance_turned(level, p, n, n, n, visibility);
+    return gi_level_irradiance_turned(level, p, n, n, n, visibility, true);
 }
 
 // `gi_level_irradiance_with` for a surface whose normal `n` a normal map
 // turned off its drawn face `f` (`gi_sh_basis_on`): the probes around
 // it are the face's, so the ground's bumps are lit by the probes their ground
 // is. And in `turned` the light the same probes have about unit `d`.
-fn gi_level_irradiance_turned(level: u32, p: vec3<f32>, n: vec3<f32>, f: vec3<f32>, d: vec3<f32>, visibility: bool) -> GiLevelSample {
+fn gi_level_irradiance_turned(level: u32, p: vec3<f32>, n: vec3<f32>, f: vec3<f32>, d: vec3<f32>, visibility: bool, glow: bool) -> GiLevelSample {
     let grid = frame_gi.levels[level];
     let spacing = grid.origin.w;
     // Off the surface along its face, so the surface's own probes do not see
@@ -163,7 +177,7 @@ fn gi_level_irradiance_turned(level: u32, p: vec3<f32>, n: vec3<f32>, f: vec3<f3
         placed += w;
         if visibility { w *= gi_probe_sees(index, dir, distance, spacing); }
         w = max(w, 0.0);
-        let light = gi_probe_light(index);
+        let light = gi_probe_light(index, glow);
         sum += max(about * light, vec3<f32>(0.0)) * w;
         turned += gi_light_irradiance(light, d) * w;
         weights += w;
@@ -200,13 +214,13 @@ fn gi_irradiance(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
 // `gi_irradiance` with the probes' visibility counted or not (see
 // `gi_level_irradiance_with`).
 fn gi_irradiance_with(p: vec3<f32>, n: vec3<f32>, visibility: bool) -> vec4<f32> {
-    return gi_irradiance_on(p, n, n, visibility);
+    return gi_irradiance_on(p, n, n, visibility, true);
 }
 
 // `gi_irradiance_with` for a surface whose normal `n` a normal map turned off
 // its drawn face `f` (`gi_level_irradiance_turned`).
-fn gi_irradiance_on(p: vec3<f32>, n: vec3<f32>, f: vec3<f32>, visibility: bool) -> vec4<f32> {
-    return gi_irradiance_turned(p, n, f, n, visibility).irradiance;
+fn gi_irradiance_on(p: vec3<f32>, n: vec3<f32>, f: vec3<f32>, visibility: bool, glow: bool) -> vec4<f32> {
+    return gi_irradiance_turned(p, n, f, n, visibility, glow).irradiance;
 }
 
 // `gi_irradiance_on`, and beside it the irradiance / pi the same probes, at
@@ -217,7 +231,7 @@ struct GiTurned {
     turned: vec3<f32>,
 }
 
-fn gi_irradiance_turned(p: vec3<f32>, n: vec3<f32>, f: vec3<f32>, d: vec3<f32>, visibility: bool) -> GiTurned {
+fn gi_irradiance_turned(p: vec3<f32>, n: vec3<f32>, f: vec3<f32>, d: vec3<f32>, visibility: bool, glow: bool) -> GiTurned {
     var sum = vec3<f32>(0.0);
     var turned = vec3<f32>(0.0);
     var held = 0.0;
@@ -225,7 +239,7 @@ fn gi_irradiance_turned(p: vec3<f32>, n: vec3<f32>, f: vec3<f32>, d: vec3<f32>, 
     for (var level = 0u; level < GI_LEVELS && left > 1e-3; level++) {
         let within = gi_level_share(level, p);
         if within <= 0.0 { continue; }
-        let here = gi_level_irradiance_turned(level, p, n, f, d, visibility);
+        let here = gi_level_irradiance_turned(level, p, n, f, d, visibility, glow);
         if !here.covered { continue; }
         let share = left * within;
         let take = share * here.irradiance.w;
@@ -244,9 +258,14 @@ fn gi_irradiance_turned(p: vec3<f32>, n: vec3<f32>, f: vec3<f32>, d: vec3<f32>, 
 // then falls below 1 only toward the outer edge of the probes' grids (and
 // beyond them, 0), where the sky does take over.
 fn gi_irradiance_filled(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
-    let seen = gi_irradiance(p, n);
+    return gi_irradiance_filled_with(p, n, true);
+}
+
+// `gi_irradiance_filled` with the probes' `glow` or without.
+fn gi_irradiance_filled_with(p: vec3<f32>, n: vec3<f32>, glow: bool) -> vec4<f32> {
+    let seen = gi_irradiance_on(p, n, n, true, glow);
     if seen.w >= 1.0 { return seen; }
-    let open = gi_irradiance_with(p, n, false);
+    let open = gi_irradiance_on(p, n, n, false, glow);
     if open.w <= seen.w { return seen; }
     return vec4<f32>(mix(open.rgb, seen.rgb, seen.w / open.w), open.w);
 }
@@ -291,7 +310,7 @@ fn gi_point_light_filled(p: vec3<f32>) -> GiPointLight {
             let to_point = (f - vec3<f32>(o)) * spacing;
             let distance = max(length(to_point), 1e-4);
             let sees = gi_probe_sees(index, to_point / distance, distance, spacing);
-            let light = gi_probe_light(index);
+            let light = gi_probe_light(index, true);
             level_open += light * w;
             level_seen += light * (w * sees);
             placed += w;

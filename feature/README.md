@@ -25,8 +25,12 @@ changes as the world is dug and built.
   the eye's world position and the finest spacing alone
   (`Clipmap::around`), published each frame as `gi_clipmap`, so a tracer
   keeping state per probe follows it.
-- **A probe** (`gi_probes`, 72 words) holds:
+- **A probe** (`gi_probes`, 77 words) holds:
   - its irradiance / pi as L1 spherical harmonics (RGB, half floats);
+  - its glow, as harmonics too: the irradiance / pi straight from the surfaces
+    that glow and that the frame's light samples draw, which the first ones
+    leave out. Who else brings that light differs by reader ("Who takes the
+    glow" below);
   - its state (active, updates taken, how long no surface has read it);
   - its visibility as an 8x8 octahedral map of moments (mean, mean^2; half
     floats), as DDGI's, but of how near its rays' hits are (the spacing over
@@ -62,6 +66,27 @@ changes as the world is dug and built.
   hysteresis stands for the turns it slept through, so its light follows a
   change in the same time. One that slept in a solid now gone (ground dug
   away) starts over rather than blend from the solid's dark.
+
+### Who takes the glow
+
+A glowing surface reaches a point by a ray that meets it and by a light sample
+that draws it, and must be counted once. The probes' rays meet it, so the
+probes hold its light; whether a reader of the probes may add it depends on
+what else the reader has:
+
+| Reader | Its glow comes from |
+|---|---|
+| a ray's hit (`gi_hit_probes`, a reflection's path that ends) | the hit's own light sample |
+| a pixel, where the direct pass samples the lights (`PixelsSampled`) | that pass |
+| a pixel, where it does not (direct light in closed form, or off) | the probes |
+| the air, a particle, a transparent surface | the probes |
+
+Added to everything, a hit had it twice under closed-form direct light: a closed
+room of glowing metal reflected 2.42 where 2.13 is right (2.0 of it by the
+sampled pass). Left out of everything under the sampled pass, the air and the
+particles beside a glowing sign were dark. What no light sample draws (its
+density is 0: a kind the light tree does not hold, no sampler in the graph) is
+ordinary light and goes with the first harmonics.
 
 ## The frame
 
@@ -105,10 +130,9 @@ phase, and holds the whole update:
    read only, the probes' claim and mark their hits' cells only where there
    is no pixels' gather ("Who claims a cell" below):
    - a probe's ray: `base * cache irradiance / pi + emission`, the cache's
-     direct and indirect parts both. The emission of a light the pixels'
-     direct light samples is left out (it holds it: `pdf`'s density there and
-     the frame's `PixelsSampled`), as it is from the gather's hits; where
-     nothing samples lights at the pixels, it stays. A side the cache has no light for is
+     direct and indirect parts both. The emission of a surface that light
+     samples draw (`pdf`'s density there) stays in `gi_probe_emission`, for the
+     probe's glow; any other is part of the ray's light. A side the cache has no light for is
      lit on the spot: a light query of its own for its direct light, and for
      its indirect light, by why the read found nothing (the contract's
      `miss`): the cell's own where its rays have not explored the way to the
@@ -183,8 +207,8 @@ phase, and holds the whole update:
 8. **`GiIntegratePass`** (`gi_integrate.wgsl`, a workgroup a probe, a lane
    a ray; after both streams' tracers, holding on a frame either was
    short): a ray's radiance is its `rest` plus, for a hit lit on the spot,
-   its light sample's light through its shadow ray; an inside gives
-   nothing. Every ray is projected over the whole sphere (no ray left out,
+   its light sample's light through its shadow ray, and its glow what
+   `gi_probe_emission` holds; an inside gives nothing. Every ray is projected over the whole sphere (no ray left out,
    no rescale). The one hold is readiness: a probe never updated more than
    1/32 of whose hits met cells still new holds: the schedule updates every
    probe that came in again four frames later (`READY_FRAMES`), once the
@@ -194,7 +218,7 @@ phase, and holds the whole update:
    frame's: while the camera brings in more probes than a level updates, the
    level alternates between the two, and none loses its place to another's. Once a probe holds light, a
    ray's radiance is capped at 16 times the probe's mean irradiance / pi
-   plus 2: a ray meeting a surface centimetres from a point light (its
+   (its glow's with it) plus 2: a ray meeting a surface centimetres from a point light (its
    fitting) would otherwise dominate its probe for many updates
    (fireflies). Projected on L1 harmonics and blended into the probe; its
    hits' nearness into the moments.
@@ -810,7 +834,7 @@ probes' own light queries with their hits the cache has no light for, the
 gather's one a hit; a read one level (one bucket of 16 slots, the next where that is full), more
 next to an occluder that splits a cell (at most 3). CPU work a
 frame: the probes that came in and the update list, four small uploads,
-nothing read back; bind groups are kept while their inputs stay. Memory: 6 x 24^3 probes x 288 bytes (24 MB); the
+nothing read back; bind groups are kept while their inputs stay. Memory: 6 x 24^3 probes x 308 bytes (26 MB); the
 cache's slots and queue, entries, lives and lists (about 162 bytes a slot,
 40.5 MiB at 2^18); GI's stream's rows (84 bytes a ray, 17.4 MB), the light
 batch's (64 bytes a query, 15.3 MB), the shadow stream's (48 bytes a row,

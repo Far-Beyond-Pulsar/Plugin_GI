@@ -7,7 +7,9 @@
 // it (`gi_pending`): its hit lit from the radiance cache, or lit on the spot
 // where the cache has no light for it (the probes' irradiance there and its
 // own light sample through its shadow ray), or the sky; nothing from an
-// inside. Every ray is projected, on L1 harmonics over the whole sphere, and
+// inside. What its hit gives off, where light samples draw it, is the probe's
+// glow (`gi_probe_emission`, as `gi_shadow` left it), kept apart from the rest
+// (`gi_sample`). Every ray is projected, on L1 harmonics over the whole sphere, and
 // blended into the probe; how near its hits are into the probe's moments (a
 // lane a texel). The one hold is readiness: a probe never updated more than 1/32
 // of whose hits met cells still new (a scene loading, the eye somewhere
@@ -27,6 +29,8 @@
 // what a probe's own light sample waits on.
 @group(0) @binding(4) var<storage, read> shadow_hits: array<SceneHit>;
 @group(0) @binding(5) var<storage, read> gi_answered: array<u32, 4>;
+// A probe ray's glow (x, packed; 0: none).
+@group(0) @binding(6) var<storage, read> probe_emission: array<vec2<u32>>;
 
 const PI: f32 = 3.14159265;
 // How closely a ray must follow a texel's direction for the texel's moments
@@ -39,6 +43,7 @@ const GI_NEAREST: f32 = 100.0;
 const LUMINANCE: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
 var<workgroup> w_radiance: array<vec3<f32>, 64>;
+var<workgroup> w_glow: array<vec3<f32>, 64>;
 var<workgroup> w_dir: array<vec3<f32>, 64>;
 var<workgroup> w_near: array<f32, 64>;
 var<workgroup> w_inside: atomic<u32>;
@@ -48,6 +53,28 @@ var<workgroup> w_waiting: atomic<u32>;
 var<workgroup> w_reached: atomic<u32>;
 var<workgroup> w_hold: u32;
 var<workgroup> w_answered: u32;
+
+// Word `at` of a probe's record on: its harmonics moved by `alpha` to those of
+// the update's rays, whose radiances projected on the basis sum to `sums`.
+// Radiance's coefficients by Monte Carlo over the sphere; irradiance / pi's are
+// theirs convolved, times 1 and 2/3 (uniform radiance 1 gives 1).
+fn harmonics_take(at: u32, sums: mat4x3<f32>, alpha: f32) {
+    let scale = 4.0 * PI / f32(GI_RAYS);
+    let s0 = sums[0] * scale;
+    let s1 = sums[1] * (scale * (2.0 / 3.0));
+    let s2 = sums[2] * (scale * (2.0 / 3.0));
+    let s3 = sums[3] * (scale * (2.0 / 3.0));
+    // Words: (r0 g0) (b0 r1) (g1 b1) (r2 g2) (b2 r3) (g3 b3).
+    let fresh = array<vec2<f32>, 6>(s0.rg, vec2<f32>(s0.b, s1.r), s1.gb, s2.rg, vec2<f32>(s2.b, s3.r), s3.gb);
+    for (var w = 0u; w < 6u; w++) {
+        gi_probes[at + w] = pack2x16float(mix(gi_half2(gi_probes[at + w]), fresh[w], alpha));
+    }
+}
+
+// The mean radiance the harmonics from word `at` on hold.
+fn harmonics_mean(at: u32) -> vec3<f32> {
+    return vec3<f32>(gi_half2(gi_probes[at]), gi_half2(gi_probes[at + 1u]).x) * 0.282095;
+}
 
 @compute @workgroup_size(64)
 fn gi_integrate(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -97,9 +124,11 @@ fn gi_integrate(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     }
     if workgroupUniformLoad(&w_hold) != 0u { return; }
     var radiance = vec3<f32>(0.0);
+    var glow = vec3<f32>(0.0);
     // Nothing from an inside.
     if pending.t >= 0.0 {
         radiance = scene_unpack_radiance(pending.rest);
+        glow = scene_unpack_radiance(probe_emission[wg.x * GI_RAYS + li].x);
         if spot && (pending.row & GI_ROW_INDEX) != GI_ROW_INDEX {
             radiance += scene_unpack_radiance(pending.light) * scene_occlusion_through(shadow_hits[pending.row & GI_ROW_INDEX]);
         }
@@ -110,15 +139,19 @@ fn gi_integrate(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     // ray is capped at 16 times its mean irradiance / pi, plus 2 (so a dark
     // probe still sees a sunlit opening).
     if updates > 0u {
-        let dc = vec3<f32>(gi_half2(gi_probes[index * GI_PROBE_WORDS]), gi_half2(gi_probes[index * GI_PROBE_WORDS + 1u]).x) * 0.282095;
-        let cap = 16.0 * dot(max(dc, vec3<f32>(0.0)), LUMINANCE) + 2.0;
-        let l = dot(radiance, LUMINANCE);
-        if l > cap { radiance *= cap / l; }
+        let mean = harmonics_mean(at) + harmonics_mean(at + GI_GLOW_WORD);
+        let cap = 16.0 * dot(max(mean, vec3<f32>(0.0)), LUMINANCE) + 2.0;
+        let l = dot(radiance + glow, LUMINANCE);
+        if l > cap {
+            radiance *= cap / l;
+            glow *= cap / l;
+        }
     }
     // An update of a probe asleep stands for the turns it slept through, so
     // its light follows a change in the time an awake one's does.
     let turns = select(1.0, f32(GI_ASLEEP_TURNS), asleep);
     w_radiance[li] = radiance;
+    w_glow[li] = glow;
     w_dir[li] = dir;
     w_near[li] = select(min(spacing / abs(pending.t), GI_NEAREST), 0.0, pending.t == 0.0);
     workgroupBarrier();
@@ -145,28 +178,17 @@ fn gi_integrate(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
         }
     }
     if li != 0u { return; }
-    // Irradiance / pi: radiance on L1 harmonics, convolved (bands 1, 2/3).
-    var sh = array<vec3<f32>, 4>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    // Irradiance / pi: radiance on L1 harmonics.
+    var light = mat4x3<f32>();
+    var glows = mat4x3<f32>();
     for (var k = 0u; k < GI_RAYS; k++) {
         let b = gi_sh_basis(w_dir[k]);
-        sh[0] += w_radiance[k] * b.x;
-        sh[1] += w_radiance[k] * b.y;
-        sh[2] += w_radiance[k] * b.z;
-        sh[3] += w_radiance[k] * b.w;
+        light += mat4x3<f32>(w_radiance[k] * b.x, w_radiance[k] * b.y, w_radiance[k] * b.z, w_radiance[k] * b.w);
+        glows += mat4x3<f32>(w_glow[k] * b.x, w_glow[k] * b.y, w_glow[k] * b.z, w_glow[k] * b.w);
     }
-    // Radiance's coefficients by Monte Carlo over the sphere; irradiance /
-    // pi's are theirs times 1 and 2/3 (uniform radiance 1 gives 1).
-    let scale = 4.0 * PI / f32(GI_RAYS);
-    sh[0] *= scale;
-    sh[1] *= scale * (2.0 / 3.0);
-    sh[2] *= scale * (2.0 / 3.0);
-    sh[3] *= scale * (2.0 / 3.0);
     let alpha = max(1.0 / f32(updates + 1u), 1.0 - pow(0.97, turns));
-    // Words: (r0 g0) (b0 r1) (g1 b1) (r2 g2) (b2 r3) (g3 b3).
-    let fresh = array<vec2<f32>, 6>(vec2<f32>(sh[0].r, sh[0].g), vec2<f32>(sh[0].b, sh[1].r), vec2<f32>(sh[1].g, sh[1].b), vec2<f32>(sh[2].r, sh[2].g), vec2<f32>(sh[2].b, sh[3].r), vec2<f32>(sh[3].g, sh[3].b));
-    for (var w = 0u; w < 6u; w++) {
-        gi_probes[at + w] = pack2x16float(mix(gi_half2(gi_probes[at + w]), fresh[w], alpha));
-    }
+    harmonics_take(at, light, alpha);
+    harmonics_take(at + GI_GLOW_WORD, glows, alpha);
     // Whether a surface reads it: the count starts over where one may, and a
     // probe that falls asleep takes its place among the turns by its index,
     // so each turn of the schedule wakes as many.
