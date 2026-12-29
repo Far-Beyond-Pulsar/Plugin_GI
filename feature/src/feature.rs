@@ -159,6 +159,9 @@ fn build_update(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
     // What follows are the update node's private stages: its pins are
     // [`GiUpdatePorts`].
     build.hidden(|build| -> Result<(), String> {
+        // The cache's cells take light from the lamps' side too (`gi_lamps.wgsl`):
+        // their rays leave from the frame's lamps.
+        light_samples::tree(build)?;
         build.graph.add_pass(Box::new(RadianceCache::new(
             &device,
             config.cache,

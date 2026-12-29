@@ -21,6 +21,8 @@
 //!use gi_hit
 //!use gi_guide
 //!use gi_guide_learn
+//!use gi_lamps
+//!use gi_lamps_lit
 // Indirect diffuse at a pixel (README.md, "The pixels' gather"): one ray a
 // block of internal pixels, sent where the light comes from (`gi_guide`), its
 // hit lit as GI lights a hit (`gi_hit`), and
@@ -45,7 +47,7 @@
 //   texel (its surface has just come into view) has no history to add its
 //   ray to: more rays of its own, within the frame's budget of them.
 // - `gather_lamps` (a lamp ray): what a lamp lights close by, found from the
-//   lamp ("The lamps' side" below).
+//   lamp (`gi_lamps`).
 // - `gather_hits` (a texel): its ray's hit lit as GI lights a hit
 //   (`gi_hit_light`, read at the ray's footprint there: the cell's
 //   prefiltered indirect light; a side the cache has no cell for, the
@@ -73,7 +75,8 @@ struct GatherFrame {
     // (`SceneRay::space`).
     info: vec4<u32>,
     // x: one texel in this many sends its previous ray again a frame; y: this
-    // frame's phase of them.
+    // frame's phase of them; z: the first row of the lamps' rays, which follow
+    // theirs (LAMP_RAYS).
     retrace: vec4<u32>,
     // xyz: the camera's forward axis (view depth is along it); w: a pixel's
     // width a metre of view depth.
@@ -86,9 +89,6 @@ struct GatherFrame {
     // The further rays (`gather_more`): x their first row, y how many rows
     // the frame has for them, z the most a texel gets.
     more: vec4<u32>,
-    // The lamps' rays (`gather_lamps`): x their first row, y how many, z how
-    // many of them a texel weighs; zero where the frame has no light tree.
-    lamps: vec4<u32>,
 }
 
 // The texels no previous one serves (`gather_rays`), and what each
@@ -529,192 +529,18 @@ fn retrace_row(i: u32) -> u32 {
 }
 
 // ── The lamps' side ─────────────────────────────────────────────────────────
-//
-// What a lamp lights within its own reach (the box it hangs under, the wall
-// it is on, the ceiling over a bulb) is small, and can be thousands of times
-// brighter than all else: light falls off as 1 / d^2 with the distance d to a
-// lamp. A texel's ray meets that patch once in thousands, and brings back a
-// value as many times too large: a bright dot, which the denoiser spreads and
-// keeps. In a nave lit by chandeliers under their boxes such hits were 26% of
-// the bounced light.
-//
-// From the lamp the patch is most of what there is: a few rays from the
-// frame's lamps, their directions even over what each lights (`gather_lamps`),
-// find such patches with the density per area
-//     q(y) = P(lamp) cos_y / (omega d^2)
-// for a lamp that sends its light into the solid angle omega: the same 1/d^2.
-// A texel weighs `gather.lamps.z` of them as samples of its own light, beside
-// its own ray, whose density at y is p(y) = cos_x cos_y / (pi r^2). Both
-// bring the light that lamp sends y and y sends on, so each is weighed by the
-// balance heuristic (Veach) over the two: where the lamp is near, the lamps'
-// rays stand for it; elsewhere the texel's own. The sum has the mean either
-// alone has, and no sample of it is larger than pi times what y sends, or
-// 1 / q times it.
-//
-// A lamp with an extent (a glowing bulb's mesh) sends its rays from the ball
-// round it, as if from its middle: d is from there, inside the ball q is
-// none, and what the lamp gives y is a light sample's, with a shadow ray of
-// its own. That a ray from the middle reaches y no longer follows from y
-// being lit, so a texel's own hit asks (`lamp_way`), and only where it
-// matters: near the lamp, seen from the texel (`lamp_near`).
 
-// A lamp's leaf in the light tree and the probability it is drawn with; 0:
-// none.
-struct LampChoice {
-    leaf: u32,
-    probability: f32,
-}
+fn lamps_eye() -> vec3<f32> { return gather.eye.xyz; }
+fn lamps_space() -> u32 { return gather.info.w; }
 
-// How near a lamp a point must be, squared, against its distance to the
-// texel, squared, for the lamp's rays to stand for it where the lamp has an
-// extent: one ray in 32 of the texel's finds a patch no wider than that, once
-// in the denoiser's history.
-const LAMP_NEAR: f32 = 1.0 / 32.0;
-
-// The middle of leaf `n`'s lamp (xyz) and the radius of the ball round it.
-fn lamp_ball(n: LightTreeNode) -> vec4<f32> {
-    return vec4<f32>(0.5 * (n.lo + n.hi), 0.5 * length(n.hi - n.lo));
-}
-
-fn lamp_has_extent(n: LightTreeNode) -> bool {
-    return (light_record_flags(n.info) & LIGHT_RECORD_DELTA) == 0u;
-}
-
-// What node `n` weighs in the choice of a lamp: its power as it falls off
-// toward the camera, so the rays go to the lamps the view is among; no more
-// than from a metre away, so one beside the camera leaves the others theirs.
-fn lamp_weight(n: LightTreeNode) -> f32 {
-    if !(n.power > 0.0) || (light_record_flags(n.info) & LIGHT_RECORD_INFINITE) != 0u
-        || !light_tree_sees_space(gather.info.w, n.spaces) { return 0.0; }
-    let ball = lamp_ball(n);
-    let to = ball.xyz - gather.eye.xyz;
-    return n.power / max(dot(to, to), max(ball.w * ball.w, 1.0));
-}
-
-// A lamp drawn with `u` in [0, 1).
-fn lamp_choose(u: f32) -> LampChoice {
-    if light_tree_info.finite == 0u { return LampChoice(0u, 0.0); }
-    var at = light_tree_info.root;
-    var left = u;
-    var probability = 1.0;
-    // As deep as the choice over the tree goes (`light_tree_probability`).
-    for (var level = 0u; level < 128u; level++) {
-        let n = light_tree_nodes[at];
-        if (n.second & LIGHT_TREE_LEAF) != 0u { break; }
-        let first = lamp_weight(light_tree_nodes[n.first]);
-        let sum = first + lamp_weight(light_tree_nodes[n.second]);
-        if !(sum > 0.0) { return LampChoice(at, 0.0); }
-        let share = first / sum;
-        if left < share {
-            at = n.first;
-            probability *= share;
-            left = min(left / share, 0.99999994);
-        } else {
-            at = n.second;
-            probability *= 1.0 - share;
-            left = clamp((left - share) / (1.0 - share), 0.0, 0.99999994);
-        }
-    }
-    return LampChoice(at, select(0.0, probability, lamp_weight(light_tree_nodes[at]) > 0.0));
-}
-
-// The probability `lamp_choose` draws leaf `leaf` with.
-fn lamp_probability(leaf: u32) -> f32 {
-    if !(lamp_weight(light_tree_nodes[leaf]) > 0.0) { return 0.0; }
-    var probability = 1.0;
-    var child = leaf;
-    for (var level = 0u; level < 128u; level++) {
-        let parent = light_tree_nodes[child].parent;
-        if parent == LIGHT_TREE_NONE { break; }
-        let n = light_tree_nodes[parent];
-        let a = lamp_weight(light_tree_nodes[n.first]);
-        let b = lamp_weight(light_tree_nodes[n.second]);
-        probability *= select(b, a, n.first == child) / max(a + b, 1e-30);
-        child = parent;
-    }
-    return probability;
-}
-
-// The leaf of light `light` of the frame (LIGHT_TREE_NONE: none).
-fn lamp_leaf(light: u32) -> u32 {
-    if gather.lamps.z == 0u || light_id_sampler(light) == 0u || light_tree_info.finite == 0u { return LIGHT_TREE_NONE; }
-    let record = light_tree_record(light_id_sampler(light), light_id_local(light));
-    if record >= light_tree_info.records { return LIGHT_TREE_NONE; }
-    return light_tree_leaves[record];
-}
-
-// The cosine of the widest angle from its axis lamp `n` sends light at: the
-// cone its normals span and its emission past them.
-fn lamp_cone(n: LightTreeNode) -> f32 {
-    let cos_o = light_record_cos_o(n.cones);
-    let cos_e = light_record_cos_e(n.cones);
-    if cos_o <= -1.0 || (light_record_flags(n.info) & LIGHT_RECORD_TWO_SIDED) != 0u { return -1.0; }
-    let angle = acos(clamp(cos_o, -1.0, 1.0)) + acos(clamp(cos_e, -1.0, 1.0));
-    return select(cos(angle), -1.0, angle >= PI);
-}
-
-// The density per area with which the lamps' rays a texel weighs find point
-// `y`, whose face's normal is `face`, from the lamp of leaf `leaf`.
-fn lamp_density(leaf: u32, y: vec3<f32>, face: vec3<f32>) -> f32 {
-    let n = light_tree_nodes[leaf];
-    let ball = lamp_ball(n);
-    let from_lamp = y - ball.xyz;
-    let d2 = dot(from_lamp, from_lamp);
-    if d2 <= ball.w * ball.w { return 0.0; }
-    let dir = from_lamp / sqrt(max(d2, 1e-12));
-    let cone = lamp_cone(n);
-    if dot(scene_unpack_unit(n.axis), dir) < cone { return 0.0; }
-    return f32(gather.lamps.z) * lamp_probability(leaf) * abs(dot(face, dir)) / (2.0 * PI * (1.0 - cone) * max(d2, 1e-12));
-}
-
-// Whether the rays of leaf `leaf`'s lamp stand for point `y` as a texel
-// `r2` (squared) away gets its light.
-fn lamp_near(leaf: u32, y: vec3<f32>, r2: f32) -> bool {
-    let n = light_tree_nodes[leaf];
-    let from_lamp = y - lamp_ball(n).xyz;
-    return !lamp_has_extent(n) || dot(from_lamp, from_lamp) < LAMP_NEAR * r2;
-}
-
-// Lamp ray `j`'s numbers: the lamp's, even over the frame's rays, and the
-// direction's.
-fn lamp_choice(j: u32) -> LampChoice {
-    let shift = frame_unit(frame_hash(gather.info.y ^ 0x5bd1e995u));
-    return lamp_choose(min((f32(j) + shift) / f32(gather.lamps.y), 0.99999994));
-}
-
-// A lamp's ray: from the lamp, evenly over the directions it sends light in.
+// A lamp's ray (`gi_lamps`).
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn gather_lamps(@builtin(global_invocation_id) id: vec3<u32>) {
     let j = ray_stream_row(id);
-    if j >= gather.lamps.y { return; }
-    let row = gather.lamps.x + j;
-    rays[row].t_max = 0.0;
-    if gather.lamps.z == 0u { return; }
-    let choice = lamp_choice(j);
-    if choice.probability <= 0.0 { return; }
-    let n = light_tree_nodes[choice.leaf];
-    let ball = lamp_ball(n);
-    let cone = lamp_cone(n);
-    let u = texel_sample(gather.info.y, j, 0x3c6ef372u);
-    let z = mix(1.0, cone, u.x);
-    let across = sqrt(max(1.0 - z * z, 0.0));
-    let axis = scene_unpack_unit(n.axis);
-    let side = normalize(cross(select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(axis.y) > 0.9), axis));
-    let dir = normalize(side * (across * cos(2.0 * PI * u.y)) + cross(axis, side) * (across * sin(2.0 * PI * u.y)) + axis * z);
-    // As wide as its share of the lamp's directions.
-    let spread = sqrt(2.0 * PI * (1.0 - cone) / f32(gather.lamps.y));
-    rays[row] = SceneRay(
-        ball.xyz + ball.w * dir,
-        min(n.range, GI_RAY_REACH),
-        dir,
-        scene_cone_in_space(scene_ray_cone(ball.w * spread, spread, RAY_MASK_ALL), gather.info.w),
-    );
-}
-
-// The density `along` (a solid angle) of a ray along unit `dir`, per area at the
-// point it meets (normal `m`), `d2` its distance squared.
-fn density_there(along: f32, m: vec3<f32>, dir: vec3<f32>, d2: f32) -> f32 {
-    return along * abs(dot(m, dir)) / max(d2, 1e-12);
+    if j >= LAMP_RAYS { return; }
+    var ray = no_ray();
+    if lamps_any() { ray = lamp_ray(lamp_choice(j, gather.info.y), texel_sample(gather.info.y, j, 0x3c6ef372u)); }
+    rays[gather.retrace.z + j] = ray;
 }
 
 // What the lamps' rays bring a texel: irradiance, the unit way to where it
@@ -728,7 +554,7 @@ struct LampsLight {
 }
 
 // What the lamps' rays bring texel `i`, whose surface is at `x` with normal
-// `n` and drawn face `face`: of as many of them as `gather.lamps.z`, evenly over the frame's, one
+// `n` and drawn face `face`: of as many of them as LAMPS_WEIGHED, evenly over the frame's, one
 // drawn by what it brings (`frame_reservoir`), standing for them all, its way
 // from here not traced yet. Most are behind the surface or its face, so what is
 // cheap to tell of one comes first, and its guide is read for the first that is not.
@@ -737,9 +563,9 @@ fn lamps_weighed(i: u32, x: vec3<f32>, n: vec3<f32>, face: vec3<f32>) -> LampsLi
     var g: Guide;
     var guided = false;
     var c = reservoir_combine();
-    for (var k = 0u; k < gather.lamps.z; k++) {
-        let at = (f32(k) + choice(i, 48u + k)) / f32(gather.lamps.z);
-        let row = gather.lamps.x + min(u32(at * f32(gather.lamps.y)), gather.lamps.y - 1u);
+    for (var k = 0u; k < LAMPS_WEIGHED; k++) {
+        let at = (f32(k) + choice(i, 48u + k)) / f32(LAMPS_WEIGHED);
+        let row = gather.retrace.z + min(u32(at * f32(LAMP_RAYS)), LAMP_RAYS - 1u);
         let sampled = hit_light[row].row;
         let density = hit_light[row].lamp;
         if rays_in[row].t_max <= 0.0 || sampled == GATHER_NONE || density <= 0.0 { continue; }
@@ -749,23 +575,17 @@ fn lamps_weighed(i: u32, x: vec3<f32>, n: vec3<f32>, face: vec3<f32>) -> LampsLi
         let to = point - x;
         let d2 = dot(to, to);
         if d2 < 1e-12 || dot(n, to) <= 0.0 || dot(face, to) <= 0.0 { continue; }
-        // (A light sample at a lamp's hit may be another's.)
-        let leaf = hit_light[row].lamps_from;
-        if light_sample_light(light_samples[sampled]) != light_tree_nodes[leaf].first || !lamp_near(leaf, point, d2) { continue; }
         let dir = to / sqrt(d2);
-        let normal = scene_surface_face(surfaces[row]);
-        let cosine = dot(n, dir) * abs(dot(normal, dir)) / d2;
-        if cosine <= 0.0 { continue; }
-        let lit = gi_hit_direct(surfaces[row], dir, light_samples[sampled], GI_SIDE_NEAR | GI_SIDE_FAR);
-        if !lit.lit { continue; }
+        let gives = lamp_gives(hit_light[row].lamps_from, point, dir, d2, n, hits[row], surfaces[row], light_samples[sampled]);
+        if gives.cosine <= 0.0 { continue; }
         if !guided {
             let own = texel_guide(i, x, n);
             g = guide_at(own.at, own.cell, x, n);
             guided = true;
         }
-        let own = density_there(guide_along(&g, dot(n, dir) / PI, dir).density, normal, dir, d2);
+        let own = density_there(guide_along(&g, dot(n, dir) / PI, dir).density, gives.face, dir, d2);
         // The balance heuristic: this side's share over its density.
-        let brings = lit.light * scene_way_through(hits[row], surfaces[row]) * (cosine / (own + density));
+        let brings = gives.light * (gives.cosine / (own + density));
         let y = luminance(brings);
         c = reservoir_add(c, k, y, y, 1.0, choice(i, 56u + k));
         if c.chosen == k && y > 0.0 { kept = LampsLight(brings / y, dir, point, row); }
@@ -776,7 +596,7 @@ fn lamps_weighed(i: u32, x: vec3<f32>, n: vec3<f32>, face: vec3<f32>) -> LampsLi
 
 // Whether stream row `row` is a lamp's ray.
 fn lamp_row(row: u32) -> bool {
-    return row >= gather.lamps.x && row - gather.lamps.x < gather.lamps.y;
+    return row >= gather.retrace.z && row - gather.retrace.z < LAMP_RAYS;
 }
 
 // Whether stream row `row` is a ray whose hit is lit as a sample: a texel's
@@ -1088,7 +908,7 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
     var key = 0u;
     // A lamp's ray asks for its own lamp's light alone.
     let k = select(hit_samples(), 1u, lamp);
-    var asked_light = 0u;
+    var lamp_asked: LightQuery;
     var light = gather_no_light();
     var query_pos = vec3<f32>(0.0);
     var query_footprint = 0.0;
@@ -1147,17 +967,9 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
         let ray = rays_in[i];
         let m = met(i);
         if m.t > 0.0 {
-            light.lamps_from = lamp_choice(i - gather.lamps.x).leaf;
-            let n = light_tree_nodes[light.lamps_from];
-            // One with an extent is sampled as any light is.
-            asked_light = select(n.first, 0u, lamp_has_extent(n));
-            query_seed = frame_hash(row_key(i, ray) ^ gather.info.y * 0x9e3779b9u);
-            key = row_key(i, ray);
-            query_pos = m.point;
-            query_footprint = scene_ray_footprint(ray, m.t);
-            query_normal = m.normal;
-            query_both = true;
-            query_space = scene_ray_space(ray);
+            light.lamps_from = lamp_choice(i - gather.retrace.z, gather.info.y).leaf;
+            let own = row_key(i, ray);
+            lamp_asked = lamp_query(light.lamps_from, ray, m.t, m.normal, texel_sample(own, gather.info.y, 1u), frame_hash(frame_hash(own ^ gather.info.y * 0x9e3779b9u)));
             light.lamp = lamp_density(light.lamps_from, m.point, m.normal);
             want = true;
         }
@@ -1180,11 +992,8 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
     workgroupBarrier();
     if want {
         light.row = w_base + slot;
-        if lamp && asked_light != 0u {
-            // (A lamp without extent has one point.)
-            light_queries[light.row] = light_query_at(query_pos, query_footprint, query_normal, query_both, asked_light, 0u, query_space);
-        }
-        for (var j = 0u; j < k && asked_light == 0u; j++) {
+        if lamp { light_queries[light.row] = lamp_asked; }
+        for (var j = 0u; j < k && !lamp; j++) {
             let u = texel_sample(key, gather.info.y, 1u + j);
             let sj = frame_hash(query_seed ^ (j * 0x9e3779b9u));
             let query = light_query_known(light_query_point(query_pos, query_footprint, query_normal, query_both, u, sj, query_space), query_arrives, query_samples);
@@ -1242,7 +1051,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
     var way_ray: SceneRay;
     var want_way = false;
     let traced = traced_size();
-    if i < traced.x * traced.y && gather.lamps.z > 0u && drawn(rays_in[i]) {
+    if i < traced.x * traced.y && lamps_any() && drawn(rays_in[i]) {
         let q = vec2<i32>(traced_pixel(vec2<u32>(i % traced.x, i / traced.x)));
         let x = position_at(q).xyz;
         let n = helio_gbuffer_normal(textureLoad(gbuf_normal, q, 0).xyz);
@@ -1250,14 +1059,7 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
         if any(lamps.light > vec3<f32>(0.0)) {
             let footprint = footprint_at(x);
             let off = scene_surface_offset(x, footprint);
-            let o = x + n * off;
-            let to = lamps.sample - o;
-            lamps_ray = SceneRay(
-                o,
-                max(length(to) - 2.0 * scene_surface_offset(lamps.sample, footprint), 1e-4),
-                normalize(to),
-                scene_cone_in_space(scene_ray_cone(footprint, 0.0, RAY_MASK_ALL), gather.info.w),
-            );
+            lamps_ray = lamp_to(x + n * off, lamps.sample, footprint, gather.info.w);
             light.lamps = scene_pack_radiance(lamps.light);
             light.lamps_dir = scene_pack_unit(lamps.dir);
             light.lamps_from = lamps.row;
@@ -1318,17 +1120,8 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
                 let leaf = lamp_leaf(light_sample_light(chosen_sample));
                 if leaf != LIGHT_TREE_NONE && lamp_near(leaf, p, t * t) {
                     light.lamp = lamp_density(leaf, p, scene_surface_face(surface));
-                    let n = light_tree_nodes[leaf];
-                    want_way = light.lamp > 0.0 && lamp_has_extent(n);
-                    if want_way {
-                        let ball = lamp_ball(n);
-                        let face = scene_surface_face(surface);
-                        let off = scene_surface_offset(p, footprint);
-                        let o = p + face * select(-off, off, dot(face, ball.xyz - p) > 0.0);
-                        let to = ball.xyz - o;
-                        way_ray = SceneRay(o, max(length(to) - ball.w, 1e-4), normalize(to),
-                            scene_cone_in_space(scene_ray_cone(0.0, 0.0, RAY_MASK_ALL), scene_ray_space(ray)));
-                    }
+                    want_way = light.lamp > 0.0 && lamp_has_extent(light_tree_nodes[leaf]);
+                    if want_way { way_ray = lamp_way(leaf, p, scene_surface_face(surface), footprint, scene_ray_space(ray)); }
                 }
                 want = true;
             }
@@ -1338,13 +1131,9 @@ fn gather_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_in
         // What a lamp with an extent gives what its ray met, from the point of
         // it sampled.
         let sample = light_samples[hit_light[i].row];
-        let n = light_tree_nodes[hit_light[i].lamps_from];
-        if lamp_has_extent(n) && light_sample_found(sample) && light_sample_light(sample) == n.first {
+        if lamp_shaded(hit_light[i].lamps_from, sample) {
             let m = met(i);
-            let footprint = scene_ray_footprint(rays_in[i], m.t);
-            let face = scene_surface_face(surfaces[i]);
-            let side = select(-face, face, dot(face, light_sample_dir(sample)) > 0.0);
-            shadow = gi_shadow_ray(m.point, side, sample, footprint, scene_ray_space(rays_in[i]));
+            shadow = lamp_shade_ray(m.point, scene_surface_face(surfaces[i]), sample, scene_ray_footprint(rays_in[i], m.t), scene_ray_space(rays_in[i]));
             asked = scene_occlusion_ask(sample.light, scene_hit_origin(hits[i]));
             want = true;
         }

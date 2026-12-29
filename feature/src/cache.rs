@@ -13,13 +13,16 @@
 //! a shadow ray each, the sky on a miss, apart what the hit reflects of the
 //! cache's own light) and the cell's own direct light (a light sample and a
 //! shadow ray a ray), and [`RadianceCacheFold`] folds each cell's rays into
-//! it.
+//! it. What a lamp lights close by, its own glass first, a cell's rays find a few
+//! times in thousands: [`LAMP_RAYS`] rays a frame leave from the lamps for the
+//! cells, after the cells' own (`gi_lamps.wgsl`, README.md "What a lamp lights
+//! close by"), and a cell adds what one of them brings it.
 //!
 //! The constants, and where each comes from:
 //!
 //! - [`RAYS_PER_CELL`] (4): a cell's update is a stratified set of the
 //!   hemisphere (two low rays in two opposite ways of its surface that turn
-//!   each frame, two high in an azimuth half each), the fewest strata whose
+//!   each update, two high in an azimuth half each), the fewest strata whose
 //!   mean a change test can judge and that explore every way of its surface
 //!   once in four updates.
 //! - A cell's parts: direct (its light samples), indirect (what its rays'
@@ -29,15 +32,20 @@
 //!   are stationary in a static scene; each is the plain mean of its
 //!   updates since it last restarted (weights that depend on the samples
 //!   bias a mean: a first version, restarting at the bright update that
-//!   tripped its test, doubled the cathedral's indirect light), over as
+//!   tripped its test, doubled the cathedral's indirect light), of the last
+//!   [`HISTORY_MAX`] at most. Its cell traces at once until the part holds as
 //!   many updates as bring its relative standard error to [`ERROR`] (3%:
 //!   `(1.2533 * mad / mean / ERROR)^2`, the mean absolute deviation the
 //!   change test measures), between [`HISTORY_MIN`] (16, twice what the
 //!   change test needs before it judges) and [`HISTORY_MAX`] (64, twice
 //!   the first version's 32: a noisier part's error stays above the target,
 //!   and the work a cell takes to settle, which a moving view's new cells
-//!   multiply, stays a few dozen updates). The bounced part follows the cells its hits read, which
-//!   converge themselves: [`BOUNCED`] updates (16), so each bounce settles
+//!   multiply, stays a few dozen updates), and at its refreshes from there.
+//!   The deviation is of clamped luminance, so a part that meets a lamp's
+//!   glass with one ray in thousands looks quiet: while its value held only
+//!   the updates its test asked for, 17 of them, it was twice as noisy as
+//!   with 64, and such a ray showed as a patch that faded over seconds. The
+//!   bounced part follows the cells its hits read, which converge themselves: [`BOUNCED`] updates (16), so each bounce settles
 //!   in a few dozen updates whatever the noise of the others. One history
 //!   for both, as before, made each bounce wait on the last: the CPU
 //!   radiosity box read 5-8% low once its histories filled.
@@ -150,16 +158,17 @@ use std::sync::Arc;
 
 use helio_core::graph::ports::{Access, Buffer, Contract, Io, Port, PortDecl};
 use helio_core::{PassContext, PassIo, PrepareContext, RenderPass, Result as HelioResult};
+use helio_frame_api::rays::light_samples;
 use helio_frame_api::rays::radiance_cache::{
     self, RadianceCacheEntry, RadianceCacheFrame, RadianceCacheSlot, ENTRIES, FRAME, LEVELS, SLOTS,
 };
 use helio_frame_api::rays::stream::{self, Stream};
 use helio_frame_api::sampling::HASH_SNIPPET;
 
-use crate::gather::optional_surfaces;
+use crate::gather::{bind_tree, no_tree, optional_surfaces, LampPorts, LAMP_RAYS};
 use crate::{
     buffer, compute, entry, pipeline_layout, storage, uniform, FRAME_BYTES, GI_ANSWERED,
-    GI_COMMON_SNIPPET, GI_FRAME, GI_PENDING, GI_RAYS_SNIPPET,
+    GI_COMMON_SNIPPET, GI_FRAME, GI_PENDING, GI_RAYS_SNIPPET, GI_TRACE, TRACE_BYTES,
 };
 use crate::{column, written};
 
@@ -245,8 +254,11 @@ const CACHE_LIFE: Contract<Buffer> = column("gi_cache_life", 4);
 const CACHE_CELLS: Contract<Buffer> = column("gi_cache_cells", 4);
 pub(crate) const CACHE_PLAN: Contract<Buffer> = column("gi_cache_plan", 4);
 pub(crate) const CACHE_LIST: Contract<Buffer> = column("gi_cache_list", 4);
-/// What GI's light pass leaves a cache ray for its cell's own direct light.
-pub(crate) const CELL_PENDING: Contract<Buffer> = column("gi_cell_pending", 20);
+/// What GI's light pass leaves a cache ray for its cell's own direct light and
+/// the lamps' side of its indirect.
+pub(crate) const CELL_PENDING: Contract<Buffer> = column("gi_cell_pending", CELL_PENDING_BYTES);
+/// `CachePending`'s bytes (`gi_rays.wgsl`).
+pub(crate) const CELL_PENDING_BYTES: u64 = 40;
 /// Words of `cache_plan`: the frame's own, then those kept across frames
 /// (the drift, `PLAN_DRIFT` on).
 const PLAN_WORDS: u64 = PLAN_FRAME_WORDS + 3;
@@ -316,7 +328,7 @@ impl CacheConfig {
 }
 
 /// The snippets `gi_cache.wgsl` is built with.
-pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
+pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 13] = [
     HASH_SNIPPET,
     stream::SNIPPET,
     stream::SURFACE_SNIPPET,
@@ -326,6 +338,10 @@ pub(crate) const SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
     helio_frame_api::gbuffer::BSDF_SNIPPET,
     GI_COMMON_SNIPPET,
     GI_RAYS_SNIPPET,
+    light_samples::SNIPPET,
+    light_samples::RECORDS_SNIPPET,
+    light_samples::TREE_SNIPPET,
+    crate::GI_LAMPS_SNIPPET,
 ];
 
 fn module(device: &wgpu::Device) -> wgpu::ShaderModule {
@@ -437,6 +453,8 @@ struct CachePorts {
     plan: Port<Buffer>,
     list: Port<Buffer>,
     cells: Port<Buffer>,
+    trace: Port<Buffer>,
+    tree: LampPorts,
 }
 
 pub struct RadianceCache {
@@ -452,13 +470,20 @@ pub struct RadianceCache {
     select: helio_core::shader::DeferredCompute,
     end: helio_core::shader::DeferredCompute,
     generate: helio_core::shader::DeferredCompute,
+    lamps: helio_core::shader::DeferredCompute,
+    no_tree: wgpu::Buffer,
     stats: wgpu::Buffer,
     cache: helio_core::gpu_cache::GpuCache,
 }
 
 impl RadianceCache {
-    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 12] {
+    pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 16] {
+        let [nodes, leaves, info] = LampPorts::entries();
         [
+            nodes,
+            leaves,
+            info,
+            uniform(17, TRACE_BYTES),
             uniform(0, RadianceCacheFrame::BYTES),
             storage(1, false),
             storage(2, false),
@@ -518,6 +543,8 @@ impl RadianceCache {
             plan: io.publish("gi_cache_plan", CACHE_PLAN),
             list: io.publish("gi_cache_list", CACHE_LIST),
             cells: io.publish("gi_cache_cells", CACHE_CELLS),
+            trace: io.optional("gi_trace", GI_TRACE),
+            tree: LampPorts::declare(&mut io),
         };
         Self {
             decls: io.into_ports(),
@@ -528,6 +555,8 @@ impl RadianceCache {
             select: pipeline("cache_select"),
             end: writer("cache_end"),
             generate: pipeline("cache_rays"),
+            lamps: pipeline("cache_lamps"),
+            no_tree: no_tree(device),
             args_layout,
             layout,
             state: State::new(device, config),
@@ -578,8 +607,9 @@ impl RenderPass for RadianceCache {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let (Some(gi), Some(header), Some(rays), Some(hits)) = (
+        let (Some(gi), Some(trace), Some(header), Some(rays), Some(hits)) = (
             written(ctx, self.io.gi),
+            written(ctx, self.io.trace),
             written(ctx, self.io.header),
             written(ctx, self.io.rays),
             written(ctx, self.io.hits),
@@ -587,6 +617,8 @@ impl RenderPass for RadianceCache {
             return Ok(());
         };
         let s = &self.state;
+        let tree = self.io.tree.read(ctx, &self.no_tree);
+        let [nodes, leaves, info] = bind_tree(&tree);
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
@@ -606,6 +638,10 @@ impl RenderPass for RadianceCache {
                     entry(9, &header),
                     entry(10, &self.stats),
                     entry(11, &s.cells),
+                    entry(17, &trace),
+                    nodes,
+                    leaves,
+                    info,
                 ],
             },
         );
@@ -639,6 +675,8 @@ impl RenderPass for RadianceCache {
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(&self.generate);
         pass.dispatch_workgroups_indirect(&s.args, 16);
+        pass.set_pipeline(&self.lamps);
+        pass.dispatch_workgroups(LAMP_RAYS.div_ceil(64), 1, 1);
         Ok(())
     }
 

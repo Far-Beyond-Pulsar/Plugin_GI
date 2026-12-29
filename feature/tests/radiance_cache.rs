@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use common::{gpu, CacheQuery, CacheRead, Harness, Setup, Shape};
 use glam::{DVec3, Vec3};
 use helio_frame_api::rays::radiance_cache::cell_size;
-use helio_frame_api::rays::stream::space_of_slot;
+use helio_frame_api::rays::stream::{space_of_slot, SPACE_ANY};
 use helio_pass_gi::cache::{refresh_period, EVICT_AGE, HISTORY_MAX, HISTORY_MIN};
 use helio_pass_gi::{CacheConfig, GiSettings};
 
@@ -54,10 +54,10 @@ fn until(
 }
 
 /// Every read found with at least the least history, and its histories once
-/// unchanged over two refresh periods, each in its own time: its cell is settled (its parts hold
+/// neither fallen nor grown by more than its refreshes over two refresh
+/// periods, each in its own time: its cell is settled (its parts hold
 /// the histories their noise asks for, its bounced part's change test sees
-/// the cells it reads no longer move; only refreshes reach it, which keep
-/// them). A change test noise trips in one cell now and then restarts that
+/// the cells it reads no longer move; only refreshes reach it). A change test noise trips in one cell now and then restarts that
 /// one, and says nothing of the others. Renders frames until then, under the wall-clock guard; the frames
 /// it took and the last reads.
 fn settle(h: &mut Harness, what: &str) -> (usize, Vec<CacheRead>) {
@@ -70,26 +70,31 @@ fn settle_first(h: &mut Harness, what: &str, judged: usize) -> (usize, Vec<Cache
     let start = Instant::now();
     let hold = 2 * refresh_period() as usize;
     let mut frames = 0;
-    // By read: its last histories, and the frames they have stood.
-    let mut held: Vec<([u32; 2], usize)> = Vec::new();
+    // A cell takes two refreshes in that time, three where it begins at one.
+    const REFRESHES: u32 = 3;
+    // By read: its histories when it was first still, its last, and the
+    // frames between.
+    let mut held: Vec<([u32; 2], [u32; 2], usize)> = Vec::new();
     let mut settles: Vec<bool> = Vec::new();
     loop {
         let stats = h.frame_stats();
         frames += 1;
         let mut reads = h.cache_reads();
         reads.truncate(judged);
-        held.resize(reads.len(), ([0; 2], 0));
+        held.resize(reads.len(), ([0; 2], [0; 2], 0));
         settles.resize(reads.len(), false);
         let cells = stats.get("radiance_cache.cells").unwrap_or(0);
         let settled = stats.get("radiance_cache.settled").unwrap_or(0);
         for ((r, held), settles) in reads.iter().zip(&mut held).zip(&mut settles) {
             let found =
                 r.level.is_some() && r.history[0] >= HISTORY_MIN && r.history[1] >= HISTORY_MIN;
-            *held = match r.history == held.0 {
-                true => (held.0, held.1 + 1),
-                false => (r.history, 0),
+            let (first, last, stood) = *held;
+            let still = (0..2).all(|p| (last[p]..=first[p] + REFRESHES).contains(&r.history[p]));
+            *held = match still {
+                true => (first, r.history, stood + 1),
+                false => (r.history, r.history, 0),
             };
-            *settles |= found && held.1 >= hold;
+            *settles |= found && held.2 >= hold;
         }
         if settles.iter().all(|settles| *settles) {
             println!("{what} after {frames} frames: {settled} of {cells} cells settled");
@@ -764,6 +769,81 @@ fn a_cell_beside_a_lamp_holds_the_mean_of_what_reads_it() {
     }
 }
 
+/// A lamp a hand's breadth under the ceiling of a room whose other walls and floor
+/// are black lights a patch of it that holds most of what the floor gets, and
+/// one ray in some two thousand of a floor cell's own finds it. A cell that did
+/// took it for the light of its place, a pool of light for the hundred frames
+/// its mean holds, and one that did not was too dark. The lamps' rays find it
+/// for all of them (`gi_lamps.wgsl`): the floor's cells hold the light the
+/// integral over the ceiling gives them, each and not in the mean of them alone
+/// (0.05 of it apart measured, and 0.8 to 1.4 by their own rays).
+#[test]
+fn a_lamp_s_patch_lights_every_cell_as_the_integral_says() {
+    const UNDER: f64 = 0.1;
+    let (mut setup, b) = lit_box_setup(DVec3::new(1000.0, 2.0, -500.0));
+    let ceiling = b.hi.y - 0.05;
+    let lamp = DVec3::new(b.light.x, ceiling - UNDER, b.light.z);
+    setup.lights = vec![common::point_light(
+        (lamp - setup.origin).as_vec3(),
+        INTENSITY,
+        RANGE,
+    )];
+    let slab = DVec3::new(b.lo.x, ceiling, b.lo.z);
+    let Some(mut h) = harness(
+        setup,
+        vec![Shape::room(b.lo, b.hi, 0.0), Shape::solid(slab, b.hi, HALF)],
+    ) else {
+        return;
+    };
+    // (The space the harness's camera sees, as its lamps' rays do.)
+    let floor: Vec<CacheQuery> = walls(b.lo, b.hi, 0.5, SPACE_ANY)
+        .into_iter()
+        .filter(|q| q.normal == Vec3::Y)
+        .collect();
+    // The ceiling in rings round the lamp, even in the angle there.
+    let truth = |p: DVec3| {
+        let (rings, spokes) = (512, 64);
+        let height = ceiling - p.y;
+        let step = (8.0 / UNDER).atan() / f64::from(rings);
+        let mut sum = 0.0;
+        for ring in 0..rings {
+            let angle = (f64::from(ring) + 0.5) * step;
+            let r = UNDER * angle.tan();
+            let area = r * UNDER / angle.cos().powi(2) * step * 2.0 * PI / f64::from(spokes);
+            for spoke in 0..spokes {
+                let round = (f64::from(spoke) + 0.5) / f64::from(spokes) * 2.0 * PI;
+                let at = DVec3::new(lamp.x + r * round.cos(), ceiling, lamp.z + r * round.sin());
+                if (at - b.lo).min_element() < 0.0 || (b.hi - at).min_element() < 0.0 {
+                    continue;
+                }
+                let (i, far) = (f64::from(INTENSITY), f64::from(RANGE));
+                let gets = point_irradiance(lamp, i, far, at, DVec3::NEG_Y);
+                let d2 = (at - p).length_squared();
+                sum += gets * f64::from(HALF) / PI * height * height / (d2 * d2) * area;
+            }
+        }
+        sum
+    };
+    h.read_cache(floor.clone(), true);
+    h.frames(4 * HISTORY_MAX as usize);
+    let shares: Vec<f64> = h
+        .cache_reads()
+        .iter()
+        .zip(&floor)
+        .map(|(r, q)| f64::from(r.indirect.x) / truth(q.world))
+        .collect();
+    let n = shares.len() as f64;
+    let mean = shares.iter().sum::<f64>() / n;
+    let spread = (shares.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / n).sqrt();
+    println!(
+        "{n} cells hold {mean:.3} of the integral in the mean, {spread:.3} apart, from {:.3} to {:.3}",
+        shares.iter().copied().fold(f64::MAX, f64::min),
+        shares.iter().copied().fold(0.0, f64::max)
+    );
+    assert!((mean - 1.0).abs() < 0.05, "{mean}");
+    assert!(spread < 0.1, "{spread}");
+}
+
 /// The lit box, the light switched off once the cache settled: the time
 /// until the four points' irradiance is under 5% of what it was. A settled
 /// cell is updated once a refresh period; the first updates without the
@@ -884,10 +964,14 @@ fn an_origin_change_moves_no_entry_and_changes_no_value() {
         }
         assert_eq!(slots_after[s].state, slots[s].state, "slot {s}");
         let (a, b) = (entries[s], entries_after[s]);
-        assert_eq!(
-            (a.key, a.history & 0xffff),
-            (b.key, b.history & 0xffff),
-            "slot {s}"
+        // (Its histories may have grown by a refresh. None started again.)
+        assert_eq!(a.key, b.key, "slot {s}");
+        assert!(
+            b.history & 0xff >= a.history & 0xff
+                && (b.history >> 8) & 0xff >= (a.history >> 8) & 0xff,
+            "slot {s}: {:#x} after {:#x}",
+            b.history,
+            a.history
         );
         assert_eq!(
             (a.direct, a.indirect, a.bounced),

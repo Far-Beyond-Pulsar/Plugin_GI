@@ -74,7 +74,8 @@ phase, and holds the whole update:
      whichever side rounding put it. The CPU writes the probes' count into
      the header; the cache adds its rays' on the GPU.
 2. **`RadianceCache`** (below): evicts, lists this frame's cells to light,
-   writes their rays after the probes' and the stream's count.
+   writes their rays after the probes', the lamps' for them all after those
+   ("What a lamp lights close by") and the stream's count.
 3. **The tracers** (`stream::trace`), once for both kinds of ray: each ray's
    nearest hit (`SceneHit`: distance, tracer, inside) and its
    `SceneSurface` (shading and face normals, base colour, transmission,
@@ -118,9 +119,11 @@ phase, and holds the whole update:
      footprint there, its normal, lit from both sides when it lets light
      through, its space) and one at its cell's point.
 
+   And a lamps' ray: a query for its own lamp's light at its hit.
+
    The queries are packed into GI's light batch (`radiance_cache`,
-   `light_batch()`: a row a probe ray, two a cache ray) from row 0, a
-   workgroup's together.
+   `light_batch()`: a row a probe ray, two a cache ray, one a lamps' ray) from
+   row 0, a workgroup's together.
 
    A miss takes the sky (`gi_sky_radiance`, one call for every reader): the
    atmosphere's radiance table at the ray's origin (`sky_radiance_eval`:
@@ -154,8 +157,8 @@ phase, and holds the whole update:
    wide as the cell, with no spread (cut-outs on the way are tested at it),
    and end short of a local light (a directional light's reach a planet
    across). They are packed into the shadow stream (`radiance_cache_shadow`,
-   `RayClass::Occlusion`, two a cache ray and one a probe ray at most) from
-   row 0, a
+   `RayClass::Occlusion`, two a cache ray and one a probe ray at most, and the
+   ways between the cells, the hits and the lamps) from row 0, a
    workgroup's together, each row asking about its sample's light and
    naming the hit it leaves (`scene_occlusion_ask`; a cell's ray names no
    surface); a one-invocation dispatch writes the stream's dispatch from
@@ -385,12 +388,19 @@ and marked by the readers whose hits make the working set. GI publishes it
   what the hit reflects of the cache's own light (none from a hit the cache
   has no light for: the probes' irradiance there would carry light into the
   cache across what its cells keep apart, a thin card's lit top into the
-  shade under it); the cell's own light sample and shadow ray a ray.
+  shade under it); the cell's own light sample and shadow ray a ray; and, a
+  cell, what the lamps' rays bring it of what lamps light close by, with one
+  shadow ray, the cell's own rays' hits there counting by what is left
+  ("What a lamp lights close by"). By its own rays alone one cell in some took
+  a lantern's glass for the light of its whole place and shone on all round it
+  for as long as its history holds: in `lamp_room` a fifth of the bounced light
+  came so, and the room's light moved by 15% over 350 frames.
 - **The fold** (`RadianceCacheFold`, a lane a lit cell): three parts. The
   direct (the cell's light samples) and indirect (what the hits send as
   the rays meet them) are stationary: the plain mean of their updates
-  since they last restarted, over as many as bring the relative standard
-  error to 3%, 16 to 64. The bounced (what the hits reflect of the
+  since they last restarted, the last 64 at most. A cell is settled once
+  they hold as many as bring the relative standard error to 3%, 16 to 64,
+  and takes the rest at its refreshes. The bounced (what the hits reflect of the
   cache's light: the later bounces) follows the cells it reads: 16
   updates, so bounces settle in a few dozen updates. A change test (fast
   mean of 4 updates against the history's, of clamped luminance, 4
@@ -509,9 +519,8 @@ frame's ray again. Two things say its light changed:
 
 - *The cache cell it ends in started again*: the cell's own test found its light
   moved. Every such ray counts: a lamp that goes out takes the cells' light one
-  by one, one ray or none of a tile's 64 a frame. A cell's count of updates falls
-  for another reason too, its history following its noise between 16 and 64: only
-  a part of it that falls below the 16 has started again.
+  by one, one ray or none of a tile's 64 a frame. A part whose
+  count of updates falls below the 16 every settled one has, has started again.
 - *It meets something else.* Through leaves a ray does so each time: whether a
   cut-out stops it is drawn by its cover over the ray's width, and leaves move.
   As many such rays bring more than before as bring less. So these count by how
@@ -530,16 +539,18 @@ Bistro's awning with nothing in it moving, and single rays showed as soft spots.
 An object that takes less than about a seventh of a place's light is not told from
 chance by a tile's 64 rays: its light then leaves over the history's 32 frames.
 
-**What a lamp lights close by.** A lamp without extent lights a surface at
+**What a lamp lights close by** (`gi_lamps.wgsl`; for the gather's texels and for
+the radiance cache's cells, each with 128 rays a frame of its own). A lamp without extent lights a surface at
 distance d by 1/d^2, so the hand's breadth of ceiling over a pendant holds
 much of what the room gets back from it, and one cosine-distributed ray in
 hundreds finds it: each hit was a bright dot (a texel's estimate spread by 12.5
 times its mean). From the lamp that patch is most of what there is, so a few
-rays a frame leave the scene's lamps, and each texel weighs 4 of their hits
+rays a frame leave the scene's lamps, and each texel, and each cell lit, weighs 4 of their hits
 as samples of its own light, one of them drawn by what it brings and its way
 from the texel traced. Both ways to a point (the texel's ray, the lamp's)
 bring the same light, so each is weighed by the balance heuristic over the
-two densities, `p cos / d^2` (`p` the guide's and the cosine's, below) and
+two densities, `p cos / d^2` (`p` the guide's and the cosine's, below; a
+cell's: four cosine rays') and
 `P(lamp) cos / (omega d^2)`: the
 mean stays the integral's, and the 1/d^2 cancels (the spread is 0.5 of the
 mean). A glowing bulb's mesh does the same from the ball round it: what its
@@ -548,7 +559,10 @@ a texel's own hit asks with one more ray whether the lamp's rays reach it,
 only close to the lamp (`lamp_near`: a patch one ray in 32 finds at most).
 The lamps are drawn by their power as it falls off toward the camera, down
 the frame's light tree. Checked against the integral, for a point's light and
-a bulb's, with a screen in the light's way: `tests/pixel_gather.rs`.
+a bulb's, with a screen in the light's way: `tests/pixel_gather.rs`; and in the
+cache: 144 floor cells under a lamp 10 cm from a ceiling hold 1.00 of the
+integral in the mean, 0.87 to 1.12 each, where their own rays alone gave 0.12 to
+8.6 (`tests/radiance_cache.rs`).
 
 **The guide** (`gi_guide.wgsl`). A small place much brighter than the rest (the
 spot the sun leaves on a room's wall, a glowing mesh's near wall) is found by
@@ -736,7 +750,9 @@ reflections are traced.
 
 2720 probe updates a frame (174k probe rays) and the cache's light by need
 (32,768 rays a frame at most; light queries and shadow rays at most two a
-cache ray and one a probe ray, 239,616).
+cache ray and one a probe ray, 239,616; and 128 rays from the lamps, with one
+more shadow ray a cell lit, one a cache ray whose hit is close to a lamp with an
+extent and one a lamps' ray that met what such a lamp lights: 41,088).
 GI's own passes are the generation, the cache's walks and rays, the hits'
 light (cache reads and marks, the light queries), the shadow rays, the
 integration and the fold; the light choice's and evaluation's cost is
@@ -749,8 +765,8 @@ next to an occluder that splits a cell (at most 3). CPU work a
 frame: the probes that came in and the update list, four small uploads,
 nothing read back; bind groups are kept while their inputs stay. Memory: 6 x 24^3 probes x 288 bytes (24 MB); the
 cache's slots and queue, entries, lives and lists (about 162 bytes a slot,
-40.5 MiB at 2^18); GI's stream's rows (84 bytes a ray, 17.3 MB), the light
-batch's (64 bytes a query, 4.2 MB), the shadow stream's (48 bytes a row,
-3.1 MB) and the pending light (16 bytes a ray, and 16 more a cache ray,
-3.3 MB). Measured: `docs/architecture/rendering.md` (Helio), section 5,
+40.5 MiB at 2^18); GI's stream's rows (84 bytes a ray, 17.4 MB), the light
+batch's (64 bytes a query, 15.3 MB), the shadow stream's (48 bytes a row,
+13.5 MB) and the pending light (16 bytes a ray, and 40 more a cache ray,
+4.6 MB). Measured: `docs/architecture/rendering.md` (Helio), section 5,
 "The radiance cache".
