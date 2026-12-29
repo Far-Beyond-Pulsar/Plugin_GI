@@ -673,7 +673,7 @@ impl GiPass {
         self
     }
 
-    /// Starts frame `frame` with the eye at world point `eye`, at frame
+    /// Starts frame `frame`, `delta_time` seconds after the last, with the eye at world point `eye`, at frame
     /// point `frame_eye` (the frame's space is the rays'), the probes' rays
     /// in coordinate space `space` (`SceneRay::space`: the camera's, as the
     /// probes light what it sees); without an atmosphere the sky's radiance
@@ -684,8 +684,7 @@ impl GiPass {
         eye: DVec3,
         frame_eye: Vec3,
         space: u32,
-        frame: u64,
-        delta_time: f32,
+        (frame, delta_time): (u64, f32),
         [sky, ground]: [Vec3; 2],
     ) {
         let state = &mut self.state;
@@ -842,8 +841,7 @@ impl RenderPass for GiPass {
             eye(ctx),
             frame_eye,
             ctx.camera_data.view_info[3],
-            ctx.frame_num,
-            ctx.delta_time,
+            (ctx.frame_num, ctx.delta_time),
             [sky, sky * 0.15],
         );
         Ok(())
