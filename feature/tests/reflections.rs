@@ -19,10 +19,15 @@ use helio_pass_gi::{GiSettings, ReflectionQuality};
 use helio_pass_reference::ReferenceSettings;
 
 mod mesh_scene;
-use mesh_scene::{adapter, furnace_of, read_texture, scene_db};
+use mesh_scene::{adapter, furnace_of, read_texture, scene_db, wait_for_pipelines};
 
 const SIZE: u32 = 128;
 const GUARD: Duration = Duration::from_secs(240);
+/// The time a frame stands for, whatever it takes here. The probes' and the
+/// cache's budgets are rates (`helio_gi_api::frame_pace`): by a fast card's own
+/// clock the frames these tests count hold a small part of the light's updates,
+/// and a fault that builds up over seconds is not there yet.
+const FRAME: f32 = 1.0 / helio_gi_api::BUDGET_RATE;
 /// A furnace (a closed box of albedo 1/2 glowing with radiance 1): with the
 /// frame's dielectric specular (`F0 = 0.04`), equilibrium radiance is slightly
 /// above `1 / (1 - 1/2) = 2` (checked directly against `helio-pass-reference`).
@@ -136,6 +141,7 @@ fn furnace_reflects_its_radiance(
     // a row look alike (1.96 after 48 frames, 1.99 after 240, 2.01 after 480,
     // of 2.13).
     let settles = if metallic > 0.5 { 240 } else { 48 };
+    renderer.set_frame_delta_override(Some(FRAME));
     let start = Instant::now();
     let mut history: Vec<f32> = Vec::new();
     let truth = loop {
@@ -565,27 +571,36 @@ fn mirror_room(
         display.keep_tracing(true);
     }
 
+    renderer.set_frame_delta_override(Some(FRAME));
+    // The picture is taken once the lighting has drawn as many frames as the
+    // reference: those before its pipelines were there do not count.
+    const FRAMES: u32 = 48;
     let start = Instant::now();
-    let mut ref_frames = 0u32;
+    let mut lit_frames = 0u32;
     loop {
         assert!(start.elapsed() < GUARD, "mirror scene did not settle");
         scene.world.flush_gpu_mirror(&queue);
         rays.prepare(&scene.world).unwrap();
         rays.publish(&mut renderer);
-        if ref_frames == 47 {
+        if lit_frames + 1 == FRAMES {
             if let Some(display) = renderer.offered(helio_pass_reference::REFERENCE_HANDLE) {
                 display.request_snapshot();
             }
         }
         renderer.render(&camera, &target).unwrap();
+        if helio_core::compile::in_flight() > 0 {
+            wait_for_pipelines(GUARD);
+            lit_frames = 0;
+            continue;
+        }
+        lit_frames += 1;
         let Some(img) = renderer
             .offered(helio_pass_reference::REFERENCE_HANDLE)
             .and_then(|reference| reference.image())
         else {
             continue;
         };
-        ref_frames = img.frames;
-        if ref_frames >= 48 {
+        if img.frames >= FRAMES {
             if let Some(snap) = img.snapshot.as_ref() {
                 return Some(MirrorRoom {
                     size: img.size,
