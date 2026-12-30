@@ -206,8 +206,8 @@ fn lamp_query(leaf: u32, ray: SceneRay, t: f32, face: vec3<f32>, u: vec2<f32>, k
     let point = ray.origin + ray.dir * t;
     let footprint = scene_ray_footprint(ray, t);
     // One with an extent is sampled as any light is; one without has one point.
-    if lamp_has_extent(n) { return light_query_point(point, footprint, face, true, u, key, scene_ray_space(ray)); }
-    return light_query_at(point, footprint, face, true, n.first, 0u, scene_ray_space(ray));
+    if lamp_has_extent(n) { return light_query_bounced(light_query_point(point, footprint, face, true, u, key, scene_ray_space(ray))); }
+    return light_query_bounced(light_query_at(point, footprint, face, true, n.first, 0u, scene_ray_space(ray)));
 }
 
 // Whether what lamp `leaf` gives the point its ray met waits on a shadow ray:

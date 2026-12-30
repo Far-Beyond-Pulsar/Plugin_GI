@@ -998,7 +998,7 @@ fn gather_hits(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
         for (var j = 0u; j < k && !lamp; j++) {
             let u = texel_sample(key, gather.info.y, 1u + j);
             let sj = frame_hash(query_seed ^ (j * 0x9e3779b9u));
-            let query = light_query_known(light_query_point(query_pos, query_footprint, query_normal, query_both, u, sj, query_space), query_arrives, query_samples);
+            let query = light_query_bounced(light_query_known(light_query_point(query_pos, query_footprint, query_normal, query_both, u, sj, query_space), query_arrives, query_samples));
             light_queries[light.row + j] = query;
             // (What is known goes along to the choice among the samples.)
             light.light |= query.space & LIGHT_QUERY_KNOWN;
