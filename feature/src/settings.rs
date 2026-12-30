@@ -6,6 +6,7 @@
 
 use helio_frame_api::denoise::TraceBlock;
 use helio_settings::{choice, integer, number, pick, toggle, Choice, Group, Resolved, Value};
+use helio_settings::{following, quality_preset};
 
 use crate::cache::{CacheConfig, DEFAULT_CELL_ANGLE, DEFAULT_RAYS, DEFAULT_SLOTS_LOG2};
 use crate::gather::GatherConfig;
@@ -276,7 +277,7 @@ pub static GI: Group = Group {
              500; a cell is that share of its distance wide: finer cells hold finer bounce \
              light for more cells in use); 0: the slots' own (40 at the default size)",
         ),
-        pick(
+        following(quality_preset!(Text: "probes", "pixels_16", "pixels_16", "pixels_4"), pick(
             "quality",
             "GI Quality",
             "Global Illumination",
@@ -286,8 +287,8 @@ pub static GI: Group = Group {
              themselves (one a block of 16, 4 or every pixel), lit from the radiance cache \
              and denoised: contact detail and occlusion the \
              probes cannot resolve",
-        ),
-        integer(
+        )),
+        following(quality_preset!(Number: 2.0, 3.0, 4.0, 8.0), integer(
             "pixel_hit_samples",
             "Pixel Hit Light Samples",
             "Global Illumination",
@@ -295,8 +296,8 @@ pub static GI: Group = Group {
             DEFAULT_PIXEL_HIT_SAMPLES as i64,
             "Candidate light-tree samples evaluated by weighted RIS per pixel-gather hit before \
              casting one shadow ray",
-        ),
-        pick(
+        )),
+        following(quality_preset!(Text: "off", "half", "half", "full"), pick(
             "reflections",
             "Traced Reflections",
             "Reflections",
@@ -304,7 +305,7 @@ pub static GI: Group = Group {
             "half",
             "Reflections traced through every kind's ray tracer, their hits lit from the radiance \
              cache, off-screen and glowing surfaces included, then denoised",
-        ),
+        )),
         number(
             "reflection_max_roughness",
             "Reflection Roughness Limit",
