@@ -49,8 +49,8 @@ use helio_frame_api::rays::stream::{
 };
 
 use crate::gather::{
-    depth_texture, dispatch, face_texture, gbuffer_views, layout, optional_surfaces,
-    storage_texture, stream_rows, view_entry, AnswerWord, GBuffer, GBufferIn, Groups, HitLighting,
+    depth_texture, dispatch, gbuffer_views, layout, optional_surfaces, storage_texture,
+    stream_rows, uint_texture, view_entry, AnswerWord, GBuffer, GBufferIn, Groups, HitLighting,
     HitPorts, GUIDE_CELLS, GUIDE_CELL_BYTES, GUIDE_CELL_ROWS, GUIDE_TOLD_BYTES, SNIPPETS,
 };
 use crate::{buffer, column, compute, entry, storage, texture, uniform, written};
@@ -162,7 +162,7 @@ fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
         uniform(0, FRAME_BYTES),
         storage(1, true),
         depth_texture(2),
-        texture(3),
+        uint_texture(3),
         texture(4),
         texture(5),
     ]
@@ -178,7 +178,7 @@ fn surface_bindings<'a>(
         entry(1, camera),
         view_entry(2, &g.depth),
         view_entry(3, &g.normal),
-        view_entry(4, g.tags.as_ref().unwrap_or(&g.normal)),
+        view_entry(4, g.tags.as_ref().unwrap_or(&g.orm)),
         view_entry(5, &g.orm),
     ]
 }
@@ -387,7 +387,7 @@ impl GiReflectRaysPass {
         batch: LightBatch,
     ) -> Self {
         let mut entries = surface_entries().to_vec();
-        entries.push(face_texture(46));
+        entries.push(uint_texture(46));
         entries.push(storage(47, false));
         entries.extend([7, 8, 9, 32, 42, 52].map(|binding| storage(binding, false)));
         let (layout, pipeline) = kernel(device, "reflect_rays", &entries, &[]);

@@ -124,7 +124,7 @@ struct ReflectKept {
 @group(0) @binding(0) var<uniform> reflect_frame: ReflectFrame;
 @group(0) @binding(1) var<storage, read> cameras: array<Camera>;
 @group(0) @binding(2) var gbuf_depth: texture_depth_2d;
-@group(0) @binding(3) var gbuf_normal: texture_2d<f32>;
+@group(0) @binding(3) var gbuf_normal: texture_2d<u32>;
 @group(0) @binding(4) var surface_tags: texture_2d<f32>;
 @group(0) @binding(5) var gbuf_orm: texture_2d<f32>;
 @group(0) @binding(6) var layer_out: texture_storage_2d<rgba16float, write>;
@@ -205,7 +205,7 @@ fn receiver(p: vec2<i32>) -> Receiver {
     }
     let uv = (vec2<f32>(p) + 0.5) / vec2<f32>(reflect_frame.size.xy);
     r.x = helio_world_from_depth(cameras[0].view_proj_inv, uv, depth);
-    r.n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0).xyz);
+    r.n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0));
     r.roughness = textureLoad(gbuf_orm, p, 0).g;
     r.valid = true;
     return r;

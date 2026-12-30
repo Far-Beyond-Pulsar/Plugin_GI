@@ -2,6 +2,7 @@
 //!use frame_ray_stream
 //!use frame_radiance_cache
 //!use frame_history
+//!use frame_surface
 //!use frame_surface_stops
 //!use gi_common
 //!use gi_sample
@@ -28,11 +29,11 @@
 @group(0) @binding(0) var<uniform> frame_gi: GiFrame;
 @group(0) @binding(1) var<storage, read> gi_probes: array<u32>;
 @group(0) @binding(2) var<storage, read> cameras: array<Camera>;
-@group(0) @binding(3) var gbuf_normal: texture_2d<f32>;
+@group(0) @binding(3) var gbuf_normal: texture_2d<u32>;
 @group(0) @binding(4) var gbuf_depth: texture_depth_2d;
 @group(0) @binding(5) var<storage, read_write> out_irradiance: array<vec2<u32>>;
 // x: debug mode (GI_PROBES_VIEW, RADIANCE_CACHE_VIEW: those instead), y:
-// remaps published, z: the G-buffer's surface flags bound (`surface_extra`).
+// remaps published.
 @group(0) @binding(6) var<uniform> resolve_view: vec4<u32>;
 @group(0) @binding(7) var surface_tags: texture_2d<f32>;
 @group(0) @binding(8) var<uniform> view_remaps: HelioViewRemaps;
@@ -52,14 +53,11 @@
 // gather's rays meet the occluders themselves). The probes' irradiance has
 // met none of them, so it takes V itself, x y.
 @group(0) @binding(16) var near_field: texture_2d<f32>;
-// The G-buffer's surface flags in its alpha (`gbuffer_extra`); a stand-in
-// while `resolve_view.z` is 0.
-@group(0) @binding(17) var surface_extra: texture_2d<f32>;
+// The surface's flags (`gbuffer_flags`).
+@group(0) @binding(17) var gbuf_orm: texture_2d<f32>;
 // The drawn face at a pixel (`history::FACE`; `gi_resolve_pixels` only).
 @group(0) @binding(18) var guide_face: texture_2d<u32>;
 
-// `SURFACE_FLAG_TWO_SIDED` of `frame_surface` (a test holds them equal).
-const GI_SURFACE_TWO_SIDED: u32 = 8u;
 const GI_PROBES_VIEW: u32 = 36u;
 const RADIANCE_CACHE_VIEW: u32 = 39u;
 const GI_NEAR_FIELD_VIEW: u32 = 37u;
@@ -129,7 +127,7 @@ fn pixel_at(id: vec2<u32>, size: vec2<u32>) -> Pixel {
     let uv = (vec2<f32>(id) + 0.5) / vec2<f32>(size);
     let h = cameras[0].view_proj_inv * vec4<f32>(helio_uv_to_ndc(uv), depth, 1.0);
     px.position = h.xyz / h.w;
-    px.normal = normalize(textureLoad(gbuf_normal, vec2<i32>(id), 0).xyz);
+    px.normal = helio_gbuffer_normal(textureLoad(gbuf_normal, vec2<i32>(id), 0));
     px.lit = true;
     if resolve_view.y != 0u {
         let remap = gbuffer_remap_of(textureLoad(surface_tags, vec2<i32>(id), 0).xy);
@@ -194,9 +192,8 @@ fn store(at: u32, e: vec4<f32>) {
 // How many sides of the surface at pixel `id` take light: its back too where
 // it passes light through (`SURFACE_FLAG_TWO_SIDED`).
 fn lit_sides(id: vec2<u32>) -> u32 {
-    if resolve_view.z == 0u { return 1u; }
-    let flags = u32(round(max(textureLoad(surface_extra, vec2<i32>(id), 0).a, 0.0)));
-    return select(1u, 2u, (flags & GI_SURFACE_TWO_SIDED) != 0u);
+    let flags = gbuffer_flags(textureLoad(gbuf_orm, vec2<i32>(id), 0));
+    return select(1u, 2u, (flags & SURFACE_FLAG_TWO_SIDED) != 0u);
 }
 
 // Pixel `px` as its side `side` sees it (1: the back).
@@ -251,7 +248,7 @@ fn gathered_at(id: vec2<u32>, size: vec2<u32>, px: Pixel, block_near: f32) -> ve
     let side = resolve_gather.x;
     let block = id / side;
     let traced = denoise_traced_pixel(block, resolve_gather.y, side, size);
-    let n0 = normalize(textureLoad(gbuf_normal, vec2<i32>(traced), 0).xyz);
+    let n0 = helio_gbuffer_normal(textureLoad(gbuf_normal, vec2<i32>(traced), 0));
     let s0 = textureLoad(gathered0, vec2<i32>(block), 0);
     let s1 = textureLoad(gathered1, vec2<i32>(block), 0);
     return vec4<f32>(denoise_irradiance_input(s0, s1, n0, n), 1.0);

@@ -251,8 +251,8 @@ pub(crate) fn depth_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-/// The drawn faces ([`history::FACE`]).
-pub(crate) fn face_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
+/// Texels of words: the shading normals and the drawn faces ([`history::FACE`]).
+pub(crate) fn uint_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Uint,
@@ -304,7 +304,7 @@ fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
         uniform(0, GATHER_FRAME_BYTES),
         storage(1, true),
         depth_texture(2),
-        texture(3),
+        uint_texture(3),
         texture(4),
     ]
 }
@@ -330,7 +330,7 @@ impl GBufferIn {
 }
 
 /// The G-buffer as the frame published it: depth, normal, ORM, and the
-/// surface tags if any (the normal stands in, unread, where none).
+/// surface tags if any (the ORM stands in, unread, where none).
 pub(crate) struct GBuffer {
     pub(crate) depth: wgpu::TextureView,
     pub(crate) normal: wgpu::TextureView,
@@ -436,7 +436,7 @@ impl GiGatherPass {
             texture(14),
             storage(38, false),
             storage(40, false),
-            face_texture(46),
+            uint_texture(46),
             storage(47, false),
             storage(48, false),
             storage(52, false),
@@ -456,7 +456,7 @@ impl GiGatherPass {
         near.extend([
             texture(5),
             storage_texture(6, wgpu::TextureFormat::Rgba16Float),
-            face_texture(46),
+            uint_texture(46),
         ]);
         let near_layout = layout(device, "GI gather near", &near);
         let rays_layout = layout(device, "GI gather rays", &Self::rays_entries());
@@ -739,7 +739,7 @@ impl RenderPass for GiGatherPass {
         helio_core::upload::write_buffer(ctx.queue, &self.frame, 0, bytemuck::bytes_of(&gpu));
         let tree = self.io.tree.read(ctx, &self.no_tree);
         let view = &mut self.views[index];
-        let tags = g.tags.as_ref().unwrap_or(&g.normal);
+        let tags = g.tags.as_ref().unwrap_or(&g.orm);
         let [s0, s1, s2, s3, s4] = [
             entry(0, &self.frame),
             entry(1, ctx.camera),
@@ -1416,7 +1416,7 @@ impl GiGatherShadowPass {
             storage(38, false),
             storage(43, true),
             storage(44, false),
-            face_texture(46),
+            uint_texture(46),
             storage(52, false),
         ]
     }
@@ -1557,7 +1557,7 @@ impl RenderPass for GiGatherShadowPass {
                     entry(1, ctx.camera),
                     view_entry(2, &g.depth),
                     view_entry(3, &g.normal),
-                    view_entry(4, g.tags.as_ref().unwrap_or(&g.normal)),
+                    view_entry(4, g.tags.as_ref().unwrap_or(&g.orm)),
                     entry(11, &hits),
                     entry(12, &surfaces),
                     entry(26, &rays),
@@ -1656,7 +1656,7 @@ impl GiGatherSignalPass {
             storage(26, true),
             storage(30, false),
             storage(34, true),
-            face_texture(46),
+            uint_texture(46),
             storage(52, false),
             storage(53, false),
         ]);
@@ -1786,7 +1786,7 @@ impl RenderPass for GiGatherSignalPass {
             entry(1, ctx.camera),
             view_entry(2, &g.depth),
             view_entry(3, &g.normal),
-            view_entry(4, g.tags.as_ref().unwrap_or(&g.normal)),
+            view_entry(4, g.tags.as_ref().unwrap_or(&g.orm)),
             entry(8, &previous),
             entry(9, &kept),
             entry(10, &texels),

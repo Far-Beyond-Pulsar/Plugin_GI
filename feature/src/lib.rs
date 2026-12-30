@@ -176,7 +176,8 @@ const TRACE_BYTES: u64 = std::mem::size_of::<GpuTrace>() as u64;
 const PENDING_BYTES: u64 = 16;
 
 /// The snippets `gi_resolve.wgsl` is built with.
-const RESOLVE_SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
+const RESOLVE_SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
+    gbuffer::SURFACE_SNIPPET,
     stream::SNIPPET,
     radiance_cache::SNIPPET,
     helio_frame_api::history::SNIPPET,
@@ -904,7 +905,7 @@ pub struct GiResolvePorts {
     pub normal: Port<Texture>,
     pub depth: Port<Texture>,
     pub surface: Opt<Texture>,
-    pub extra: Opt<Texture>,
+    pub orm: Port<Texture>,
     pub view_remaps: Opt<Buffer>,
     pub view_remap_spaces: Opt<Buffer>,
     /// The radiance cache's frame, slots and entries.
@@ -920,7 +921,7 @@ impl Ports for GiResolvePorts {
             normal: io.read("normal", gbuffer::NORMAL),
             depth: io.read("depth", gbuffer::DEPTH),
             surface: io.maybe("surface", gbuffer::SURFACE),
-            extra: io.maybe("extra", gbuffer::EXTRA),
+            orm: io.read("orm", gbuffer::ORM),
             view_remaps: io.maybe("view_remaps", VIEW_REMAPS),
             view_remap_spaces: io.maybe("view_remap_spaces", VIEW_REMAP_SPACES),
             cache: [
@@ -946,7 +947,7 @@ pub struct GiResolvePass {
     view: wgpu::Buffer,
     no_remaps: wgpu::Buffer,
     debug_mode: u32,
-    view_written: Option<(u32, bool, bool)>,
+    view_written: Option<(u32, bool)>,
     /// What it binds for the radiance cache where none is published.
     no_cache: radiance_cache::StandIn,
     /// Its bind group, kept while it binds the same targets.
@@ -1024,7 +1025,7 @@ impl GiResolvePass {
             texture(14),
             texture(15),
             texture(16),
-            gather::face_texture(18),
+            gather::uint_texture(18),
         ]
     }
 
@@ -1044,7 +1045,7 @@ impl GiResolvePass {
             uniform(0, FRAME_BYTES),
             storage(1, true),
             storage(2, true),
-            texture(3),
+            gather::uint_texture(3),
             depth,
             storage(5, false),
             uniform(6, 16),
@@ -1102,10 +1103,10 @@ impl GiResolvePass {
 
     /// Records the probes' irradiance at each pixel of a `size` frame
     /// (`gi_irradiance`) from `frame`, `probes` and `camera` (GiPass's
-    /// frame and probes, Helio's camera) and the G-buffer's normals and
-    /// depth. The buffer holds a row a pixel twice over: the front's light,
-    /// then the light behind two-sided surfaces (written where the G-buffer's
-    /// surface flags are bound).
+    /// frame and probes, Helio's camera) and the G-buffer's normals,
+    /// depth and ORM. The buffer holds a row a pixel twice over: the front's light,
+    /// then the light behind two-sided surfaces (written where the
+    /// surface's flags say so).
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
@@ -1113,8 +1114,7 @@ impl GiResolvePass {
         queue: &wgpu::Queue,
         cmds: &mut helio_core::CommandRecorder<'_>,
         [frame, probes, camera]: [&wgpu::Buffer; 3],
-        normal: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
+        [normal, depth, orm]: [&wgpu::TextureView; 3],
         size: [u32; 2],
     ) {
         self.record_with_remaps(
@@ -1122,10 +1122,8 @@ impl GiResolvePass {
             queue,
             cmds,
             [frame, probes, camera],
-            normal,
-            depth,
+            [normal, depth, orm],
             size,
-            None,
             None,
             None,
             None,
@@ -1139,13 +1137,11 @@ impl GiResolvePass {
         queue: &wgpu::Queue,
         cmds: &mut helio_core::CommandRecorder<'_>,
         [frame, probes, camera]: [&wgpu::Buffer; 3],
-        normal: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
+        [normal, depth, orm]: [&wgpu::TextureView; 3],
         size: [u32; 2],
         remaps: Option<(&wgpu::TextureView, &wgpu::Buffer, &wgpu::Buffer)>,
         cache: Option<[&wgpu::Buffer; 3]>,
         gathered: Option<[&wgpu::TextureView; 4]>,
-        extra: Option<&wgpu::TextureView>,
     ) {
         let size = [size[0].max(1), size[1].max(1)];
         if self.out.as_ref().is_none_or(|(_, s)| *s != size) {
@@ -1161,17 +1157,17 @@ impl GiResolvePass {
                 size,
             ));
         }
-        let view = (self.debug_mode, remaps.is_some(), extra.is_some());
+        let view = (self.debug_mode, remaps.is_some());
         if self.view_written != Some(view) {
             helio_core::upload::write_buffer(
                 queue,
                 &self.view,
                 0,
-                bytemuck::cast_slice(&[view.0, u32::from(view.1), u32::from(view.2), 0]),
+                bytemuck::cast_slice(&[view.0, u32::from(view.1), 0, 0]),
             );
             self.view_written = Some(view);
         }
-        let (surface, maps, spaces) = remaps.unwrap_or((normal, &self.no_remaps, &self.no_remaps));
+        let (surface, maps, spaces) = remaps.unwrap_or((orm, &self.no_remaps, &self.no_remaps));
         let [cache_frame, slots, entries] = cache.unwrap_or([
             &self.no_cache.frame,
             &self.no_cache.slots,
@@ -1218,7 +1214,7 @@ impl GiResolvePass {
             entry(12, entries),
             wgpu::BindGroupEntry {
                 binding: 17,
-                resource: wgpu::BindingResource::TextureView(extra.unwrap_or(normal)),
+                resource: wgpu::BindingResource::TextureView(orm),
             },
         ];
         let texture_entry = |binding, view| wgpu::BindGroupEntry {
@@ -1333,7 +1329,7 @@ impl RenderPass for GiResolvePass {
             Some([Some(a), Some(b), Some(near), Some(face)]) => Some([a, b, near, face]),
             _ => None,
         };
-        let extra = ctx.try_view(self.io.extra);
+        let orm = ctx.view(self.io.orm);
         let camera = ctx.camera.clone();
         let size = [ctx.width, ctx.height];
         let mut cmds = ctx.graphics_cmds();
@@ -1342,13 +1338,11 @@ impl RenderPass for GiResolvePass {
             ctx.queue,
             &mut cmds,
             [&frame, &probes, &camera],
-            &normal,
-            &depth,
+            [&normal, &depth, &orm],
             size,
             remaps,
             cache,
             gathered,
-            extra.as_ref(),
         );
         Ok(())
     }
@@ -1438,17 +1432,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// The resolve's copy of the frame's two-sided surface flag.
-    #[test]
-    fn resolve_two_sided_flag_is_the_frames() {
-        let name = "const SURFACE_FLAG_TWO_SIDED: u32 = ";
-        let frame = helio_frame_api::gbuffer::SURFACE_SNIPPET.source;
-        let value = frame.split(name).nth(1).expect("the frame has the flag");
-        let value = value.split(';').next().unwrap();
-        assert!(include_str!("../shaders/gi_resolve.wgsl")
-            .contains(&format!("const GI_SURFACE_TWO_SIDED: u32 = {value};")));
     }
 
     /// The shaders' copies of the layout constants (`gi_common.wgsl`,
