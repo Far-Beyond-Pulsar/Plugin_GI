@@ -950,6 +950,39 @@ fn a_light_switched_off_leaves_the_cache_within_a_bound() {
     assert!(frames <= bound, "{frames} frames, bound {bound}");
 }
 
+/// A light bounces as much as its indirect intensity says: half of it brings the
+/// box's cells half the light, their own and what comes from the others.
+#[test]
+fn a_light_bounces_by_its_indirect_intensity() {
+    let lit = |indirect_intensity: f32| {
+        let (mut setup, b) = lit_box_setup(DVec3::new(1000.0, 2.0, -500.0));
+        setup.lights[0].indirect_intensity = indirect_intensity;
+        let mut h = harness(setup, vec![Shape::room(b.lo, b.hi, HALF)])?;
+        h.read_cache(
+            [
+                b.queries.clone(),
+                walls(b.lo, b.hi, 0.125, space_of_slot(0)),
+            ]
+            .concat(),
+            true,
+        );
+        settle_first(&mut h, "the box's cells settle", b.queries.len());
+        let reads = mean_reads(&mut h, 16);
+        let reads = &reads[..b.queries.len()];
+        Some((
+            reads.iter().map(|(d, _)| d.x).sum::<f32>(),
+            reads.iter().map(|(_, i)| i.x).sum::<f32>(),
+        ))
+    };
+    let (Some(whole), Some(half)) = (lit(1.0), lit(0.5)) else {
+        return;
+    };
+    for (whole, half) in [(whole.0, half.0), (whole.1, half.1)] {
+        assert!(whole > 0.0);
+        assert!((half / whole - 0.5).abs() < 0.05, "{half} of {whole}");
+    }
+}
+
 /// The budgets are a rate: after as many seconds at 165 Hz as at 60, a box a
 /// lamp just lit takes no more rays a second and holds the same light.
 #[test]
