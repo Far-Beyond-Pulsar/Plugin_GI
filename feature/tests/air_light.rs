@@ -146,7 +146,7 @@ fn the_air_under_a_cave_s_floor_is_as_dark_as_the_cave() {
         // cave (their rays end at once), the cave's meet nothing near.
         probe[6] = 1 | 1 << 8;
         if outside {
-            probe[8..].fill(NEAR_HITS);
+            probe[helio_gi_api::MOMENTS_WORD as usize..].fill(NEAR_HITS);
         }
     }
     use wgpu::util::DeviceExt;

@@ -19,9 +19,13 @@ use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_pass_gi::GiSettings;
 
 mod mesh_scene;
-use mesh_scene::{adapter, indirect, read, read_texture, scene_db, spawn_surface_box};
+use mesh_scene::{
+    adapter, indirect, read, read_texture, scene_db, spawn_surface_box, wait_for_pipelines, FRAME,
+};
 
 const SIZE: u32 = 128;
+/// How long a room may take.
+const GUARD: Duration = Duration::from_secs(600);
 /// Frames before the burst: past the cache's and the histories' warm-up.
 const WARM: usize = 600;
 const BURST: usize = 96;
@@ -133,7 +137,7 @@ impl Room {
         if temporal {
             config = config.with_tsr_quality(helio::TsrQuality::Native);
         }
-        let renderer =
+        let mut renderer =
             RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
                 .with_graph(helio_mesh_host::presets::with(
                     helio_presets::Preset::Deferred,
@@ -147,6 +151,7 @@ impl Room {
                     SIZE,
                     config.surface_format,
                 );
+        renderer.set_frame_delta_override(Some(FRAME));
         let target = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: None,
@@ -180,7 +185,7 @@ impl Room {
     /// at; whether the denoiser had run.
     fn render(&mut self, angle: f32) -> bool {
         assert!(
-            self.start.elapsed() < Duration::from_secs(600),
+            self.start.elapsed() < GUARD,
             "the lamp room did not finish in time"
         );
         let target = Vec3::new(2.0, 0.6, -2.0);
@@ -188,6 +193,7 @@ impl Room {
             + glam::Quat::from_rotation_y(angle.to_radians())
                 * (Vec3::new(-3.5, 1.4, 3.5) - target);
         let camera = Camera::perspective_look_at(eye, target, Vec3::Y, 1.2, 1.0, 0.1, 100.0);
+        wait_for_pipelines(GUARD);
         self.scene.world.flush_gpu_mirror(&self.queue);
         self.rays.prepare(&self.scene.world).unwrap();
         self.rays.publish(&mut self.renderer);

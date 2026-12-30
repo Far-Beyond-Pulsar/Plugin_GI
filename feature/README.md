@@ -25,8 +25,12 @@ changes as the world is dug and built.
   the eye's world position and the finest spacing alone
   (`Clipmap::around`), published each frame as `gi_clipmap`, so a tracer
   keeping state per probe follows it.
-- **A probe** (`gi_probes`, 72 words) holds:
+- **A probe** (`gi_probes`, 77 words) holds:
   - its irradiance / pi as L1 spherical harmonics (RGB, half floats);
+  - its glow, as harmonics too: the irradiance / pi straight from the surfaces
+    that glow and that the frame's light samples draw, which the first ones
+    leave out. Who else brings that light differs by reader ("Who takes the
+    glow" below);
   - its state (active, updates taken, how long no surface has read it);
   - its visibility as an 8x8 octahedral map of moments (mean, mean^2; half
     floats), as DDGI's, but of how near its rays' hits are (the spacing over
@@ -62,6 +66,27 @@ changes as the world is dug and built.
   hysteresis stands for the turns it slept through, so its light follows a
   change in the same time. One that slept in a solid now gone (ground dug
   away) starts over rather than blend from the solid's dark.
+
+### Who takes the glow
+
+A glowing surface reaches a point by a ray that meets it and by a light sample
+that draws it, and must be counted once. The probes' rays meet it, so the
+probes hold its light; whether a reader of the probes may add it depends on
+what else the reader has:
+
+| Reader | Its glow comes from |
+|---|---|
+| a ray's hit (`gi_hit_probes`, a reflection's path that ends) | the hit's own light sample |
+| a pixel, where the direct pass samples the lights (`PixelsSampled`) | that pass |
+| a pixel, where it does not (direct light in closed form, or off) | the probes |
+| the air, a particle, a transparent surface | the probes |
+
+Added to everything, a hit had it twice under closed-form direct light: a closed
+room of glowing metal reflected 2.42 where 2.13 is right (2.0 of it by the
+sampled pass). Left out of everything under the sampled pass, the air and the
+particles beside a glowing sign were dark. What no light sample draws (its
+density is 0: a kind the light tree does not hold, no sampler in the graph) is
+ordinary light and goes with the first harmonics.
 
 ## The frame
 
@@ -105,10 +130,9 @@ phase, and holds the whole update:
    read only, the probes' claim and mark their hits' cells only where there
    is no pixels' gather ("Who claims a cell" below):
    - a probe's ray: `base * cache irradiance / pi + emission`, the cache's
-     direct and indirect parts both. The emission of a light the pixels'
-     direct light samples is left out (it holds it: `pdf`'s density there and
-     the frame's `PixelsSampled`), as it is from the gather's hits; where
-     nothing samples lights at the pixels, it stays. A side the cache has no light for is
+     direct and indirect parts both. The emission of a surface that light
+     samples draw (`pdf`'s density there) stays in `gi_probe_emission`, for the
+     probe's glow; any other is part of the ray's light. A side the cache has no light for is
      lit on the spot: a light query of its own for its direct light, and for
      its indirect light, by why the read found nothing (the contract's
      `miss`): the cell's own where its rays have not explored the way to the
@@ -128,8 +152,7 @@ phase, and holds the whole update:
      probe ray, the work follows those hits;
    - a cache ray: its hit's emission into `gi_pending`, and apart
      (`gi_cell_pending`) what it reflects of the cache's indirect light there
-     (the bounced part's update; none from a hit the cache has no light
-     for),
+     or of what stands in for it (the bounced part's update),
      and a light query at the hit (`LightQuery`: its place, the ray's
      footprint there, its normal, lit from both sides when it lets light
      through, its space) and one at its cell's point.
@@ -163,7 +186,8 @@ phase, and holds the whole update:
    in a thousand times counted for as many.
 6. **`GiShadowPass`** (`gi_shadow`, a workgroup a probe, then a lane a cache
    ray): a hit's sample off its surface on the sides that take it
-   (`gi_hit_direct`: `base * radiance * cos / pi` on the side its ray met;
+   (`gi_hit_direct`: through the frame's BSDF on the side its ray met, the lobe
+   no narrower than `GI_PATH_ROUGHNESS`, which a pixel's ray does without;
    from behind, the frame BSDF's thin lobe, `bsdf_eval`) and a cell's as
    irradiance at the cell (`radiance * cos`), each waiting on a shadow ray
    from its side. Shadow
@@ -183,8 +207,8 @@ phase, and holds the whole update:
 8. **`GiIntegratePass`** (`gi_integrate.wgsl`, a workgroup a probe, a lane
    a ray; after both streams' tracers, holding on a frame either was
    short): a ray's radiance is its `rest` plus, for a hit lit on the spot,
-   its light sample's light through its shadow ray; an inside gives
-   nothing. Every ray is projected over the whole sphere (no ray left out,
+   its light sample's light through its shadow ray, and its glow what
+   `gi_probe_emission` holds; an inside gives nothing. Every ray is projected over the whole sphere (no ray left out,
    no rescale). The one hold is readiness: a probe never updated more than
    1/32 of whose hits met cells still new holds: the schedule updates every
    probe that came in again four frames later (`READY_FRAMES`), once the
@@ -194,7 +218,7 @@ phase, and holds the whole update:
    frame's: while the camera brings in more probes than a level updates, the
    level alternates between the two, and none loses its place to another's. Once a probe holds light, a
    ray's radiance is capped at 16 times the probe's mean irradiance / pi
-   plus 2: a ray meeting a surface centimetres from a point light (its
+   (its glow's with it) plus 2: a ray meeting a surface centimetres from a point light (its
    fitting) would otherwise dominate its probe for many updates
    (fireflies). Projected on L1 harmonics and blended into the probe; its
    hits' nearness into the moments.
@@ -400,10 +424,8 @@ and marked by the readers whose hits make the working set. GI publishes it
   `sqrt(2 pi / 128)`.
 - **Their light** (`GiLightPass`, `GiShadowPass`): a hit's emission (the
   sky's radiance table on a miss) and light sample and shadow ray; apart,
-  what the hit reflects of the cache's own light (none from a hit the cache
-  has no light for: the probes' irradiance there would carry light into the
-  cache across what its cells keep apart, a thin card's lit top into the
-  shade under it); the cell's own light sample and shadow ray a ray; and, a
+  what the hit reflects of the cache's own light, or of what stands in for it
+  (below); the cell's own light sample and shadow ray a ray; and, a
   cell, what the lamps' rays bring it of what lamps light close by, with one
   shadow ray, the cell's own rays' hits there counting by what is left
   ("What a lamp lights close by"). By its own rays alone one cell in some took
@@ -417,7 +439,20 @@ and marked by the readers whose hits make the working set. GI publishes it
   they hold as many as bring the relative standard error to 3%, 16 to 64,
   and takes the rest at its refreshes. The bounced (what the hits reflect of the
   cache's light: the later bounces) follows the cells it reads: 16
-  updates, so bounces settle in a few dozen updates. A change test (fast
+  updates, so bounces settle in a few dozen updates. A hit the cache has no
+  light for (no screen's ray goes there: behind and under things, where it is
+  darker, more often than not) reflects the probes' irradiance there, less as far as
+  they hold more at the cell's own place than the cell does. So a lamp that went out
+  is gone after 56 frames; by the probes alone, which take in 3% of an update every 21
+  frames, its light stayed for over 240. The hit never gets more than the probes hold: a first
+  version raised it where the cell held more, and such a cell raised itself without
+  end. In Bistro's bar 4 of 10 hits are such. Left out of the mean, they counted as
+  bright as the hits the cache holds: the third and later bounces were 2 to 2.5 times
+  the path tracer's in the bar's corners, and 3 to 5 times the right light at the dark
+  end of a corridor whose lit end alone is on the screen (now 0.84 to 0.95,
+  `tests/radiance_cache.rs`). A hit whose cell is there and has its first light to
+  come is left out until it has: by the probes, which know as little of a place that
+  new, a room just lit began 7% darker and settled half a second later. A change test (fast
   mean of 4 updates against the history's, of clamped luminance, 4
   standard deviations and 1% apart; the bounced part has its own) restarts a part at its next update. A
   ray that started inside a solid (the cell's point behind a corner's other
@@ -637,13 +672,26 @@ wall in the sun beside a dark room raises its own limit in a few frames and
 keeps its light, and one in the shade has a low one.
 
 The light taken is owed to the cell's texels. An account holds it and gives it
-back the next frame, to each texel by what it gets (`guide_given`), as much
-again at most and the rest evenly; what they had is what leaves the account. So
-it is all there, once, and what lies in a screen's shade stays dark. (A running
-mean of what was taken gives a new cell's first finds back three times over: a
-room too bright for a second after each move.) What a texel gets counts what it
-is given back: by what it kept alone, a texel often cut would lower its own
-limit until little but the cut light was left.
+back the next frame, to each texel by what its own rays kept over its last 32
+frames (`guide_given`, `GatherKept::kept`); what they had is what leaves the
+account. So it is all there, once, and what lies in the shade stays dark. (A
+running mean of what was taken gives a new cell's first finds back three times
+over: a room too bright for a second after each move.)
+
+What a texel's limit goes by counts what it is given back: by what it kept alone,
+a texel often cut would lower its own limit until little but the cut light was
+left. What it is given back by leaves that out, or a texel in the shade that once
+had some of a find goes on having it. In Bistro's bar, lit by sunlit spots across
+the street that one ray in 15,000 finds, that loop and the light given to all
+alike put 0.009 of first-bounce light on the wall under a table that has 0.0004,
+and twice its light on the shaded side of a pillar (0.049 for 0.021; now 0.000 and
+0.028, 1920x1080 after 600 frames, RTX 4090).
+
+Where the rays of a cell keep less than an eighth of what is taken
+(`guide_tells`), which of them kept it is chance, and it goes to all alike: a dark
+room that a few specks of sun light and nothing else. Nothing in the cell says
+which of its texels see the specks, so some of their light is in the shade there
+(a quarter of the open floor's in a test whose floor is a few cells wide).
 
 What a ray met nearer than the cell is wide lights only a part of the cell, so the
 cell owes only that part of what is taken (`guide_owed`: how far it is over the
@@ -669,7 +717,7 @@ one ray of twenty:
   the ground: 0.8 of its light for a second after each stop, and 1.1 to 1.3 of
   theirs.
 - *By a mean.* Given back by what each ray had kept, the light was as uneven as
-  the rays.
+  the rays: it goes by the mean of a texel's last 32 frames.
 
 A cell of few rays would take one find for its light. So its board owes what is
 taken from it with it: all, less as the cell has had more finds
@@ -786,10 +834,10 @@ probes' own light queries with their hits the cache has no light for, the
 gather's one a hit; a read one level (one bucket of 16 slots, the next where that is full), more
 next to an occluder that splits a cell (at most 3). CPU work a
 frame: the probes that came in and the update list, four small uploads,
-nothing read back; bind groups are kept while their inputs stay. Memory: 6 x 24^3 probes x 288 bytes (24 MB); the
+nothing read back; bind groups are kept while their inputs stay. Memory: 6 x 24^3 probes x 308 bytes (26 MB); the
 cache's slots and queue, entries, lives and lists (about 162 bytes a slot,
 40.5 MiB at 2^18); GI's stream's rows (84 bytes a ray, 17.4 MB), the light
 batch's (64 bytes a query, 15.3 MB), the shadow stream's (48 bytes a row,
-13.5 MB) and the pending light (16 bytes a ray, and 40 more a cache ray,
-4.6 MB). Measured: `docs/architecture/rendering.md` (Helio), section 5,
+13.5 MB) and the pending light (16 bytes a ray, and 36 more a cache ray,
+4.5 MB). Measured: `docs/architecture/rendering.md` (Helio), section 5,
 "The radiance cache".

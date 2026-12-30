@@ -38,6 +38,14 @@ pub fn scene_db(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) -> pulsar_
     scene_db
 }
 
+/// The time a frame stands for, whatever it takes here
+/// (`Renderer::set_frame_delta_override`). The probes' and the cache's budgets
+/// are rates (`helio_gi_api::frame_pace`): by a fast card's own clock the frames
+/// these tests count hold a small part of the light's updates, so what they
+/// check has not settled yet, and a fault that builds up over seconds is not
+/// there yet.
+pub const FRAME: f32 = 1.0 / helio_gi_api::BUDGET_RATE;
+
 /// An axis-aligned box of half extent `half` at `centre` in `colour`: its object.
 pub fn spawn_box(
     world: &mut pulsar_scenedb::World,
@@ -396,6 +404,24 @@ pub fn read(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -
         .map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     bytemuck::cast_slice(&staging.slice(..).get_mapped_range().unwrap()).to_vec()
+}
+
+/// Waits until no pipeline compiles beside the frames. A frame draws without
+/// the ones that are not there yet (the meshes' in the G-buffer: every pixel is
+/// sky), so frames rendered meanwhile count for nothing.
+///
+/// # Panics
+///
+/// When one still compiles after `guard`.
+pub fn wait_for_pipelines(guard: std::time::Duration) {
+    let start = std::time::Instant::now();
+    while helio_core::compile::in_flight() > 0 {
+        assert!(
+            start.elapsed() < guard,
+            "pipelines still compile after {guard:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 pub fn adapter() -> Option<wgpu::Adapter> {

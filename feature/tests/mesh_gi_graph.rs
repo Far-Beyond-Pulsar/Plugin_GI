@@ -16,7 +16,7 @@ use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_pass_gi::{PROBES, PROBE_WORDS};
 
 mod mesh_scene;
-use mesh_scene::{adapter, read, room, scene_db};
+use mesh_scene::{adapter, read, room, scene_db, FRAME};
 
 /// The probes updated at least once, and of those the ones with light.
 fn probes_lit(words: &[u32]) -> (usize, usize) {
@@ -70,6 +70,7 @@ fn a_mesh_scene_s_probes_trace_its_meshes_on_frames_with_a_tlas() {
                 config.height,
                 config.surface_format,
             );
+    renderer.set_frame_delta_override(Some(FRAME));
     assert!(
         renderer
             .graph_timeline()

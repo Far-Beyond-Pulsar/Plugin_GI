@@ -63,8 +63,9 @@ pub struct GatherConfig {
 }
 
 impl GatherConfig {
-    /// The denoiser's signal the gather writes. Indirect light has no edges
-    /// of its own, so the filter's work may accumulate in its history.
+    /// The denoiser's signal the gather writes. Few rays find what lights a
+    /// place, so the filter's work accumulates in its history; the light's own
+    /// edges stop it there.
     pub fn signal(&self) -> Signal {
         Signal::irradiance("gi_pixels", self.block)
             .with_confidence()
@@ -95,7 +96,7 @@ pub(crate) const LAMP_RAYS: u32 = 128;
 pub const OCCLUSION_START: f32 = 0.002;
 
 /// A kept ray's bytes (`GatherKept`).
-const KEPT_BYTES: u64 = 44;
+const KEPT_BYTES: u64 = 48;
 /// A texel's hit light's bytes (`GatherHitLight`).
 const HIT_LIGHT_BYTES: u64 = 40;
 

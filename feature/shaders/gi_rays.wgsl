@@ -78,10 +78,8 @@ struct GiPending {
 // light the ray's hit reflects of the cache's own (`bounced`: the hit's
 // cell's indirect light, and what passes through it from its far side),
 // which the cell folds apart from what the hit sends as it meets it
-// (`GiPending::rest` and `light`); `unlit` 1 where the cache had no light
-// for that hit (the bounced part leaves the ray out: the probes' irradiance
-// there would carry light across what the cells keep apart, a thin card's
-// lit top into the shade under it); `emitted` what the ray's hit emits of a
+// (`GiPending::rest` and `light`), GI_BOUNCED_WAITS where the hit's cell has
+// its first light still to come; `emitted` what the ray's hit emits of a
 // light the cell's light sample may draw too (an emitter a sampler samples),
 // its share by multiple importance sampling against that sample's density
 // (`scene_pack_radiance`): the cell's direct light, not its indirect. Of what
@@ -95,7 +93,6 @@ struct CachePending {
     light: u32,
     row: u32,
     bounced: u32,
-    unlit: u32,
     emitted: u32,
     share: f32,
     way: u32,
@@ -104,8 +101,13 @@ struct CachePending {
     lamps_from: u32,
 }
 
+// `CachePending::bounced` of a ray whose hit's cell is there and has not been
+// lit yet (the packing's brightest white, 65408 in each channel: no light a hit
+// reflects of a cell's).
+const GI_BOUNCED_WAITS: u32 = 0xffffffffu;
+
 fn gi_cell_none() -> CachePending {
-    return CachePending(0u, GI_NO_ROW, 0u, 0u, 0u, 1.0, GI_NO_ROW, 0u, GI_NO_ROW, 0u);
+    return CachePending(0u, GI_NO_ROW, 0u, 0u, 1.0, GI_NO_ROW, 0u, GI_NO_ROW, 0u);
 }
 
 // A texel's unit square sample on frame `frame`: Roberts' R2 (the plastic

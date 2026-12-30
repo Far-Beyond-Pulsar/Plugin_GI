@@ -58,12 +58,15 @@ struct GiHitCell {
     claimed: bool,
     // The updates `direct` is the mean of (0: not known).
     samples: u32,
+    // `indirect` is the probes', not a cell's.
+    probes: bool,
 }
 
 // The probes' irradiance / pi at eye-relative hit `at` with normal `n`, as far
-// as they hold it.
+// as they hold it, without their glow: the reader's own light sample brings
+// the surfaces that glow, as it brings the lights.
 fn gi_hit_probes(at: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    let held = gi_irradiance(at, n);
+    let held = gi_irradiance_on(at, n, n, true, false);
     return held.rgb * held.a;
 }
 
@@ -80,15 +83,15 @@ fn gi_hit_cell(at: vec3<f32>, side: vec3<f32>, n: vec3<f32>, space: u32, footpri
     if filtered { c = radiance_cache_filtered(p, side, space, leaf, c); }
     let finer = radiance_cache_present() && c.level < radiance_cache_read_level(p, footprint, leaf);
     let fine = c.found && radiance_cache_footprint_level(footprint) < i32(c.level);
-    if c.found { return GiHitCell(c.direct / PI, c.indirect / PI, true, false, RADIANCE_CACHE_MISS_NONE, finer, fine, false, c.history.x); }
-    if c.miss == RADIANCE_CACHE_MISS_UNEXPLORED { return GiHitCell(vec3<f32>(0.0), c.indirect / PI, false, false, c.miss, finer, false, false, 0u); }
-    if radiance_cache_miss_stays(c.miss) { return GiHitCell(vec3<f32>(0.0), vec3<f32>(0.0), false, false, c.miss, finer, false, false, 0u); }
+    if c.found { return GiHitCell(c.direct / PI, c.indirect / PI, true, false, RADIANCE_CACHE_MISS_NONE, finer, fine, false, c.history.x, false); }
+    if c.miss == RADIANCE_CACHE_MISS_UNEXPLORED { return GiHitCell(vec3<f32>(0.0), c.indirect / PI, false, false, c.miss, finer, false, false, 0u, false); }
+    if radiance_cache_miss_stays(c.miss) { return GiHitCell(vec3<f32>(0.0), vec3<f32>(0.0), false, false, c.miss, finer, false, false, 0u, false); }
     // Waiting: the cell the read went to is in the cache (this mark's claim,
     // or an earlier one) and has no value yet. A key the hash turned away
     // (both buckets full, the new cells' queue full: ABSENT) waits on
     // nothing.
     let waiting = c.miss == RADIANCE_CACHE_MISS_NEW;
-    return GiHitCell(vec3<f32>(0.0), gi_hit_probes(at, n), false, waiting, c.miss, finer, false, c.claimed, 0u);
+    return GiHitCell(vec3<f32>(0.0), gi_hit_probes(at, n), false, waiting, c.miss, finer, false, c.claimed, 0u, true);
 }
 
 // The sides of a hit (`GiHitLight::own`, `gi_hit_direct`): the one its ray
@@ -101,15 +104,17 @@ const GI_SIDE_LOBE: u32 = 4u;
 
 // What a hit sends back along its ray of the cache's light (`gi_hit_light`):
 // `reflected`, what it reflects diffusely of the irradiance on the side its
-// ray met and lets through of its far side's; `emitted`, what it emits; `answered`, the
-// cache lit every side that reflects or lets light through; `waiting`, a
+// ray met and lets through of its far side's; `probed`, the probes' irradiance / pi
+// where it stands in for the near side's, and `unlit`, how much it reflects of
+// that (`reflected` holds none of it); `emitted`, what it emits; `waiting`, a
 // side that does took the probes' while its cell is new (`GiHitCell`);
 // `own`, the sides whose direct light the reader takes from a light sample
 // of its own (`gi_hit_direct`; GI_SIDE_*).
 struct GiHitLight {
     reflected: vec3<f32>,
+    probed: vec3<f32>,
+    unlit: vec3<f32>,
     emitted: vec3<f32>,
-    answered: bool,
     waiting: bool,
     own: u32,
     // The near side's `GiHitCell::miss`, `finer` and `claimed`.
@@ -166,10 +171,15 @@ fn gi_hit_light(at: vec3<f32>, dir: vec3<f32>, footprint: f32, surface: SceneSur
     let front = gi_hit_cell(at, side, s.normal, space, footprint, mark && !(specular_apart && dark), leaf, filtered && !dark);
     let direct_irrad = select(vec3<f32>(0.0), front.direct, !indirect_only && front.found && !front.fine);
     let direct_own = !indirect_only && (!front.found || front.fine);
-    var lit = GiHitLight(vec3<f32>(0.0), s.emissive, front.found || dark, front.waiting && !dark, 0u, front.miss, front.finer, front.claimed, direct_irrad, direct_own, vec4<f32>(front.indirect, select(0.0, 1.0, front.found)), PI * light_luminance(front.direct), front.samples);
+    var lit = GiHitLight(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), s.emissive, front.waiting && !dark, 0u, front.miss, front.finer, front.claimed, direct_irrad, direct_own, vec4<f32>(front.indirect, select(0.0, 1.0, front.found)), PI * light_luminance(front.direct), front.samples);
     if !dark {
         let direct = select(vec3<f32>(0.0), front.direct, !indirect_only && !front.fine);
-        lit.reflected = refl * (front.indirect + direct);
+        if front.probes {
+            lit.probed = front.indirect;
+            lit.unlit = refl;
+        } else {
+            lit.reflected = refl * (front.indirect + direct);
+        }
         if own_light && (!front.found || (!indirect_only && front.fine)) { lit.own |= GI_SIDE_NEAR; }
     }
     if leaf {
@@ -181,7 +191,6 @@ fn gi_hit_light(at: vec3<f32>, dir: vec3<f32>, footprint: f32, surface: SceneSur
         if own_light && (!back.found || (!indirect_only && back.fine)) {
             lit.own |= GI_SIDE_FAR;
         }
-        lit.answered = lit.answered && back.found;
         lit.arrives += PI * light_luminance(back.direct);
         lit.samples = min(lit.samples, back.samples);
         lit.waiting = lit.waiting || back.waiting;
@@ -202,28 +211,34 @@ fn gi_hit_light(at: vec3<f32>, dir: vec3<f32>, footprint: f32, surface: SceneSur
 // metal shade or a varnished panel throws that light back at the lamp, and
 // sent out evenly it was a third of the first bounce of a room lit so, in
 // every corner the lamps do not reach.
+//
+// The lobe is no narrower than one of `least_roughness`. What a smooth one shows
+// of a lamp (a caustic) one ray in thousands finds, as many times too bright. A
+// pixel's ray takes the surface's own (0): the limit on a ray's light
+// (`guide_keeps`) holds such a find and shares it out, and a widened lobe sends
+// light where it never goes, 6% more of a bar's first bounce. A cell of the cache
+// and a probe have no such limit: the find would light all that reads them for as
+// long as their histories hold (a room of metal walls, twice as uneven). Theirs
+// is GI_PATH_ROUGHNESS.
 struct GiHitDirect {
     light: vec3<f32>,
     side: vec3<f32>,
     lit: bool,
 }
 
-fn gi_hit_direct(surface: SceneSurface, dir: vec3<f32>, sample: LightSample, sides: u32) -> GiHitDirect {
-    return gi_hit_direct_with(surface, dir, sample, sides, 0.0, GI_PATH_ROUGHNESS);
-}
-
-// The least roughness of a hit's lobe at the end of a diffuse ray. What a
-// smoother one shows of a lamp (a caustic) one ray in thousands finds, as many
-// times too bright: a path regularized (Kaplanyan and Dachsbacher, "Path Space
-// Regularization", 2013) keeps its light and gives it to the rays about it.
-// Cycles does by "Filter Glossy": alpha no less than sqrt(1 - pdf) / 2 after a
-// ray of density pdf, 0.44 for the cosine's in the mean (2 / 3 pi).
+// The least roughness of a hit's lobe in what a cell or a probe holds: a path
+// regularized (Kaplanyan and Dachsbacher, "Path Space Regularization", 2013)
+// keeps its light and gives it to the rays about it. Cycles does by "Filter
+// Glossy": alpha no less than sqrt(1 - pdf) / 2 after a ray of density pdf, 0.44
+// for the cosine's in the mean (2 / 3 pi).
 const GI_PATH_ROUGHNESS: f32 = 0.666;
 
+fn gi_hit_direct(surface: SceneSurface, dir: vec3<f32>, sample: LightSample, sides: u32, least_roughness: f32) -> GiHitDirect {
+    return gi_hit_direct_with(surface, dir, sample, sides, 0.0, least_roughness);
+}
+
 // `gi_hit_direct` for a reader that traces `traced_spec_share` of the hit's
-// specular light with a ray of its own: the sample gives the rest, by a lobe no
-// narrower than one of `least_roughness`: a path that ends on a smoother
-// surface has one sample to stand for it.
+// specular light with a ray of its own: the sample gives the rest.
 fn gi_hit_direct_with(surface: SceneSurface, dir: vec3<f32>, sample: LightSample, sides: u32, traced_spec_share: f32, least_roughness: f32) -> GiHitDirect {
     var d = GiHitDirect(vec3<f32>(0.0), vec3<f32>(0.0), false);
     if !light_sample_found(sample) { return d; }
@@ -233,6 +248,10 @@ fn gi_hit_direct_with(surface: SceneSurface, dir: vec3<f32>, sample: LightSample
     let towards = light_sample_dir(sample);
     let radiance = light_sample_radiance(sample);
     let through = surface_transmission(s);
+    // Seen from behind (a point a lamp's ray met, from a surface past it): a
+    // sheet that lets no light through shows its back, which this light, on
+    // its face, does not reach.
+    if dot(face, dir) > 0.0 && all(through <= vec3<f32>(0.0)) { return d; }
     let cosine = dot(s.normal, towards);
     if cosine > 0.0 && (sides & (GI_SIDE_NEAR | GI_SIDE_LOBE)) != 0u {
         let cos_o = max(dot(s.normal, -dir), 0.0);
@@ -278,5 +297,5 @@ const GI_HIT_CLAIMED_FINER: u32 = 8u;
 // surface).
 fn gi_shadow_ray(p: vec3<f32>, side: vec3<f32>, sample: LightSample, width: f32, space: u32) -> SceneRay {
     let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_ALL), space);
-    return light_occlusion_ray(p, side, width, light_sample_dir(sample), light_sample_distance(sample), GI_RAY_REACH, cone);
+    return light_occlusion_ray(p, side, light_sample_dir(sample), light_sample_distance(sample), GI_RAY_REACH, cone);
 }

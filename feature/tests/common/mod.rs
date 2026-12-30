@@ -88,11 +88,17 @@ pub fn half2(w: u32) -> [f32; 2] {
     [f(w & 0xffff), f(w >> 16)]
 }
 
-/// Probe `index`'s irradiance / pi toward unit `n` (its L1 harmonics), its
-/// state.
+/// Probe `index`'s irradiance / pi toward unit `n` (its L1 harmonics, its
+/// glow's added), its state.
 pub fn probe(words: &[u32], index: u32, n: Vec3) -> (Vec3, u32) {
     let at = (index * PROBE_WORDS) as usize;
-    let h: Vec<[f32; 2]> = (0..6).map(|w| half2(words[at + w])).collect();
+    let glow = at + helio_gi_api::GLOW_WORD as usize;
+    let h: Vec<[f32; 2]> = (0..6)
+        .map(|w| {
+            let (light, glow) = (half2(words[at + w]), half2(words[glow + w]));
+            [light[0] + glow[0], light[1] + glow[1]]
+        })
+        .collect();
     let (r, g, b) = (
         [h[0][0], h[1][1], h[3][0], h[4][1]],
         [h[0][1], h[2][0], h[3][1], h[5][0]],
