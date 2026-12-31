@@ -983,3 +983,125 @@ fn bars_in_a_glossy_panel_stay_sharp_while_the_camera_slides() {
     assert!((contrast - 1.0).abs() < 0.25, "contrast {contrast}");
     assert!(alike > 0.95, "the bars are elsewhere: {alike}");
 }
+
+/// Temporary diagnosis for Plugin_GI#62 (not for merging): what the mirror
+/// ball's rays met, a wall at a time, first with the ray projection the frame
+/// started with and then with one made after everything was built.
+#[test]
+fn diag_ball_rays() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let features = required_wgpu_features(helio::usable_adapter_features(&adapter));
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: features,
+        required_limits: required_wgpu_limits(adapter.limits()),
+        experimental_features: required_experimental_features(features),
+        ..Default::default()
+    }))
+    .unwrap();
+    let (device, queue) = (Arc::new(device), Arc::new(queue));
+    let mut scene = scene_db(&device, &queue);
+    ball_room(&mut scene.world, 0.01);
+    let settings = GiSettings {
+        reflections: ReflectionQuality::Full,
+        reflection_roughness: 1.0,
+        ..Default::default()
+    };
+    let signal = settings.reflection_config().unwrap().signal();
+    let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
+        .with_feature(settings);
+    let mut renderer =
+        RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
+            .with_graph(helio_mesh_host::presets::with(
+                helio_presets::Preset::Deferred,
+                &helio_feature_api::FeatureSet::new().with(helio_pass_gi::GiFeature),
+            ))
+            .with_external_device()
+            .build(
+                device.clone(),
+                queue.clone(),
+                SIZE,
+                SIZE,
+                config.surface_format,
+            );
+    let target = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: config.surface_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+        .create_view(&Default::default());
+    let camera = Camera::perspective_look_at(FROM, Vec3::ZERO, Vec3::Y, VIEW, 1.0, 0.1, 100.0);
+    renderer.set_frame_delta_override(Some(FRAME));
+    for phase in ["first projection", "projection made again"] {
+        let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
+        let mut lit = 0;
+        while lit < 48 {
+            scene.world.flush_gpu_mirror(&queue);
+            rays.prepare(&scene.world).unwrap();
+            rays.publish(&mut renderer);
+            renderer.render(&camera, &target).unwrap();
+            if helio_core::compile::in_flight() > 0 {
+                wait_for_pipelines(GUARD);
+                lit = 0;
+                continue;
+            }
+            lit += 1;
+        }
+        let traced = renderer.view_of(signal.input(0)).expect("the signal");
+        let texels = read_texture(&device, &queue, traced.texture());
+        let size = [traced.texture().width(), traced.texture().height()];
+        // By wall: no sample, missed, hit, hit and black; the hits' distance
+        // and light summed.
+        let mut walls = std::collections::BTreeMap::new();
+        for (y, x) in (0..size[1]).flat_map(|y| (0..size[0]).map(move |x| (y, x))) {
+            let Some((facing, wall)) = on_the_ball(x, y, size) else {
+                continue;
+            };
+            if facing < 0.3 {
+                continue;
+            }
+            let t = &texels[((y * size[0] + x) * 4) as usize..][..4];
+            let tally = walls.entry(wall).or_insert(([0u32; 4], 0.0f32, Vec3::ZERO));
+            if t[3] < 0.0 {
+                tally.0[0] += 1;
+            } else if t[3] >= 65000.0 {
+                tally.0[1] += 1;
+            } else {
+                tally.0[2] += 1;
+                let light = Vec3::new(t[0], t[1], t[2]);
+                if light.max_element() < 1e-3 {
+                    tally.0[3] += 1;
+                }
+                tally.1 += t[3];
+                tally.2 += light;
+            }
+        }
+        for (wall, ([none, missed, hit, black], distance, light)) in walls {
+            let n = hit.max(1) as f32;
+            eprintln!(
+                "diag {phase}: wall {wall:?}: {none} no sample, {missed} missed, {hit} hit \
+                 ({black} black), distance {:.3}, light {:?} for {:?}",
+                distance / n,
+                light / n,
+                wall_light(wall.0, wall.1)
+            );
+        }
+        let stats = renderer.frame_stats().latest();
+        eprintln!(
+            "diag {phase}: {} rays",
+            stats.get("rays.gi_reflections").unwrap_or(0)
+        );
+    }
+}
