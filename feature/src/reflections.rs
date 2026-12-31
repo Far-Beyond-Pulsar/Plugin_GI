@@ -92,7 +92,7 @@ pub struct ReflectionConfig {
 impl ReflectionConfig {
     /// The denoiser's signal the reflections write.
     pub fn signal(&self) -> Signal {
-        Signal::radiance("gi_reflections", self.block)
+        Signal::radiance("gi_reflections", self.block).up_to_roughness(self.max_roughness)
     }
 }
 
