@@ -1107,7 +1107,6 @@ impl GiResolvePass {
     /// depth and ORM. The buffer holds a row a pixel twice over: the front's light,
     /// then the light behind two-sided surfaces (written where the
     /// surface's flags say so).
-    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
         device: &wgpu::Device,
@@ -1130,7 +1129,7 @@ impl GiResolvePass {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn record_with_remaps(
         &mut self,
         device: &wgpu::Device,

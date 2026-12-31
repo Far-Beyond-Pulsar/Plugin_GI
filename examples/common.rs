@@ -7,7 +7,6 @@ use glam::{Mat4, Vec3};
 use helio::{Renderer, SceneDbHandle};
 use helio_light_api::{GpuLight, LightType};
 use helio_light_host::LightComponent;
-#[allow(unused_imports)]
 use helio_mats::host_rows::MaterialComponent;
 use helio_mesh_api::{MeshUpload, PackedVertex};
 use helio_mesh_host::{MeshComponent, StaticObjectComponent};
