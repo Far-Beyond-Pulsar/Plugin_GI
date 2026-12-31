@@ -466,7 +466,8 @@ and marked by the readers whose hits make the working set. GI publishes it
   `unexplored`, `occluded`, and `far_own`: a far side lit by the reader's
   own light sample).
 - **Settings** (`GiSettings`, host group `gi`): `radiance_cache_slots`
-  (2^12 to 2^24, default 2^18: about 162 bytes a slot, 40.5 MiB),
+  (2^12 to 2^24, default 2^18: about 162 bytes a slot, 40.5 MiB; fewer where
+  the device binds no buffer that large, `CacheConfig::within`),
   `radiance_cache_rays` (the most a frame, default 32,768) and
   `radiance_cache_cell_angle` (milliradians, 5 to 500; by default the
   slots' own, `sqrt(4 pi 17 / (slots / 2))`: 40 at 2^18, a cell 52 pixels

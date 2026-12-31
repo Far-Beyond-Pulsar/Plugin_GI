@@ -143,8 +143,8 @@ fn build_update(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         );
         return Ok(());
     }
-    let config = settings(build.env).config();
     let device = build.env.device.clone();
+    let config = settings(build.env).config_on(&device);
     let stats = build.env.stats.clone();
     let (rays, shadows) = (
         crate::gi_stream(&config),
