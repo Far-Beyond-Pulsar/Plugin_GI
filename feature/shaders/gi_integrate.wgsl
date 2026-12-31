@@ -67,7 +67,7 @@ fn harmonics_take(at: u32, sums: mat4x3<f32>, alpha: f32) {
     // Words: (r0 g0) (b0 r1) (g1 b1) (r2 g2) (b2 r3) (g3 b3).
     let fresh = array<vec2<f32>, 6>(s0.rg, vec2<f32>(s0.b, s1.r), s1.gb, s2.rg, vec2<f32>(s2.b, s3.r), s3.gb);
     for (var w = 0u; w < 6u; w++) {
-        gi_probes[at + w] = pack2x16float(mix(gi_half2(gi_probes[at + w]), fresh[w], alpha));
+        gi_probes[at + w] = gi_half2_pack(mix(gi_half2(gi_probes[at + w]), fresh[w], alpha));
     }
 }
 
@@ -174,7 +174,7 @@ fn gi_integrate(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
             let due = f32(GI_RAYS) / (2.0 * (GI_MOMENTS_LOBE + 1.0));
             let step = max(1.0 / f32(updates + 1u), 1.0 - pow(0.95, turns));
             let alpha = select(min(step * weights / due, 1.0), 1.0, updates == 0u);
-            gi_probes[at + GI_MOMENTS_WORD + li] = pack2x16float(mix(old, fresh, alpha));
+            gi_probes[at + GI_MOMENTS_WORD + li] = gi_half2_pack(mix(old, fresh, alpha));
         }
     }
     if li != 0u { return; }
