@@ -10,3 +10,6 @@ helio-frame-api = { workspace = true }
 helio-core = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
 glam = { workspace = true }
+
+[lints]
+workspace = true
