@@ -202,6 +202,21 @@ impl GiSettings {
         })
     }
 
+    /// The configuration these settings ask for, as far as `device` can hold it.
+    pub fn config_on(&self, device: &wgpu::Device) -> GiConfig {
+        let asked = self.config();
+        let cache = asked.cache.within(&device.limits());
+        if cache != asked.cache {
+            log::warn!(
+                "GI's radiance cache has 2^{} slots and not 2^{}: this graphics device binds no \
+                 larger buffer",
+                cache.slots.ilog2(),
+                asked.cache.slots.ilog2()
+            );
+        }
+        GiConfig { cache, ..asked }
+    }
+
     /// The configuration these settings ask for.
     pub fn config(&self) -> GiConfig {
         GiConfig {
@@ -256,7 +271,8 @@ pub static GI: Group = Group {
             (0, 24),
             0,
             "The radiance cache's slots as a power of two (12 to 24, about 162 bytes a slot; a \
-             larger cache holds finer cells); 0: the default, 2^18 (40.5 MiB)",
+             larger cache holds finer cells), as far as the graphics device can bind it; 0: the \
+             default, 2^18 (40.5 MiB)",
         ),
         integer(
             "radiance_cache_rays",
@@ -514,6 +530,23 @@ mod tests {
             }
         );
         assert_eq!(GiSettings::default().config().cache, CacheConfig::default());
+    }
+
+    /// The largest cache is asked of a device that binds 128 MiB, as many do.
+    #[test]
+    fn a_cache_is_no_larger_than_the_device_binds() {
+        let limits = wgpu::Limits::default();
+        let most = u64::from(limits.max_storage_buffer_binding_size);
+        let asked = CacheConfig::new(24, 4096, 0);
+        let given = asked.within(&limits);
+        assert!(given.slots < asked.slots && given.slots.is_power_of_two());
+        assert_eq!(given.rays, asked.rays);
+        assert!(u64::from(given.slots) * 48 <= most && u64::from(given.slots) * 96 > most / 2);
+        assert_eq!(given.within(&limits), given);
+        assert_eq!(
+            CacheConfig::default().within(&limits),
+            CacheConfig::default()
+        );
     }
 }
 

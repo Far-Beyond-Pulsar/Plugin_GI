@@ -275,6 +275,14 @@ const PLAN_FRAME_WORDS: u64 = 83;
 /// Bytes of a `CacheLife`.
 const LIFE_BYTES: u64 = 48;
 
+/// The fewest slots of a cache.
+const MIN_SLOTS: u32 = 1 << 12;
+
+/// Bytes of the cells in use: the current half and its length, then two halves.
+fn cells_bytes(slots: u32) -> u64 {
+    (2 + 2 * u64::from(slots)) * 4
+}
+
 /// The cache's capacity and budget (`GiSettings`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheConfig {
@@ -303,7 +311,7 @@ impl CacheConfig {
     /// seen from the eye (5 to 500; [`DEFAULT_CELL_ANGLE`]: the slots' own).
     pub fn new(slots_log2: u32, rays: u32, cell_angle: u32) -> Self {
         Self {
-            slots: 1 << slots_log2.clamp(12, 24),
+            slots: 1 << slots_log2.clamp(MIN_SLOTS.ilog2(), 24),
             rays: rays.clamp(1024, 1 << 20).next_multiple_of(64),
             cell_angle: if cell_angle == DEFAULT_CELL_ANGLE {
                 DEFAULT_CELL_ANGLE
@@ -324,6 +332,25 @@ impl CacheConfig {
             return (4.0 * std::f32::consts::PI * LEVELS as f32 / (self.slots as f32 / 2.0)).sqrt();
         }
         self.cell_angle as f32 * 1e-3
+    }
+
+    /// This cache on a device of `limits`: with the most slots, up to its own, that
+    /// each of the cache's buffers can be bound with.
+    pub fn within(mut self, limits: &wgpu::Limits) -> Self {
+        let most = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        while self.slots > MIN_SLOTS && self.largest_buffer() > most {
+            self.slots /= 2;
+        }
+        self
+    }
+
+    /// Bytes of the largest buffer that grows with the slots.
+    fn largest_buffer(&self) -> u64 {
+        let slots = u64::from(self.slots);
+        (radiance_cache::slot_rows(self.slots) * RadianceCacheSlot::BYTES)
+            .max(slots * RadianceCacheEntry::BYTES)
+            .max(slots * LIFE_BYTES)
+            .max(cells_bytes(self.slots))
     }
 
     /// Bytes the cache holds: its slots and the new cells' queue, entries
@@ -434,7 +461,12 @@ impl State {
                 u64::from(config.cells()) * 4,
                 storage,
             ),
-            cells: buffer(device, "radiance cache cells", (2 + 2 * slots) * 4, storage),
+            cells: buffer(
+                device,
+                "radiance cache cells",
+                cells_bytes(config.slots),
+                storage,
+            ),
             args: buffer(
                 device,
                 "radiance cache dispatches",
