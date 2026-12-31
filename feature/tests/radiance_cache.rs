@@ -736,6 +736,55 @@ fn a_wall_thinner_than_its_cells_keeps_its_light_on_its_side() {
     }
 }
 
+/// A cell seated within a wall lights neither side of it. A ray that runs
+/// inside a wall meets the floor the wall goes into there and marks a cell of
+/// it; that cell's own rays meet the wall's faces from their inside. While
+/// those counted as nothing in the way, the cell answered for the floor on
+/// both sides, and the light of its lit side's readers was the dark side's.
+/// The cell is lit and its ways explored before the floor beside the wall is
+/// read; the bound is
+/// [`a_wall_thinner_than_its_cells_keeps_its_light_on_its_side`]'s.
+#[test]
+fn a_cell_seated_within_a_wall_lights_neither_side() {
+    let angle = f64::from(CacheConfig::default().eye_angle());
+    for size in [1.0f64, 2.0, 4.0] {
+        let (mut setup, b) = lit_box_setup(DVec3::new(1000.0, 2.0, -500.0));
+        let c = setup.world_eye();
+        // World 1001.3 to 1001.6: inside a cell of every one of these levels.
+        let into = DVec3::splat(0.1);
+        let wall = Shape::solid(
+            DVec3::new(c.x + 1.3, b.lo.y - into.y, b.lo.z - into.z),
+            DVec3::new(c.x + 1.6, b.hi.y + into.y, b.hi.z + into.z),
+            HALF,
+        );
+        let read = |x: f64| CacheQuery {
+            world: DVec3::new(c.x + x, b.lo.y, c.z + 0.4),
+            normal: Vec3::Y,
+            space: space_of_slot(0),
+        };
+        let (within, lit, dark) = (read(1.45), read(1.28), read(1.62));
+        let eye = within.world + DVec3::Y * (size / angle);
+        setup.eye = (eye - setup.origin).as_vec3();
+        let Some(mut h) = harness(setup, vec![Shape::room(b.lo, b.hi, HALF), wall]) else {
+            return;
+        };
+        h.read_cache(vec![within], true);
+        until(&mut h, "the cell in the wall is lit", |reads| {
+            reads[0].level.is_some() && reads[0].history[0] >= HISTORY_MIN
+        });
+        h.read_cache(vec![lit, dark], true);
+        settle(&mut h, "the floor beside the wall settles");
+        let means = mean_reads(&mut h, 32);
+        let (lit, dark) = (means[0].0 + means[0].1, means[1].0 + means[1].1);
+        println!("{size} m cells: lit {}, dark {}", lit.x, dark.x);
+        assert!(lit.x > 0.1, "the lit side at {size} m: {lit}");
+        assert!(
+            dark.max_element() < 0.01 * lit.min_element(),
+            "the dark side at {size} m: {dark} (lit {lit})"
+        );
+    }
+}
+
 /// A lamp nearer a wall than the wall's cell is wide lights a spot of it: the
 /// cell holds the mean of the light over the points that read it, not the
 /// light at the point it was seated at, so a cell seated in the spot and one

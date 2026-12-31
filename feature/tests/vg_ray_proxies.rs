@@ -4,7 +4,9 @@
 //! placeholder mesh (the VG asset's identity, as `vg_stress` places its
 //! statues), so without proxies the GI probes' rays and the light's shadow
 //! rays pass it and the other half fills with light; through its proxy the
-//! far half stays dark until the wall moves away. A wall of an
+//! far half stays dark until the wall moves away. No light the probes and the
+//! cache hold crosses a classic wall either, however many frames pass, where
+//! the camera sees both of its sides. A wall of an
 //! alpha-tested material (a cut-out, classic or VG) stops rays where its
 //! alpha is 1 and lets them through where it is 0. Needs hardware ray
 //! queries: without them each test returns at once.
@@ -337,7 +339,12 @@ const SPACING: f64 = 0.5;
 /// leaves a residue of order 1e-5 behind any wall; light that gets through
 /// is of the order of the lit side's.
 fn probe_light(words: &[u32], lo: DVec3, hi: DVec3) -> (usize, f32) {
-    let clipmap = Clipmap::around(EYE.as_dvec3(), SPACING);
+    probe_light_around(EYE, words, lo, hi)
+}
+
+/// [`probe_light`] of the probes around `eye`.
+fn probe_light_around(eye: Vec3, words: &[u32], lo: DVec3, hi: DVec3) -> (usize, f32) {
+    let clipmap = Clipmap::around(eye.as_dvec3(), SPACING);
     let (mut probes, mut sum) = (0, 0.0);
     for index in 0..LEVEL_PROBES {
         let p = clipmap.position(index);
@@ -651,6 +658,52 @@ fn a_vg_wall_blocks_probe_and_shadow_rays_through_its_proxy() {
     );
     let error = pollster::block_on(errors.pop());
     assert!(error.is_none(), "{error:?}");
+}
+
+/// Light held in the probes and the cache does not creep through a wall: the
+/// probes light the cache's cells and the cells the probes, so a share of a lit
+/// probe across the wall, however small, adds up frame after frame. The camera
+/// is inside the wall and sees along it into both halves, so the cache has
+/// cells on both of its sides (from one half it has none in the other, and
+/// nothing to add up). It crept through while a probe's visibility was a chance
+/// that is over zero behind any wall, and through the cache's cells seated within
+/// the wall, which lit both of its sides: the far half held 0.00034 on Vulkan and
+/// 0.00025 on DirectX 12 after as many frames.
+#[test]
+fn a_classic_wall_keeps_the_light_held_on_its_lit_side() {
+    let eye = Vec3::new(-1.0, 2.1, 0.02);
+    let Some(mut harness) = Harness::new(false, |world, _| {
+        room(world, true);
+        spawn_box(world, Vec3::new(0.0, 2.0, 0.0), WALL_HALF, [0.7; 3]);
+    }) else {
+        return;
+    };
+    harness.camera = Camera::perspective_look_at(
+        eye,
+        Vec3::new(4.0, 1.5, 0.02),
+        Vec3::Y,
+        1.0,
+        1.0,
+        0.1,
+        100.0,
+    );
+    // Every frame with all its passes: one whose shaders still compile adds
+    // nothing.
+    for _ in 0..4 * FRAMES {
+        let start = std::time::Instant::now();
+        while helio_core::compile::in_flight() > 0 {
+            assert!(start.elapsed().as_secs() < 300, "shaders still compile");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        harness.frame();
+    }
+    let words = harness.probes();
+    let (_, lit) = probe_light_around(eye, &words, LIT_LO, LIT_HI);
+    let (probes, far) = probe_light_around(eye, &words, DARK_LO, DARK_HI);
+    eprintln!("classic wall from inside it: lit half {lit:.4}, far half {far:.6}");
+    assert!(probes > 300, "{probes} probes in the far half");
+    assert!(lit > 1.0, "the lit half got {lit}");
+    assert!(far <= 1e-4, "the wall let {far} through of {lit}");
 }
 
 /// The proxies' error bound is authoritative and their memory is budgeted
@@ -1016,170 +1069,4 @@ fn measure_proxy_memory_and_tlas_rebuild() {
         samples[0].1,
         samples[samples.len() - 1].1
     );
-}
-
-// ---- TEMPORARY DIAGNOSTICS (trident-leak), never committed ----
-fn diag_report(name: &str, words: &[u32]) {
-    let clipmap = Clipmap::around(EYE.as_dvec3(), SPACING);
-    let mut all = Vec::new();
-    for index in 0..LEVEL_PROBES {
-        let p = clipmap.position(index);
-        let at = (index * PROBE_WORDS) as usize;
-        let state = words[at + 6];
-        if state >> 8 == 0 || p.x.abs() > 4.9 || p.y < 0.1 || p.y > 3.9 || p.z < -0.3 || p.z > 4.9 { continue; }
-        let l = half(words[at] as u16) + half((words[at] >> 16) as u16);
-        all.push((l, p, state & 1, state >> 8));
-    }
-    let (n, mean) = probe_light(words, DARK_LO, DARK_HI);
-    let lit = all.iter().filter(|a| a.0 > 1e-4 && a.1.z > 0.3).count();
-    eprintln!("DIAG {name}: far mean {mean:.7} over {n}; {lit} of {} probes over 1e-4", all.len());
-    let mut layers = std::collections::BTreeMap::<i64, (f32, f32, u32, u32)>::new();
-    for (l, p, active, _) in &all {
-        let e = layers.entry((p.z * 100.0).round() as i64).or_default();
-        e.0 += l; e.1 = e.1.max(*l); e.2 += 1; e.3 += active;
-    }
-    for (z, (sum, max, n, active)) in &layers {
-        eprintln!("DIAG {name}:   z {:.2}: mean {:.7} max {max:.6} ({n} probes, {active} active)", *z as f64 / 100.0, sum / *n as f32);
-    }
-    all.retain(|a| a.1.z > 0.3);
-    all.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (l, p, active, updates) in all.iter().take(8) {
-        eprintln!("DIAG {name}:   {l:.6} at ({:.2}, {:.2}, {:.2}) active {active} updates {updates}", p.x, p.y, p.z);
-    }
-}
-
-fn diag_mesh(world: &mut World, positions: &[Vec3], indices: Vec<u32>, normal: impl Fn(Vec3) -> [f32; 3]) {
-    let vertices = positions.iter().map(|p| helio_mesh_api::PackedVertex::from_components(p.to_array(), normal(*p), [0.0; 2], [1.0, 0.0, 0.0], 1.0)).collect();
-    let mesh = world.spawn();
-    world.insert(mesh, MeshComponent { vertices, indices });
-    let m = material(world, [0.7; 3], 0.0);
-    place(world, mesh, m, Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0)), WALL_HALF.length());
-}
-
-fn diag_proxy() -> helio_vg_stream::ProxyBuild {
-    let options = helio_vg_stream::ProxyOptions::trace(helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR)
-        .at_most(helio_vg_stream::ProxyOptions::DEFAULT_LARGEST_ERROR);
-    helio_vg_stream::build_proxy(&*wall_vgeo(), &options, None).unwrap()
-}
-
-#[test]
-fn diag_0_proxy_shape() {
-    let b = diag_proxy();
-    let (mut lo, mut hi) = (Vec3::splat(1e9), Vec3::splat(-1e9));
-    for p in &b.positions { lo = lo.min(Vec3::from_array(*p)); hi = hi.max(Vec3::from_array(*p)); }
-    eprintln!("DIAG proxy: error {} surface_error {} radius {} tris {} verts {} bounds {lo} {hi}", b.error, b.surface_error, b.radius, b.triangle_count(), b.positions.len());
-    // Edges by position: a closed surface has each one twice, once each way.
-    let key = |i: u32| b.positions[i as usize].map(f32::to_bits);
-    let mut edges = std::collections::HashMap::<_, i32>::new();
-    let mut area = [0.0f32; 6];
-    for t in b.indices.chunks(3) {
-        for k in 0..3 { *edges.entry((key(t[k]), key(t[(k + 1) % 3]))).or_default() += 1; }
-        let c = [0, 1, 2].map(|k| Vec3::from_array(b.positions[t[k] as usize]));
-        let n = (c[1] - c[0]).cross(c[2] - c[0]) * 0.5;
-        for a in 0..3 { if n[a] > 0.0 { area[a * 2] += n[a] } else { area[a * 2 + 1] -= n[a] } }
-    }
-    let open: Vec<_> = edges.iter().filter(|((a, b), _)| !edges.contains_key(&(*b, *a))).collect();
-    eprintln!("DIAG proxy: area by direction {area:?} (a face 42.84, its half thickness sides 1.26 and 3.06); {} open edges of {}", open.len(), edges.len());
-    for ((a, b), _) in open.iter().take(12) { eprintln!("DIAG proxy:   open {:?} {:?}", a.map(f32::from_bits), b.map(f32::from_bits)); }
-}
-
-#[test]
-fn diag_1_walls() {
-    for name in ["vg", "vg again", "vg finest", "classic 48", "classic of proxy", "classic of proxy no normals"] {
-        let vg = name.starts_with("vg");
-        let mut h = Harness::new(vg, |world, runtime| {
-            room(world, true);
-            match name {
-                "classic 48" => {
-                    let (p, _, i) = box_faces(WALL_HALF, 48);
-                    diag_mesh(world, &p, i, |_| [0.0; 3]);
-                }
-                "classic of proxy" | "classic of proxy no normals" => {
-                    let b = diag_proxy();
-                    let p: Vec<Vec3> = b.positions.iter().map(|p| Vec3::from_array(*p)).collect();
-                    let plain = name.ends_with("no normals");
-                    diag_mesh(world, &p, b.indices, |p| if plain { [0.0; 3] } else { [0.0, 0.0, p.z.signum()] });
-                }
-                _ => { spawn_vg_wall(world, runtime, [0.7; 3], 0.0); }
-            }
-        }).unwrap();
-        if name == "vg finest" {
-            h.rays.set_vg_proxy_settings(VgRayProxySettings { relative_error: 1e-7, ..Default::default() });
-        }
-        if vg { h.wait_for_proxy(); eprintln!("DIAG {name}: {:?}", h.rays.vg_stats()); }
-        for _ in 0..FRAMES { h.frame(); }
-        diag_report(name, &h.probes());
-    }
-}
-
-#[test]
-fn diag_2_switches() {
-    for (name, env) in [("vg", ""), ("vg no cut", "LEAK_NO_CUT"), ("vg no error", "LEAK_NO_ERR"), ("vg neither", "BOTH"), ("vg finest neither", "BOTH"), ("vg synced", ""),
-        ("classic box cut+error", "LEAK_CLASSIC_CUT"), ("classic box, vg elsewhere", ""), ("classic box prepared 50", "")] {
-        for v in ["LEAK_NO_CUT", "LEAK_NO_ERR", "LEAK_CLASSIC_CUT"] { std::env::remove_var(v); }
-        match env { "" => {} "BOTH" => { std::env::set_var("LEAK_NO_CUT", "1"); std::env::set_var("LEAK_NO_ERR", "1"); } e => std::env::set_var(e, "1") }
-        let classic = name.starts_with("classic");
-        let vg = !classic || name.ends_with("elsewhere");
-        let mut h = Harness::new(vg, |world, runtime| {
-            room(world, true);
-            if classic { spawn_box(world, Vec3::new(0.0, 2.0, 0.0), WALL_HALF, [0.7; 3]); }
-            if vg {
-                let e = spawn_vg_wall(world, runtime, [0.7; 3], 0.0);
-                if classic {
-                    let o = *world.get::<StaticObjectComponent>(e).unwrap();
-                    world.insert(e, o.with_transform(Mat4::from_translation(Vec3::new(0.0, 50.0, 0.0)), [0.0, 50.0, 0.0, WALL_HALF.length()]));
-                }
-            }
-        }).unwrap();
-        if name.contains("finest") { h.rays.set_vg_proxy_settings(VgRayProxySettings { relative_error: 1e-7, ..Default::default() }); }
-        if vg { h.wait_for_proxy(); }
-        if name.ends_with("50") { for _ in 0..50 { h.prepare(); } }
-        let mut series = String::new();
-        for f in 1..=FRAMES {
-            h.frame();
-            if name.ends_with("synced") { h.device.poll(wgpu::PollType::wait_indefinitely()).unwrap(); }
-            if [2, 5, 10, 20, 30, 40, 50, 60].contains(&f) {
-                let (n, l) = probe_light(&h.probes(), DARK_LO, DARK_HI);
-                series += &format!(" {f}: {l:.6} ({n})");
-            }
-        }
-        eprintln!("DIAG2 {name}:{series}");
-    }
-}
-
-#[test]
-fn diag_3_repeats() {
-    let names = std::env::var("LEAK_NAMES").unwrap_or("vg,vg neither,vg synced,classic of proxy,classic box".into());
-    let repeats: usize = std::env::var("LEAK_REPEATS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
-    let mut got: Vec<Vec<f32>> = vec![Vec::new(); names.split(',').count()];
-    for _ in 0..repeats {
-        for (k, name) in names.split(',').enumerate() {
-            for v in ["LEAK_NO_CUT", "LEAK_NO_ERR"] {
-                if name == "vg neither" { std::env::set_var(v, "1") } else { std::env::remove_var(v) }
-            }
-            let vg = name.starts_with("vg");
-            let mut h = Harness::new(vg, |world, runtime| {
-                room(world, true);
-                match name {
-                    "classic box" => spawn_box(world, Vec3::new(0.0, 2.0, 0.0), WALL_HALF, [0.7; 3]),
-                    "classic of proxy" => {
-                        let b = diag_proxy();
-                        let p: Vec<Vec3> = b.positions.iter().map(|p| Vec3::from_array(*p)).collect();
-                        diag_mesh(world, &p, b.indices, |p| [0.0, 0.0, p.z.signum()]);
-                    }
-                    _ => { spawn_vg_wall(world, runtime, [0.7; 3], 0.0); }
-                }
-            }).unwrap();
-            if vg { h.wait_for_proxy(); }
-            for _ in 0..FRAMES {
-                h.frame();
-                if name == "vg synced" { h.device.poll(wgpu::PollType::wait_indefinitely()).unwrap(); }
-            }
-            got[k].push(probe_light(&h.probes(), DARK_LO, DARK_HI).1);
-        }
-    }
-    for (name, v) in names.split(',').zip(&got) {
-        let all: Vec<String> = v.iter().map(|l| format!("{l:.6}")).collect();
-        eprintln!("DIAG3 {name}: {}", all.join(" "));
-    }
 }
