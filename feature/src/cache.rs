@@ -337,7 +337,9 @@ impl CacheConfig {
     /// This cache on a device of `limits`: with the most slots, up to its own, that
     /// each of the cache's buffers can be bound with.
     pub fn within(mut self, limits: &wgpu::Limits) -> Self {
-        let most = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let most = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         while self.slots > MIN_SLOTS && self.largest_buffer() > most {
             self.slots /= 2;
         }

@@ -1176,7 +1176,7 @@ impl GiGatherHitsPass {
         entries
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         device: &wgpu::Device,
         signal: Signal,
@@ -1421,7 +1421,7 @@ impl GiGatherShadowPass {
         ]
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         device: &wgpu::Device,
         signal: Signal,
