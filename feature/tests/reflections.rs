@@ -384,16 +384,15 @@ fn reflections_of_what_the_screen_showed_have_its_light() {
     }
 }
 
-/// What a smooth mirror shows of a wall behind the camera, lit by a small
-/// point lamp with an occluder's shadow over its left half: the frame and
-/// `helio-pass-reference`'s image of the same `SceneDb` and `Camera`.
-struct MirrorRoom {
+/// The frame and `helio-pass-reference`'s image of the same `SceneDb` and
+/// `Camera`.
+struct Compared {
     size: [u32; 2],
     reference: Vec<u32>,
     frame: Vec<u32>,
 }
 
-impl MirrorRoom {
+impl Compared {
     /// The mean luminance over `xs` by `ys` (percent of the image): the
     /// frame's, then the reference's.
     fn means(&self, xs: std::ops::Range<u32>, ys: std::ops::Range<u32>) -> [f32; 2] {
@@ -421,8 +420,9 @@ const DARK: ([f32; 3], f32) = ([0.02; 3], 0.0);
 /// The same, reflecting nothing at all: a metal of no colour.
 const BLACK: ([f32; 3], f32) = ([0.0; 3], 1.0);
 
-/// [`MirrorRoom`] with a wall of base colour `albedo`, `roughness` and
-/// `metallic` in a room of `others` ([`DARK`], [`BLACK`]), the reference's
+/// What a smooth mirror shows of a wall behind the camera, lit by a small
+/// point lamp with an occluder's shadow over its left half: a wall of base
+/// colour `albedo`, `roughness` and `metallic` in a room of `others` ([`DARK`], [`BLACK`]), the reference's
 /// paths meeting at most `surfaces` surfaces; `None` without an adapter that
 /// has ray queries.
 fn mirror_room(
@@ -431,7 +431,128 @@ fn mirror_room(
     metallic: f32,
     others: ([f32; 3], f32),
     surfaces: u32,
-) -> Option<MirrorRoom> {
+) -> Option<Compared> {
+    let camera = Camera::perspective_look_at(
+        Vec3::new(0.0, 1.5, 0.5),
+        Vec3::new(0.0, 1.5, -2.0),
+        Vec3::Y,
+        1.0,
+        1.0,
+        0.1,
+        100.0,
+    );
+    compared(camera, surfaces, 0.6, |world| {
+        mirror_room_of(world, albedo, roughness, metallic, others)
+    })
+}
+
+/// What [`mirror_room`] holds.
+fn mirror_room_of(
+    world: &mut pulsar_scenedb::World,
+    albedo: [f32; 3],
+    roughness: f32,
+    metallic: f32,
+    others: ([f32; 3], f32),
+) {
+    // Floor, ceiling and sides.
+    for (centre, half) in [
+        (Vec3::new(0.0, -0.25, 1.0), Vec3::new(5.5, 0.25, 4.5)),
+        (Vec3::new(0.0, 5.25, 1.0), Vec3::new(5.5, 0.25, 4.5)),
+        (Vec3::new(-4.25, 2.5, 1.0), Vec3::new(0.25, 2.75, 4.5)),
+        (Vec3::new(4.25, 2.5, 1.0), Vec3::new(0.25, 2.75, 4.5)),
+    ] {
+        mesh_scene::spawn_surface_box(world, centre, half, others.0, 0.0, 0.95, others.1);
+    }
+    // Smooth silver mirror in front of the camera (z = -2.0) and a black-albedo
+    // dielectric mirror strip on its upper band (y >= 2.2) to exercise
+    // `bsdf_directional_albedo` when base_color = 0.
+    mesh_scene::spawn_surface_box(
+        world,
+        Vec3::new(0.0, 1.1, -2.0),
+        Vec3::new(4.0, 1.1, 0.25),
+        [0.9, 0.9, 0.9],
+        0.0,
+        0.01,
+        1.0,
+    );
+    mesh_scene::spawn_surface_box(
+        world,
+        Vec3::new(0.0, 2.6, -2.0),
+        Vec3::new(4.0, 0.4, 0.25),
+        [0.0, 0.0, 0.0],
+        0.0,
+        0.01,
+        0.0,
+    );
+    // The wall behind the camera (z = 4.0), tall enough that the upper
+    // black dielectric strip reflects the lit wall rather than the dark ceiling.
+    mesh_scene::spawn_surface_box(
+        world,
+        Vec3::new(0.0, 2.25, 4.0),
+        Vec3::new(4.0, 2.75, 0.25),
+        albedo,
+        0.0,
+        roughness,
+        metallic,
+    );
+    // Occluder between the lamp (x = +1.4, z = 2.6) and the left side of the wall (x < 0).
+    mesh_scene::spawn_surface_box(
+        world,
+        Vec3::new(-0.35, 1.5, 3.2),
+        Vec3::new(0.35, 1.4, 0.25),
+        others.0,
+        0.0,
+        0.9,
+        others.1,
+    );
+    // Small point lamp raised so its sub-pixel mirror specular spike sits between
+    // the `lit` box (y=42%..68%) and the `black` box (y=10%..22%) while keeping
+    // the same horizontal shadow behind the occluder.
+    let lamp = world.spawn();
+    world.insert(
+        lamp,
+        helio_light_host::LightComponent::from(helio_light_api::LightRow::from(
+            helio_light_api::GpuLight {
+                position_range: [1.4, 2.75, 2.6, 8.0],
+                color_intensity: [1.0, 0.95, 0.9, 30.0],
+                shadow_index: u32::MAX,
+                light_type: 1,
+                ..Default::default()
+            },
+        )),
+    );
+}
+
+/// The scene `fill` makes, seen by `camera` in the frame and in the path
+/// tracer's image, whose paths meet at most `surfaces` surfaces. Surfaces up to
+/// the roughness `traced` trace reflections. `None` without an adapter that has
+/// ray queries.
+fn compared(
+    camera: Camera,
+    surfaces: u32,
+    traced: f32,
+    fill: impl FnOnce(&mut pulsar_scenedb::World),
+) -> Option<Compared> {
+    compared_moving(|_| camera.clone(), surfaces, traced, fill)
+}
+
+/// Frames the lighting draws before the picture is taken, and the reference
+/// after it.
+const FRAMES: u32 = 48;
+
+/// [`compared`] for a camera on its way: `camera` of the frames still to come
+/// before the one compared, whose view the path tracer then draws.
+fn compared_moving(
+    camera: impl Fn(u32) -> Camera,
+    surfaces: u32,
+    traced: f32,
+    fill: impl FnOnce(&mut pulsar_scenedb::World),
+) -> Option<Compared> {
+    // One at a time: the pipelines another test here waits for would put the
+    // picture off (`compile::in_flight` counts everyone's), and the reference
+    // would go on drawing paths past the frames it is compared after.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|held| held.into_inner());
     let adapter = adapter()?;
     let features = required_wgpu_features(helio::usable_adapter_features(&adapter));
     if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
@@ -447,86 +568,12 @@ fn mirror_room(
     .unwrap();
     let (device, queue) = (Arc::new(device), Arc::new(queue));
     let mut scene = scene_db(&device, &queue);
-    // Floor, ceiling and sides.
-    for (centre, half) in [
-        (Vec3::new(0.0, -0.25, 1.0), Vec3::new(5.5, 0.25, 4.5)),
-        (Vec3::new(0.0, 5.25, 1.0), Vec3::new(5.5, 0.25, 4.5)),
-        (Vec3::new(-4.25, 2.5, 1.0), Vec3::new(0.25, 2.75, 4.5)),
-        (Vec3::new(4.25, 2.5, 1.0), Vec3::new(0.25, 2.75, 4.5)),
-    ] {
-        mesh_scene::spawn_surface_box(
-            &mut scene.world,
-            centre,
-            half,
-            others.0,
-            0.0,
-            0.95,
-            others.1,
-        );
-    }
-    // Smooth silver mirror in front of the camera (z = -2.0) and a black-albedo
-    // dielectric mirror strip on its upper band (y >= 2.2) to exercise
-    // `bsdf_directional_albedo` when base_color = 0.
-    mesh_scene::spawn_surface_box(
-        &mut scene.world,
-        Vec3::new(0.0, 1.1, -2.0),
-        Vec3::new(4.0, 1.1, 0.25),
-        [0.9, 0.9, 0.9],
-        0.0,
-        0.01,
-        1.0,
-    );
-    mesh_scene::spawn_surface_box(
-        &mut scene.world,
-        Vec3::new(0.0, 2.6, -2.0),
-        Vec3::new(4.0, 0.4, 0.25),
-        [0.0, 0.0, 0.0],
-        0.0,
-        0.01,
-        0.0,
-    );
-    // The wall behind the camera (z = 4.0), tall enough that the upper
-    // black dielectric strip reflects the lit wall rather than the dark ceiling.
-    mesh_scene::spawn_surface_box(
-        &mut scene.world,
-        Vec3::new(0.0, 2.25, 4.0),
-        Vec3::new(4.0, 2.75, 0.25),
-        albedo,
-        0.0,
-        roughness,
-        metallic,
-    );
-    // Occluder between the lamp (x = +1.4, z = 2.6) and the left side of the wall (x < 0).
-    mesh_scene::spawn_surface_box(
-        &mut scene.world,
-        Vec3::new(-0.35, 1.5, 3.2),
-        Vec3::new(0.35, 1.4, 0.25),
-        others.0,
-        0.0,
-        0.9,
-        others.1,
-    );
-    // Small point lamp raised so its sub-pixel mirror specular spike sits between
-    // the `lit` box (y=42%..68%) and the `black` box (y=10%..22%) while keeping
-    // the same horizontal shadow behind the occluder.
-    let lamp = scene.world.spawn();
-    scene.world.insert(
-        lamp,
-        helio_light_host::LightComponent::from(helio_light_api::LightRow::from(
-            helio_light_api::GpuLight {
-                position_range: [1.4, 2.75, 2.6, 8.0],
-                color_intensity: [1.0, 0.95, 0.9, 30.0],
-                shadow_index: u32::MAX,
-                light_type: 1,
-                ..Default::default()
-            },
-        )),
-    );
+    fill(&mut scene.world);
 
     let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
         .with_feature(GiSettings {
             reflections: ReflectionQuality::Full,
-            reflection_roughness: 0.6,
+            reflection_roughness: traced,
             ..Default::default()
         })
         .with_feature(ReferenceSettings {
@@ -565,15 +612,6 @@ fn mirror_room(
             texture_binding_view_dimension: None,
         })
         .create_view(&Default::default());
-    let camera = Camera::perspective_look_at(
-        Vec3::new(0.0, 1.5, 0.5),
-        Vec3::new(0.0, 1.5, -2.0),
-        Vec3::Y,
-        1.0,
-        1.0,
-        0.1,
-        100.0,
-    );
     let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
     if let Some(display) = renderer.offered(helio_pass_reference::REFERENCE_HANDLE) {
         display.keep_tracing(true);
@@ -582,7 +620,6 @@ fn mirror_room(
     renderer.set_frame_delta_override(Some(FRAME));
     // The picture is taken once the lighting has drawn as many frames as the
     // reference: those before its pipelines were there do not count.
-    const FRAMES: u32 = 48;
     let start = Instant::now();
     let mut lit_frames = 0u32;
     loop {
@@ -595,6 +632,7 @@ fn mirror_room(
                 display.request_snapshot();
             }
         }
+        let camera = camera((FRAMES - 1).saturating_sub(lit_frames));
         renderer.render(&camera, &target).unwrap();
         if helio_core::compile::in_flight() > 0 {
             wait_for_pipelines(GUARD);
@@ -610,7 +648,7 @@ fn mirror_room(
         };
         if img.frames >= FRAMES {
             if let Some(snap) = img.snapshot.as_ref() {
-                return Some(MirrorRoom {
+                return Some(Compared {
                     size: img.size,
                     reference: mesh_scene::read(&device, &queue, &img.image),
                     frame: mesh_scene::read(&device, &queue, snap),
@@ -692,4 +730,256 @@ fn a_rough_metal_seen_in_a_mirror_keeps_its_highlight() {
         }
     }
     assert!(failed.is_empty(), "off: {failed:?}");
+}
+
+/// Half a side of [`ball_room`], and its ball's radius.
+const HALL: f32 = 3.0;
+const BALL: f32 = 1.0;
+
+/// The light of a wall of [`ball_room`]: no two alike in any mix of them.
+fn wall_light(axis: usize, positive: bool) -> Vec3 {
+    let light = [
+        [Vec3::new(0.2, 2.0, 0.1), Vec3::new(2.0, 0.1, 0.1)],
+        [Vec3::new(0.3, 0.3, 0.3), Vec3::new(0.1, 0.3, 2.0)],
+        [Vec3::new(1.5, 0.1, 1.5), Vec3::new(1.6, 1.4, 0.1)],
+    ];
+    light[axis][usize::from(positive)]
+}
+
+/// A white metal ball of `roughness` in a hall whose six walls glow, each in a
+/// colour of its own, and reflect nothing: all the ball's light is theirs, met
+/// once.
+fn ball_room(world: &mut pulsar_scenedb::World, roughness: f32) {
+    for axis in 0..3 {
+        for positive in [false, true] {
+            let mut centre = Vec3::ZERO;
+            centre[axis] = (HALL + 0.25) * if positive { 1.0 } else { -1.0 };
+            let mut half = Vec3::splat(HALL + 0.5);
+            half[axis] = 0.25;
+            let light = wall_light(axis, positive);
+            let black = [0.0, 0.0, 0.0, 1.0];
+            let row = helio_mats::MaterialRow::new(black, 0.95, 1.0, light.to_array(), 1.0);
+            mesh_scene::spawn_box_shaded(world, centre, half, row, |n| n);
+        }
+    }
+    let white = helio_mats::MaterialRow::new([1.0; 4], roughness, 1.0, [0.0; 3], 0.0);
+    mesh_scene::spawn_sphere(world, Vec3::ZERO, BALL, white);
+}
+
+/// Where the camera of the balls stands, off every axis, and what it sees at a
+/// pixel's middle: the ball's normal there and the wall a mirror shows, or
+/// `None` past the ball.
+const FROM: Vec3 = Vec3::new(0.9, 0.7, 2.4);
+const VIEW: f32 = 0.9;
+
+fn on_the_ball(x: u32, y: u32, size: [u32; 2]) -> Option<(f32, (usize, bool))> {
+    let ahead = -FROM.normalize();
+    let right = ahead.cross(Vec3::Y).normalize();
+    let up = right.cross(ahead);
+    let at = |v: u32, side: u32| ((v as f32 + 0.5) / side as f32 * 2.0 - 1.0) * (VIEW / 2.0).tan();
+    let ray = (ahead + right * at(x, size[0]) - up * at(y, size[1])).normalize();
+    let along = -FROM.dot(ray);
+    let depth = along * along - FROM.length_squared() + BALL * BALL;
+    if depth <= 0.0 {
+        return None;
+    }
+    let normal = (FROM + ray * (along - depth.sqrt())) / BALL;
+    let back = ray - 2.0 * ray.dot(normal) * normal;
+    // The wall it meets first.
+    let reach = |axis: usize| (HALL * back[axis].signum() - normal[axis] * BALL) / back[axis];
+    let axis = (0..3).min_by(|&a, &b| reach(a).total_cmp(&reach(b)))?;
+    Some((-ray.dot(normal), (axis, back[axis] > 0.0)))
+}
+
+fn ball(roughness: f32) -> Option<Compared> {
+    let camera = Camera::perspective_look_at(FROM, Vec3::ZERO, Vec3::Y, VIEW, 1.0, 0.1, 100.0);
+    // Every ball traces its reflections: none hands over to the probes.
+    compared(camera, 2, 1.0, |world| ball_room(world, roughness))
+}
+
+/// A mirror ball shows each wall where the law of reflection puts it, with the
+/// wall's own light: checked against the reflected ray worked out here, not
+/// against another renderer.
+#[test]
+fn a_mirror_ball_shows_each_wall_where_the_law_of_reflection_puts_it() {
+    let Some(shown) = ball(0.01) else {
+        return;
+    };
+    let [w, h] = shown.size;
+    let frame: &[[f32; 4]] = bytemuck::cast_slice(&shown.frame);
+    let mut seen = std::collections::BTreeMap::new();
+    let walls = (0..3).flat_map(|axis| [(axis, false), (axis, true)]);
+    let (mut elsewhere, mut dimmed) = (Vec::new(), Vec::new());
+    const FAR: u32 = 4;
+    // A twentieth of the brightest wall.
+    const DIM: f32 = 0.1;
+    for (y, x) in (FAR..h - FAR).flat_map(|y| (FAR..w - FAR).map(move |x| (y, x))) {
+        let Some((facing, wall)) = on_the_ball(x, y, shown.size) else {
+            continue;
+        };
+        // Whether the pixels `away` from this one show the same wall: no edge
+        // crosses them.
+        let whole = |away: u32| {
+            [(0, 0), (2, 0), (0, 2), (2, 2)].iter().all(|&(dx, dy)| {
+                on_the_ball(x + dx * away - away, y + dy * away - away, shown.size)
+                    .is_some_and(|(_, other)| other == wall)
+            })
+        };
+        if facing < 0.3 || !whole(2) {
+            continue;
+        }
+        let p = frame[(y * w + x) as usize];
+        let (got, want) = (Vec3::new(p[0], p[1], p[2]), wall_light(wall.0, wall.1));
+        let nearest = walls
+            .clone()
+            .min_by(|a, b| {
+                let off = |w: &(usize, bool)| got.distance(wall_light(w.0, w.1));
+                off(a).total_cmp(&off(b))
+            })
+            .unwrap();
+        if nearest != wall {
+            elsewhere.push((x, y, wall, got));
+        }
+        // The filter still mixes a little of the next wall in near an edge.
+        if whole(FAR) {
+            *seen.entry(wall).or_insert(0) += 1;
+            if (got - want).abs().max_element() > DIM {
+                dimmed.push((x, y, wall, got));
+            }
+        }
+    }
+    eprintln!("pixels of the ball by wall: {seen:?}");
+    assert!(seen.len() >= 5, "too little to see");
+    assert!(elsewhere.is_empty(), "another wall: {elsewhere:?}");
+    assert!(dimmed.is_empty(), "another light: {dimmed:?}");
+}
+
+/// The rougher the ball, the wider it blurs the walls, as much as the path
+/// tracer of the same surface: compared over a grid of patches of the ball.
+#[test]
+fn a_rougher_ball_blurs_the_walls_as_the_path_tracer_does() {
+    let mut spread = Vec::new();
+    for roughness in [0.15f32, 0.3, 0.5] {
+        let Some(shown) = ball(roughness) else {
+            return;
+        };
+        let [w, h] = shown.size;
+        let frame: &[[f32; 4]] = bytemuck::cast_slice(&shown.frame);
+        let paths: &[[f32; 4]] = bytemuck::cast_slice(&shown.reference);
+        const PATCH: u32 = 8;
+        let (mut worst, mut off, mut patches) = (0.0f32, 0.0f32, Vec::new());
+        for (py, px) in (0..h / PATCH).flat_map(|y| (0..w / PATCH).map(move |x| (y, x))) {
+            let mut sums = [Vec3::ZERO; 2];
+            let inside = (0..PATCH * PATCH).all(|k| {
+                let (x, y) = (px * PATCH + k % PATCH, py * PATCH + k / PATCH);
+                let at = (y * w + x) as usize;
+                let (f, p) = (frame[at], paths[at]);
+                sums[0] += Vec3::new(f[0], f[1], f[2]);
+                sums[1] += Vec3::new(p[0], p[1], p[2]) / p[3].max(1.0);
+                on_the_ball(x, y, shown.size).is_some_and(|(facing, _)| facing > 0.3)
+            });
+            if inside {
+                let [got, want] = sums.map(|s| s / (PATCH * PATCH) as f32);
+                let by = (got - want).abs().max_element();
+                worst = worst.max(by);
+                off += by;
+                patches.push((got, want));
+            }
+        }
+        let count = patches.len() as f32;
+        let deviation = |of: fn(&(Vec3, Vec3)) -> Vec3| {
+            let mean = patches.iter().map(of).sum::<Vec3>() / count;
+            (patches
+                .iter()
+                .map(|p| (of(p) - mean).length_squared())
+                .sum::<f32>()
+                / count)
+                .sqrt()
+        };
+        let (got, want) = (deviation(|p| p.0), deviation(|p| p.1));
+        eprintln!(
+            "roughness {roughness}: {count} patches, off {:.4} on average and {worst:.4} at most; \
+             they differ by {got:.4}, the path tracer's by {want:.4}",
+            off / count
+        );
+        spread.push((got, want, off / count, worst));
+    }
+    for (got, want, off, worst) in &spread {
+        assert!((got / want - 1.0).abs() < 0.1, "{got} against {want}");
+        assert!(*off < 0.09 && *worst < 0.2, "off {off}, {worst} at most");
+    }
+    assert!(
+        spread.windows(2).all(|two| two[1].0 < two[0].0),
+        "a rougher ball must blur more: {spread:?}"
+    );
+}
+
+/// Fine bright bars seen in a glossy panel stay bars while the camera slides
+/// past: the frame it arrives in has the path tracer's bars, as far apart in
+/// brightness and in the same places. An accumulation that kept too much of the
+/// frames before would smear them together or leave them behind; one that kept
+/// too little would leave them noisy.
+#[test]
+fn bars_in_a_glossy_panel_stay_sharp_while_the_camera_slides() {
+    let fill = |world: &mut pulsar_scenedb::World| {
+        let black = [0.0, 0.0, 0.0, 1.0];
+        let row = |glow| helio_mats::MaterialRow::new(black, 0.95, 1.0, [1.0; 3], glow);
+        // A dim hall, and bars of 30 cm behind the camera.
+        for (centre, half) in [
+            (Vec3::new(0.0, 0.0, 3.25), Vec3::new(3.5, 3.5, 0.25)),
+            (Vec3::new(0.0, 0.0, -3.25), Vec3::new(3.5, 3.5, 0.25)),
+            (Vec3::new(3.25, 0.0, 0.0), Vec3::new(0.25, 3.5, 3.5)),
+            (Vec3::new(-3.25, 0.0, 0.0), Vec3::new(0.25, 3.5, 3.5)),
+            (Vec3::new(0.0, 3.25, 0.0), Vec3::new(3.5, 0.25, 3.5)),
+            (Vec3::new(0.0, -3.25, 0.0), Vec3::new(3.5, 0.25, 3.5)),
+        ] {
+            mesh_scene::spawn_box_shaded(world, centre, half, row(0.1), |n| n);
+        }
+        for k in -5..=5 {
+            let centre = Vec3::new(k as f32 * 0.6, 0.0, 2.9);
+            let half = Vec3::new(0.15, 2.9, 0.05);
+            mesh_scene::spawn_box_shaded(world, centre, half, row(2.0), |n| n);
+        }
+        let panel = helio_mats::MaterialRow::new([1.0; 4], 0.12, 1.0, [0.0; 3], 0.0);
+        let (centre, half) = (Vec3::new(0.0, 0.0, -1.1), Vec3::new(2.5, 2.5, 0.1));
+        mesh_scene::spawn_box_shaded(world, centre, half, panel, |n| n);
+    };
+    // Three centimetres a frame, over the last 24.
+    let camera = |left: u32| {
+        let at = Vec3::new(0.3 - 0.03 * left.min(24) as f32, 0.2, 0.9);
+        Camera::perspective_look_at(at, at - Vec3::Z, Vec3::Y, 1.0, 1.0, 0.1, 100.0)
+    };
+    let Some(shown) = compared_moving(camera, 2, 0.6, fill) else {
+        return;
+    };
+    let [w, h] = shown.size;
+    // Each column's brightness over the panel's middle rows.
+    let columns = |words: &[u32]| -> Vec<f32> {
+        let px: &[[f32; 4]] = bytemuck::cast_slice(words);
+        let rows = h * 2 / 5..h * 3 / 5;
+        let of = |x: u32| {
+            let sum: f32 = rows
+                .clone()
+                .map(|y| {
+                    let p = px[(y * w + x) as usize];
+                    p[1] / p[3].max(1.0)
+                })
+                .sum();
+            sum / rows.len() as f32
+        };
+        (w / 8..w * 7 / 8).map(of).collect()
+    };
+    let (frame, paths) = (columns(&shown.frame), columns(&shown.reference));
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    let (m, n) = (mean(&frame), mean(&paths));
+    let product = |a: &[f32], am: f32, b: &[f32], bm: f32| -> f32 {
+        a.iter().zip(b).map(|(a, b)| (a - am) * (b - bm)).sum()
+    };
+    let (ff, pp) = (product(&frame, m, &frame, m), product(&paths, n, &paths, n));
+    let alike = product(&frame, m, &paths, n) / (ff * pp).sqrt();
+    let contrast = (ff / pp).sqrt();
+    eprintln!("bars: brightness {m:.3} of {n:.3}, contrast {contrast:.3}, alike {alike:.4}");
+    assert!((m / n - 1.0).abs() < 0.1, "brightness {m} of {n}");
+    assert!((contrast - 1.0).abs() < 0.25, "contrast {contrast}");
+    assert!(alike > 0.95, "the bars are elsewhere: {alike}");
 }

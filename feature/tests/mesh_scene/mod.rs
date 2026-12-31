@@ -136,6 +136,44 @@ pub fn spawn_box_shaded(
     spawn_mesh(world, mesh, material, centre, half.length())
 }
 
+/// A sphere of material `row`, of a mesh fine enough that its silhouette is
+/// round to a pixel.
+pub fn spawn_sphere(
+    world: &mut pulsar_scenedb::World,
+    centre: Vec3,
+    radius: f32,
+    row: helio_mats::MaterialRow,
+) -> pulsar_scenedb::Entity {
+    use std::f32::consts::{PI, TAU};
+    const RINGS: u32 = 64;
+    const SIDES: u32 = 128;
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for ring in 0..=RINGS {
+        let (sin, cos) = (ring as f32 / RINGS as f32 * PI).sin_cos();
+        for side in 0..=SIDES {
+            let (z, x) = (side as f32 / SIDES as f32 * TAU).sin_cos();
+            let n = Vec3::new(sin * x, cos, sin * z);
+            vertices.push(helio_mesh_api::PackedVertex::from_components(
+                (n * radius).to_array(),
+                n.to_array(),
+                [0.0; 2],
+                [-z, 0.0, x],
+                1.0,
+            ));
+            if ring < RINGS && side < SIDES {
+                let at = ring * (SIDES + 1) + side;
+                let below = at + SIDES + 1;
+                indices.extend_from_slice(&[at, at + 1, below, at + 1, below + 1, below]);
+            }
+        }
+    }
+    let material = world.spawn();
+    world.insert(material, MaterialComponent::from(row));
+    let mesh = MeshComponent { vertices, indices };
+    spawn_mesh(world, mesh, material, centre, radius)
+}
+
 /// A horizontal pane of glass about `centre`, `half` metres to each side,
 /// clear to the eye and letting `tint` of the rays' light through.
 pub fn spawn_pane(world: &mut pulsar_scenedb::World, centre: Vec3, half: f32, tint: Vec3) {
