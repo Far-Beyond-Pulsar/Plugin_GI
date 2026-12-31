@@ -1642,7 +1642,11 @@ mod tests {
             GI_RAYS_SNIPPET
                 .source
                 .split_once("struct CachePending {")
-                .map(|(_, rest)| 4 * rest.split_once('}').unwrap().0.matches(",\n").count() as u64),
+                // By line: a Windows checkout ends lines with CRLF.
+                .map(|(_, rest)| {
+                    let fields = rest.split_once('}').unwrap().0.lines();
+                    4 * fields.filter(|line| line.ends_with(',')).count() as u64
+                }),
             Some(cache::CELL_PENDING_BYTES)
         );
     }
