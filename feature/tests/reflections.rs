@@ -1117,14 +1117,15 @@ fn diag_ball_rays() {
             "diag {phase}: {} rays",
             stats.get("rays.gi_reflections").unwrap_or(0)
         );
-    }
         // The same walls after the denoiser, and in the frame itself.
         let by_wall = |name: &str, size: [u32; 2], texels: &[f32]| {
             let mut walls = std::collections::BTreeMap::new();
             for (y, x) in (0..size[1]).flat_map(|y| (0..size[0]).map(move |x| (y, x))) {
                 if let Some((_, wall)) = on_the_ball(x, y, size).filter(|(f, _)| *f >= 0.3) {
                     let t = &texels[((y * size[0] + x) * 4) as usize..][..4];
-                    let tally = walls.entry(wall).or_insert((0u32, 0u32, Vec3::ZERO, 0.0f32));
+                    let tally = walls
+                        .entry(wall)
+                        .or_insert((0u32, 0u32, Vec3::ZERO, 0.0f32));
                     let light = Vec3::new(t[0], t[1], t[2]);
                     tally.0 += 1;
                     tally.1 += u32::from(light.max_element() < 1e-3);
