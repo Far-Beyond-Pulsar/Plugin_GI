@@ -1010,47 +1010,50 @@ fn diag_ball_rays() {
     };
     let signal = settings.reflection_config().unwrap().signal();
     // With the reference path tracer in the graph, as the failing tests have.
-    let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
-        .with_feature(settings)
-        .with_feature(ReferenceSettings {
-            paths_per_frame: 65_536,
-            max_depth: 2,
-            ..Default::default()
-        });
-    let mut renderer =
-        RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
-            .with_graph(helio_mesh_host::presets::with(
-                helio_presets::Preset::Deferred,
-                &helio_feature_api::FeatureSet::new().with(helio_pass_gi::GiFeature),
-            ))
-            .with_external_device()
-            .build(
-                device.clone(),
-                queue.clone(),
-                SIZE,
-                SIZE,
-                config.surface_format,
-            );
-    let target = device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: SIZE,
-                height: SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: config.surface_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        })
-        .create_view(&Default::default());
     let camera = Camera::perspective_look_at(FROM, Vec3::ZERO, Vec3::Y, VIEW, 1.0, 0.1, 100.0);
-    renderer.set_frame_delta_override(Some(FRAME));
-    for phase in ["first projection", "projection made again"] {
+    // 0: the frame; 30 and 31: the reflection layer's coverage and light as
+    // the lighting reads them.
+    for phase in [0u32, 30, 31] {
+        let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
+            .with_feature(settings.clone())
+            .with_feature(ReferenceSettings {
+                paths_per_frame: 65_536,
+                max_depth: 2,
+                ..Default::default()
+            });
+        let mut renderer =
+            RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
+                .with_graph(helio_mesh_host::presets::with(
+                    helio_presets::Preset::Deferred,
+                    &helio_feature_api::FeatureSet::new().with(helio_pass_gi::GiFeature),
+                ))
+                .with_external_device()
+                .build(
+                    device.clone(),
+                    queue.clone(),
+                    SIZE,
+                    SIZE,
+                    config.surface_format,
+                );
+        let target = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: config.surface_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+            .create_view(&Default::default());
+        renderer.set_frame_delta_override(Some(FRAME));
+        renderer.set_debug_mode(phase);
         let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
         let mut lit = 0;
         if let Some(display) = renderer.offered(helio_pass_reference::REFERENCE_HANDLE) {
