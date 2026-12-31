@@ -1009,8 +1009,14 @@ fn diag_ball_rays() {
         ..Default::default()
     };
     let signal = settings.reflection_config().unwrap().signal();
+    // With the reference path tracer in the graph, as the failing tests have.
     let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
-        .with_feature(settings);
+        .with_feature(settings)
+        .with_feature(ReferenceSettings {
+            paths_per_frame: 65_536,
+            max_depth: 2,
+            ..Default::default()
+        });
     let mut renderer =
         RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
             .with_graph(helio_mesh_host::presets::with(
@@ -1047,7 +1053,10 @@ fn diag_ball_rays() {
     for phase in ["first projection", "projection made again"] {
         let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
         let mut lit = 0;
-        while lit < 48 {
+        if let Some(display) = renderer.offered(helio_pass_reference::REFERENCE_HANDLE) {
+            display.keep_tracing(true);
+        }
+        while lit < 64 {
             scene.world.flush_gpu_mirror(&queue);
             rays.prepare(&scene.world).unwrap();
             rays.publish(&mut renderer);
@@ -1058,6 +1067,11 @@ fn diag_ball_rays() {
                 continue;
             }
             lit += 1;
+            if lit == 62 {
+                if let Some(display) = renderer.offered(helio_pass_reference::REFERENCE_HANDLE) {
+                    display.request_snapshot();
+                }
+            }
         }
         let traced = renderer.view_of(signal.input(0)).expect("the signal");
         let texels = read_texture(&device, &queue, traced.texture());
@@ -1103,5 +1117,48 @@ fn diag_ball_rays() {
             "diag {phase}: {} rays",
             stats.get("rays.gi_reflections").unwrap_or(0)
         );
+    }
+        // The same walls after the denoiser, and in the frame itself.
+        let by_wall = |name: &str, size: [u32; 2], texels: &[f32]| {
+            let mut walls = std::collections::BTreeMap::new();
+            for (y, x) in (0..size[1]).flat_map(|y| (0..size[0]).map(move |x| (y, x))) {
+                if let Some((_, wall)) = on_the_ball(x, y, size).filter(|(f, _)| *f >= 0.3) {
+                    let t = &texels[((y * size[0] + x) * 4) as usize..][..4];
+                    let tally = walls.entry(wall).or_insert((0u32, 0u32, Vec3::ZERO, 0.0f32));
+                    let light = Vec3::new(t[0], t[1], t[2]);
+                    tally.0 += 1;
+                    tally.1 += u32::from(light.max_element() < 1e-3);
+                    tally.2 += light;
+                    tally.3 += t[3];
+                }
+            }
+            for (wall, (count, black, light, w)) in walls {
+                eprintln!(
+                    "diag {phase} {name}: wall {wall:?}: {count} pixels, {black} black, light {:?}, w {:.2}",
+                    light / count as f32,
+                    w / count as f32
+                );
+            }
+        };
+        match renderer
+            .offered(helio_pass_denoise::radiance_probe("gi_reflections"))
+            .and_then(|probe| probe.textures())
+        {
+            Some(denoised) => by_wall(
+                "denoised",
+                [denoised[0].width(), denoised[0].height()],
+                &read_texture(&device, &queue, &denoised[0]),
+            ),
+            None => eprintln!("diag {phase}: no denoiser probe"),
+        }
+        if let Some(img) = renderer
+            .offered(helio_pass_reference::REFERENCE_HANDLE)
+            .and_then(|reference| reference.image())
+        {
+            if let Some(snap) = img.snapshot.as_ref() {
+                let words = mesh_scene::read(&device, &queue, snap);
+                by_wall("frame", img.size, bytemuck::cast_slice(&words));
+            }
+        }
     }
 }
