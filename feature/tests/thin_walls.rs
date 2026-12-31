@@ -24,11 +24,13 @@ const NO_ROW: u32 = u32::MAX;
 /// Where `gi_lists` says how many probes update (`GI_LIST_COUNT`).
 const LIST_COUNT: usize = (MAX_UPDATES + PROBES + MAX_UPDATES) as usize;
 
-/// A closed room, its walls `thick` and black, in a world of radiance 1.
+/// A room, its walls `thick` and black, in a world of radiance 1: closed, or
+/// with a doorway, a box cut out of its walls.
 struct Room {
     lo: DVec3,
     hi: DVec3,
     thick: f64,
+    door: Option<(DVec3, DVec3)>,
 }
 
 /// Where a ray from `o` along `d` enters and leaves the box.
@@ -47,16 +49,25 @@ fn meets(rooms: &[Room], o: DVec3, d: DVec3) -> (f32, u32) {
         if enter > leave || leave < 0.0 {
             continue;
         }
-        let (t, inside) = if enter > 0.0 {
-            (enter, false)
-        } else if o.cmpgt(room.lo).all() && o.cmplt(room.hi).all() {
-            (slabs(o, d, room.lo, room.hi).1, false)
-        } else {
-            (1e-3, true)
-        };
+        // Through the room and its doorway to the first of its walls.
+        let hollow = [Some((room.lo, room.hi)), room.door];
+        let hollow = hollow
+            .into_iter()
+            .flatten()
+            .map(|(lo, hi)| slabs(o, d, lo, hi));
+        let hollow: Vec<(f64, f64)> = hollow.filter(|(from, to)| from < to).collect();
+        let start = enter.max(0.0);
+        let mut t = start;
+        while let Some(&(_, to)) = hollow.iter().find(|(from, to)| *from <= t && t < *to) {
+            t = to;
+        }
+        if t >= leave {
+            continue;
+        }
+        let inside = t == 0.0;
         if t < nearest {
             nearest = t;
-            met = (if inside { -t } else { t } as f32, 0);
+            met = (if inside { -1e-3 } else { t } as f32, 0);
         }
     }
     met
@@ -287,6 +298,7 @@ fn a_thin_wall_keeps_the_light_outside() {
         lo: eye + lo,
         hi: eye + lo + DVec3::new(2.12, 1.93, 2.27),
         thick,
+        door: None,
     })
     .collect();
     let probes = integrated(gpu, eye, &rooms);
@@ -319,4 +331,113 @@ fn a_thin_wall_keeps_the_light_outside() {
         assert!((out - 1.0).abs() < 0.08, "the outsides: {out}");
         assert!(held > 0.99, "the outsides, held: {held}");
     }
+}
+
+/// How much of the light that `n` faces at `p` comes through `room`'s doorway:
+/// the share of directions, each by its cosine, that no wall stops.
+fn through_the_door(room: &Room, p: DVec3, n: DVec3) -> f32 {
+    const STEPS: u32 = 48;
+    let (u, v) = n.any_orthonormal_pair();
+    let seen = (0..STEPS * STEPS).filter(|k| {
+        // Even steps of the disc under the hemisphere: each is a cosine's worth.
+        let r = ((f64::from(k / STEPS) + 0.5) / f64::from(STEPS)).sqrt();
+        let (sin, cos) =
+            ((f64::from(k % STEPS) + 0.5) / f64::from(STEPS) * std::f64::consts::TAU).sin_cos();
+        let d = (u * cos + v * sin) * r + n * (1.0 - r * r).sqrt();
+        meets(std::slice::from_ref(room), p + n * 1e-4, d).1 == ONE
+    });
+    seen.count() as f32 / (STEPS * STEPS) as f32
+}
+
+/// A cave under metres of rock is dark: the probes around it stand in the rock,
+/// and those of the bright world above say nothing of it.
+#[test]
+fn a_cave_under_the_ground_is_dark() {
+    let Some(gpu) = gpu() else { return };
+    let eye = DVec3::new(1000.0, 2.0, -500.0);
+    let lo = eye + DVec3::new(-1.63, -0.87, -1.41);
+    let cave = Room {
+        lo,
+        hi: lo + DVec3::new(3.31, 1.77, 2.93),
+        thick: 3.0,
+        door: None,
+    };
+    let probes = integrated(gpu, eye, std::slice::from_ref(&cave));
+    let inside = light(gpu, &probes, &faces(cave.lo - eye, cave.hi - eye, -1.0));
+    let most = inside.iter().map(|[l, held]| l * held).fold(0.0, f32::max);
+    println!("the cave's brightest point: {most:.5}");
+    assert!(most < 1e-3, "light in a closed cave: {most}");
+}
+
+/// Two rooms wall to wall, the first with a doorway to the bright world, the
+/// second closed: the first is lit where its surfaces see the doorway and by as
+/// much as they see of it, and the second, a thin wall from that light, is
+/// dark.
+#[test]
+fn a_doorway_lights_its_room_and_not_the_next() {
+    let Some(gpu) = gpu() else { return };
+    let eye = DVec3::new(1000.0, 2.0, -500.0);
+    let size = DVec3::new(2.72, 2.13, 2.91);
+    const THICK: f64 = 0.12;
+    let lo = eye + DVec3::new(-2.83, -1.09, -1.52);
+    let open = Room {
+        lo,
+        hi: lo + size,
+        thick: THICK,
+        door: Some((
+            lo + DVec3::new(0.71, 0.0, size.z - 0.01),
+            lo + DVec3::new(1.93, 1.94, size.z + THICK + 0.01),
+        )),
+    };
+    // One wall for both.
+    let beside = lo + DVec3::X * (size.x + THICK);
+    let closed = Room {
+        lo: beside,
+        hi: beside + size,
+        thick: THICK,
+        door: None,
+    };
+    let rooms = [open, closed];
+    let probes = integrated(gpu, eye, &rooms);
+    let [open, closed] = &rooms;
+    let given = |at: &[(Vec3, Vec3)]| -> Vec<f32> {
+        let lit = light(gpu, &probes, at);
+        lit.iter().map(|[l, held]| l * held).collect()
+    };
+    let at = faces(open.lo - eye, open.hi - eye, -1.0);
+    let truth: Vec<f32> = at
+        .iter()
+        .map(|(p, n)| through_the_door(open, eye + p.as_dvec3(), n.as_dvec3()))
+        .collect();
+    let got = given(&at);
+    let mean = |rows: &mut dyn Iterator<Item = f32>| {
+        let (sum, count) = rows.fold((0.0, 0u32), |(s, c), v| (s + v, c + 1));
+        sum / count.max(1) as f32
+    };
+    let pairs = || got.iter().copied().zip(truth.iter().copied());
+    let all = [
+        mean(&mut got.iter().copied()),
+        mean(&mut truth.iter().copied()),
+    ];
+    let bright = [
+        mean(&mut pairs().filter(|p| p.1 > 0.1).map(|p| p.0)),
+        mean(&mut pairs().filter(|p| p.1 > 0.1).map(|p| p.1)),
+    ];
+    let blind = mean(&mut pairs().filter(|p| p.1 == 0.0).map(|p| p.0));
+    let next = given(&faces(closed.lo - eye, closed.hi - eye, -1.0));
+    let (next_mean, next_most) = (
+        mean(&mut next.iter().copied()),
+        next.iter().copied().fold(0.0, f32::max),
+    );
+    println!(
+        "the open room {:.4} of {:.4}, where it sees much of the door {:.4} of {:.4}, where it \
+         sees none {blind:.4}; the next room {next_mean:.4}, brightest {next_most:.4}",
+        all[0], all[1], bright[0], bright[1]
+    );
+    // The probes stand half a metre apart, so the edge of the door's light is
+    // softer than it is.
+    assert!((all[0] / all[1] - 1.0).abs() < 0.35, "in all {all:?}");
+    assert!((bright[0] / bright[1] - 1.0).abs() < 0.25, "{bright:?}");
+    assert!(blind < 0.015, "out of the door's sight: {blind}");
+    assert!(next_mean < 0.002, "through the wall: {next_mean}");
 }
