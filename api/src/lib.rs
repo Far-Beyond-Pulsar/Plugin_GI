@@ -64,9 +64,9 @@ pub const MAX_RAYS: u32 = MAX_UPDATES * RAYS;
 /// Words of a probe's record (`gi_common.wgsl`).
 pub const PROBE_WORDS: u32 = 77;
 /// The first word of a probe's glow (its harmonics of what light samples
-/// draw) and of its nearness moments in that record.
+/// draw) and of its nearness in that record.
 pub const GLOW_WORD: u32 = 7;
-pub const MOMENTS_WORD: u32 = 13;
+pub const NEARNESS_WORD: u32 = 13;
 
 /// Graph keys of what the passes publish: the frame's [`GpuFrame`] and the
 /// probes' records (what `gi_sample` reads).
