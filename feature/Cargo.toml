@@ -17,7 +17,7 @@ glam = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]
-pollster = "=0.4.0"
+pollster = { workspace = true }
 # The tests light GI's hits through the lights' sampler (a kind's sampler
 # offered through the frame's light samples, its lights chosen by the frame's
 # light tree), from light rows.
@@ -43,3 +43,6 @@ helio-vg-build = { workspace = true }
 helio-vg-format = { workspace = true }
 helio-vg-stream = { workspace = true }
 pulsar_scenedb = { workspace = true }
+
+[lints]
+workspace = true
