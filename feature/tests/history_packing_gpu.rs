@@ -1,11 +1,18 @@
 //! Light blended into its own half floats update after update (`gi_half2_pack`) stays where the
-//! same blend in full floats does. `pack2x16float` alone, which may cut bits off, is measured
-//! beside it. Runs on a software adapter; `HELIO_TEST_REAL_ADAPTER` uses the machine's GPU.
+//! same blend in full floats does. The packing is one that cuts bits off, as DirectX 12's does,
+//! whatever this driver's does; used alone it is measured beside it. Runs on a software adapter; `HELIO_TEST_REAL_ADAPTER` uses the machine's GPU.
 
 const COUNT: usize = 4096;
 
 const KERNEL: &str = r#"
 @group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
+
+// `pack2x16float` cut toward zero, from whatever the driver rounds to.
+fn pack_truncated(v: vec2<f32>) -> u32 {
+    let bits = pack2x16float(v);
+    let over = abs(unpack2x16float(bits)) > abs(v);
+    return bits - select(0u, 1u, over.x) - select(0u, 0x10000u, over.y);
+}
 
 fn noise(n: u32) -> f32 {
     var x = n * 747796405u + 2891336453u;
@@ -18,16 +25,16 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // A level from 0.05 to 20, every other one negative, as harmonics are.
     let level = 0.05 * pow(400.0, noise(id.x)) * select(1.0, -1.0, (id.x & 1u) == 1u);
     var rounded = gi_half2_pack(vec2<f32>(level));
-    var driver = pack2x16float(vec2<f32>(level));
+    var truncated = pack_truncated(vec2<f32>(level));
     var exact = gi_half2(rounded).x;
     var sums = vec3<f32>(0.0);
     for (var k = 0u; k < 600u; k++) {
         let fresh = level * 2.0 * noise(id.x * 600u + k + 4096u);
         rounded = gi_half2_pack(mix(gi_half2(rounded), vec2<f32>(fresh), 0.03));
-        driver = pack2x16float(mix(gi_half2(driver), vec2<f32>(fresh), 0.03));
+        truncated = pack_truncated(mix(gi_half2(truncated), vec2<f32>(fresh), 0.03));
         exact = mix(exact, fresh, 0.03);
         if k >= 200u {
-            sums += vec3<f32>(gi_half2(rounded).x, gi_half2(driver).x, exact) / level;
+            sums += vec3<f32>(gi_half2(rounded).x, gi_half2(truncated).x, exact) / level;
         }
     }
     out[id.x] = vec4<f32>(sums / 400.0, 0.0);
@@ -64,10 +71,14 @@ fn a_blended_history_is_not_drawn_toward_zero() {
         return;
     };
     let common = include_str!("../../api/src/shaders/gi_common.wgsl");
+    // The driver's packing inside `gi_half2_pack`, made to cut as DirectX 12's does.
+    let call = " pack2x16float(v)";
+    let pack = function(common, "gi_half2_pack");
+    assert!(pack.contains(call), "gi_half2_pack no longer calls{call}");
     let source = format!(
         "{}{}{KERNEL}",
         function(common, "gi_half2"),
-        function(common, "gi_half2_pack")
+        pack.replace(call, " pack_truncated(v)")
     );
     #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -116,13 +127,14 @@ fn a_blended_history_is_not_drawn_toward_zero() {
     let mapped = read.slice(..).get_mapped_range().expect("mapped");
     let rows: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
     let mean = |which: usize| rows.iter().map(|r| f64::from(r[which])).sum::<f64>() / COUNT as f64;
-    let (rounded, driver, exact) = (mean(0), mean(1), mean(2));
+    let (rounded, truncated, exact) = (mean(0), mean(1), mean(2));
     let off = |x: f64| (x / exact - 1.0) * 100.0;
     eprintln!(
-        "against full floats: rounded to nearest {:+.3}%, the driver's packing {:+.3}%",
+        "against full floats: rounded to nearest {:+.3}%, truncated {:+.3}%",
         off(rounded),
-        off(driver)
+        off(truncated)
     );
+    assert!(off(truncated) < -1.0, "the packing under test did not cut");
     assert!(
         off(rounded).abs() < 0.2,
         "the history is {}% off",
