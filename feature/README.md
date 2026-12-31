@@ -32,9 +32,9 @@ changes as the world is dug and built.
     leave out. Who else brings that light differs by reader ("Who takes the
     glow" below);
   - its state (active, updates taken, how long no surface has read it);
-  - its visibility as an 8x8 octahedral map of moments (mean, mean^2; half
-    floats), as DDGI's, but of how near its rays' hits are (the spacing over
-    their distance) rather than how far: see "Which probes light a point".
+  - its visibility as an 8x8 octahedral map (a float a texel), as DDGI's, but
+    of how near its rays' hits are (the mean of the spacing over their
+    distance) rather than how far: see "Which probes light a point".
 
   A probe whose rays mostly meet insides (a quarter or more: the tracer's
   `SceneHit` says the ray met a surface from its inside) is inside the
@@ -53,7 +53,7 @@ changes as the world is dug and built.
   share: "Costs"). Those awake update. Each
   update traces 64 rays along a spherical Fibonacci set turned by a random
   rotation each frame. Results blend into the probe with hysteresis (1/n
-  for its first updates, then 3% for irradiance and 5% for moments).
+  for its first updates, then 3% for irradiance and 5% for nearness).
 - **Sleep.** Most of a clipmap hangs in the open air or lies in the ground,
   where no surface reads it. A probe that 8 updates in a row find inside a
   solid, or with nothing within 1.94 spacings (the farthest a surface reads a
@@ -135,11 +135,12 @@ phase, and holds the whole update:
      probe's glow; any other is part of the ray's light. A side the cache has no light for is
      lit on the spot: a light query of its own for its direct light, and for
      its indirect light, by why the read found nothing (the contract's
-     `miss`): the cell's own where its rays have not explored the way to the
-     hit yet; the probes' irradiance (DDGI's recursion) where the cell is
-     new or not claimed yet; none where every cell that could answer holds
-     its light past an occluder (the probes see a thin wall's, a sheet's, a
-     contact's point from both sides, so they cannot stand in there). A two-sided surface's far side:
+     `miss`): the probes' irradiance (DDGI's recursion) where the cell is
+     new or not claimed yet, or its rays have not explored the way to the hit
+     yet (its own light may be the far side's of a wall between them); none
+     where every cell that could answer holds its light past an occluder (the
+     probes see a thin wall's, a sheet's, a contact's point from both sides, so
+     they cannot stand in there). A two-sided surface's far side:
      the far side's cell's light where the cache has it, direct and
      indirect, through the frame BSDF's thin lobe (transmission times
      irradiance / pi); where it has none (a far side's cell exists only
@@ -221,7 +222,7 @@ phase, and holds the whole update:
    (its glow's with it) plus 2: a ray meeting a surface centimetres from a point light (its
    fitting) would otherwise dominate its probe for many updates
    (fireflies). Projected on L1 harmonics and blended into the probe; its
-   hits' nearness into the moments.
+   hits' nearness into its map.
 9. **`RadianceCacheFold`** (below): the cache rays' light into their cells.
 
 The probes take this frame's rays in this frame: every tracer runs where
@@ -280,8 +281,8 @@ the point. The 8 probes around the point are weighted by:
 
 - trilinear position;
 - facing, and none for a probe behind the plane of the point's face;
-- a Chebyshev test of the point's nearness against each probe's moments
-  toward it (`gi_probe_sees`).
+- visibility: none for a probe whose rays met something nearer than the point
+  that way, by a tenth or more (`gi_probe_sees`).
 
 Near its grid's edge, the level blends into the next one. Its debug views
 show each pixel's nearest probe (36) and the radiance cache's cell a
@@ -292,30 +293,38 @@ darker); deferred lighting shows both as it shows `gi_irradiance`.
 ### Which probes light a point
 
 The finest probes stand 0.5 m apart and walls are thinner than that, so some
-of the 8 around a point near a wall stand on its other side. Two rules keep
+of the 8 around a point near a wall stand on its other side. Three rules keep
 their light there:
 
 - **A probe behind the point's own face gives it nothing.** The surface is
   between them, however thin it is. The visibility test alone let such a probe
-  through where the wall lies within the spread of its moments, and the facing
+  through where the wall is thinner than its map tells apart, and the facing
   weight kept a fifth of it: daylight over a ceiling lit the ceiling from below.
   A probe counts in full from a fifth of a spacing before the face on. A point
   of the air has no face and takes probes from all sides.
-- **Moments of nearness.** What a probe remembers of a direction is the mean of
-  spacing / distance over the rays mostly within 10 degrees of it, and the mean
-  of its square. Over those rays the distance to a flat wall met at a slant
-  runs to infinity, so its mean lies behind the wall and its spread is as large
-  as the room behind it, and the test passes what the wall hides. The nearness
+- **Nearness, not distance.** What a probe remembers of a direction is the mean
+  of spacing / distance over the rays mostly within 10 degrees of it. Over those
+  rays the distance to a flat wall met at a slant runs to infinity, so its mean
+  lies behind the wall, and a test of it passes what the wall hides. The nearness
   changes linearly across a flat wall: its mean is the wall's own along the
-  middle ray and its spread stays small. A miss is 0, so nothing needs a cap.
+  middle ray. A miss is 0, so nothing needs a cap.
   The rays are weighed by their cosine to the texel's direction to the power 50
   (DDGI's own choice), and a texel an update brings few rays near moves less.
+- **No share for a hidden point.** DDGI weighs a probe by the chance that it sees
+  the point (Chebyshev's bound), which is over zero behind every wall. The probes
+  light the cache's cells and the cells light the probes, so that share of a lit
+  probe adds up on the dark side, frame after frame. A probe that does not see
+  the point gives it nothing (`tests/vg_ray_proxies.rs`). It counts as hidden
+  where its map is a tenth nearer than the point (`GI_HIDDEN_NEARER`): a texel
+  is some 25 degrees wide, and beside an open room's corner its mean is a little
+  nearer than the wall it looks at.
 
 Measured by `tests/thin_walls.rs` on closed rooms in a world of radiance 1 (a
 face of theirs would take 1 if the wall were not there), the mean light on their
 insides, before and after: 5 cm walls 0.037 and 0.032 to 0.008 and 0.005; 12 cm 0.014 to
-0.0008; 25 cm 0.0003 to none. What is left is within 10 cm of the edges of
-rooms with 5 cm walls. The outsides keep their light.
+0.0008; 25 cm 0.0003 to none. Without a share for hidden points, 5 cm walls
+fell from 0.0079 and 0.0051 to 0.0010 and 0.0007, 12 cm to none. What is left is
+within 10 cm of the edges of rooms with 5 cm walls. The outsides keep their light.
 
 ## The air
 
@@ -387,8 +396,10 @@ and marked by the readers whose hits make the working set. GI publishes it
   how far from its point along its surface its rays found nothing in the
   way, in 8 directions (from the rays that went low, below 45 degrees over
   the surface: a wall standing there bounds a way, at the line where the
-  plane of the face met crosses the cell's surface; a ceiling far above
-  does not; a way no ray explored yet holds a 32nd of the cell; a way an
+  plane of the face met crosses the cell's surface, a face met from its
+  inside too, so a cell seated within a wall lights neither side of it; a
+  ceiling far above does not; a way no ray explored yet holds a 32nd of the
+  cell; a way an
   update's ray finds clear grows by 2^(1/2), one no ray explored keeps its
   bound; a hit on the cell's own clutter bounds nothing: relief within its
   layer of its plane, farther than a layer along it, says nothing of the
@@ -815,7 +826,9 @@ reflections are traced.
 The budgets below are a 60 Hz frame's (`helio_gi_api::BUDGET_RATE`). A
 faster frame has its share of them (`frame_pace`): the light settles in the
 same time, for the same rays a second, whatever the rate, so at 165 Hz a
-frame has 36% of the probes in turn and of the cache's cells. A slower
+frame has 36% of the probes in turn and of the cache's cells. The settled
+cells' refresh while bounced light moves takes about as long at every rate too
+(every third frame at 60 Hz is every ninth at 165). A slower
 frame has one frame's, no more. The probes that came into the clipmap wait
 for no share.
 
