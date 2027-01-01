@@ -67,6 +67,7 @@ pub fn new_scene_db_with_gpu_mirror_and(
     let gpu_store = Arc::new(gpu_store);
     let mirror = pulsar_scenedb::gpu::GpuMirrorHandle::new(gpu_store, queue.clone());
     scene_db.world.attach_gpu_mirror(mirror);
+    #[cfg(feature = "scenedb-inspector")]
     scenedb_inspector_agent::install_world(&mut scene_db.world);
     scene_db
 }
