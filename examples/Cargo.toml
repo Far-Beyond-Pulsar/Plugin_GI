@@ -36,8 +36,6 @@ helio-mats = { workspace = true, features = ["host-rows"] }
 env_logger = { workspace = true }
 glam = { workspace = true }
 helio = { workspace = true }
-helio-bake = { workspace = true }
-helio-bake-host = { workspace = true }
 helio-core = { workspace = true }
 helio-capture = { workspace = true }
 helio-feature-api = { workspace = true }
