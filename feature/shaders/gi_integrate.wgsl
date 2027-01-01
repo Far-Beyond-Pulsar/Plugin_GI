@@ -67,7 +67,7 @@ fn harmonics_take(at: u32, sums: mat4x3<f32>, alpha: f32) {
     // Words: (r0 g0) (b0 r1) (g1 b1) (r2 g2) (b2 r3) (g3 b3).
     let fresh = array<vec2<f32>, 6>(s0.rg, vec2<f32>(s0.b, s1.r), s1.gb, s2.rg, vec2<f32>(s2.b, s3.r), s3.gb);
     for (var w = 0u; w < 6u; w++) {
-        gi_probes[at + w] = pack2x16float(mix(gi_half2(gi_probes[at + w]), fresh[w], alpha));
+        gi_probes[at + w] = gi_half2_pack(mix(gi_half2(gi_probes[at + w]), fresh[w], alpha));
     }
 }
 

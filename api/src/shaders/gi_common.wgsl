@@ -135,3 +135,17 @@ fn gi_sh_basis(d: vec3<f32>) -> vec4<f32> {
 fn gi_half2(w: u32) -> vec2<f32> {
     return unpack2x16float(w);
 }
+
+// `v` as two half floats, each the nearest (ties to even), for what is blended
+// with its own stored value update after update. `pack2x16float` may cut the
+// last bits off instead, and does on DirectX 12: the blend then settles about
+// 1.5% nearer zero than it should.
+fn gi_half2_pack(v: vec2<f32>) -> u32 {
+    let bits = pack2x16float(v);
+    // The half floats the driver gave and the next ones further from zero.
+    let under = abs(v) - abs(unpack2x16float(bits));
+    let over = abs(unpack2x16float(bits + 0x00010001u)) - abs(v);
+    let odd = (vec2<u32>(bits, bits >> 16u) & vec2<u32>(1u)) == vec2<u32>(1u);
+    let next = (under > over) | ((under == over) & odd);
+    return bits + select(0u, 1u, next.x) + select(0u, 0x10000u, next.y);
+}
