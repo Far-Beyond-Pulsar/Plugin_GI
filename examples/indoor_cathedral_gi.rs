@@ -32,7 +32,7 @@ use helio::{
     Camera, HelioAction, HelioCommandBridge, HelioGraphicsConfig, HelioGraphicsContext, Renderer,
     RendererBuilder, RendererConfig,
 };
-use helio_bake::BakeConfig;
+use helio_light_host::LightBakeConfig;
 use helio_pass_perf_overlay::PerfOverlayMode;
 use pulsar_scenedb::{Entity, SceneDb};
 
@@ -576,11 +576,12 @@ impl ApplicationHandler for App {
         // install it: the graph rebuilds with the bake's nodes. The renderer
         // never walks the scene: the bake reads SceneDB's projection
         // (Helio#256).
-        helio_bake_host::bake(
+        helio_light_host::bake_lighting(
             &mut renderer,
-            helio_bake_host::bake_scene_from_world(&scene_db.world),
-            BakeConfig::fast("indoor_cathedral")
-                .with_store(helio_bake_host::disk_store("bake_cache")),
+            &helio_mesh_host::bake_scene_from_world(&scene_db.world),
+            &LightBakeConfig::fast("indoor_cathedral").with_store(std::sync::Arc::new(
+                helio_light_host::DirStore::new("bake_cache"),
+            )),
         )
         .expect("bake the cathedral");
 
