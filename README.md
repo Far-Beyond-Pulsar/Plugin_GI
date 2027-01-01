@@ -1,6 +1,23 @@
-# Plugin_GI
+# Global Illumination
 
-Indirect light: diffuse light from rays at the pixels (the default) or from a world-space probe clipmap, traced reflections, and the radiance cache every ray's hit is lit from; all traced through the frame's ray streams.
+Light that bounces: a lit floor brightens the wall next to it, and shiny surfaces reflect their surroundings.
+
+## Getting started
+
+It works as soon as a level has lights. Its settings are the `gi` group of the project settings.
+
+## What you need
+
+Pulsar. The plugin comes with the engine and is on by default, so there is nothing to install. A project can turn it off in its `Pulsar.toml`:
+
+```toml
+[plugins]
+"pulsar.gi" = false
+```
+
+- A graphics card and driver with hardware ray tracing (ray queries). Without it this plugin adds nothing.
+
+## For developers
 
 `feature/README.md` describes how each part works and what it costs.
 
@@ -9,7 +26,7 @@ Indirect light: diffuse light from rays at the pixels (the default) or from a wo
 [Helio](https://github.com/Far-Beyond-Pulsar/Helio). Pulsar-Native vendors this repository as a git submodule
 at `plugins/vendor/gi`.
 
-## What it owns
+### What it owns
 
 The plugin brings everything about its kind: its data and methods, the contracts other plugins read, how it is
 drawn, its settings and its editor UI. The engine and Helio do not know it by name.
@@ -33,7 +50,7 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 - **Its examples and GPU tests** draw whole scenes, so they also use the plugins for lights, meshes, materials, bake and sky.
   The plugin itself does not need them.
 
-## Building and testing
+### Building and testing
 
 Like [Plugin_Physics](https://github.com/Far-Beyond-Pulsar/Plugin_Physics), this plugin's crates are members
 of Pulsar-Native's workspace: their dependencies are `workspace = true`, and
@@ -57,7 +74,7 @@ dependency-first: merge here, re-pin `plugins/vendor/gi` in Pulsar-Native to
 this repository's `main`, then merge the Pulsar-Native PR (Pulsar-Native's
 `docs/public/docs/engine-dev/foundations/crates.md`, "Submodule pins").
 
-## Architecture
+### Architecture
 
 - [Every object kind is a plugin](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/docs/architecture/plugin-migration.md): the
   rule, what Helio is, the plugin table and the "As built" notes of each
@@ -73,6 +90,6 @@ History before 2026-11-02 (when the plugin moved into Pulsar-Native) is in
 Helio's repository; this repository's history starts with that move
 (`git subtree split` of `plugins/vendor/gi`).
 
-## License
+### License
 
 MPL-2.0, as the rest of Pulsar (`LICENSE`).
