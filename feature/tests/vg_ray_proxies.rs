@@ -944,7 +944,7 @@ fn bumpy_sphere_vgeo(subdiv: u32, content: u128) -> (Arc<dyn VgeoSource>, usize)
 /// pool), and the time to rebuild the TLAS of thousands of VG instances
 /// after one moves (CPU projection plus the GPU build, waited on).
 #[test]
-#[ignore]
+#[ignore = "a measurement to read, not a check; needs a GPU"]
 fn measure_proxy_memory_and_tlas_rebuild() {
     const SCAN: u128 = 0x5647_5241_5950_524f_5859_5343_414e_0001;
     const ROWS: i32 = 64;
