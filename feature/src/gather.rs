@@ -234,6 +234,17 @@ fn module(device: &wgpu::Device) -> wgpu::ShaderModule {
     )
 }
 
+/// The same shader without fast math, for the kernels it makes wrong on Metal:
+/// with it, `gather_shadow` lit a lamp's surroundings up to 1.8 times too much.
+fn exact_module(device: &wgpu::Device) -> wgpu::ShaderModule {
+    helio_core::shader::module_exact_with(
+        device,
+        "GI gather shadow",
+        helio_core::include_wgsl!("../shaders/gi_gather.wgsl"),
+        &SNIPPETS,
+    )
+}
+
 fn texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
     crate::texture(binding)
 }
@@ -1435,7 +1446,7 @@ impl GiGatherShadowPass {
     ) -> Self {
         let entries = Self::layout_entries();
         let layout = layout(device, "GI gather shadow", &entries);
-        let module = module(device);
+        let module = exact_module(device);
         let pipeline_layout = crate::pipeline_layout(device, "GI gather shadow", &layout);
         let mut constants =
             stats.slot_constants(&[("GATHER_SHADOW_STAT", &format!("rays.{}", shadows.name))]);
