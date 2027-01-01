@@ -220,7 +220,7 @@ fn life_test(t: array<f32, 3>, middle: f32) -> vec4<f32> {
 
 // The direct and the indirect part's middle means as shares.
 fn life_middle(direct: vec4<f32>, indirect: vec4<f32>) -> u32 {
-    return pack2x16float(vec2<f32>(
+    return gi_half2_pack(vec2<f32>(
         select(1.0, direct.w / direct.y, direct.y > 0.0),
         select(1.0, indirect.w / indirect.y, indirect.y > 0.0),
     ));
