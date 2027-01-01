@@ -299,7 +299,11 @@ impl Feature for GiFeature {
                         return Ok(());
                     }
                     crate::reflections::build(build, config)?;
-                    traced_specular::of(build.env).set(config.max_roughness);
+                    let traced = traced_specular::of(build.env);
+                    traced.set(config.max_roughness);
+                    if helio_frame_api::rays::stream::geometry_unseen(build.env) {
+                        traced.set_under();
+                    }
                     Ok(())
                 },
             )
