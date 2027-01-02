@@ -26,7 +26,6 @@ const GUARD: Duration = Duration::from_secs(240);
 /// A furnace (a closed box of albedo 1/2 glowing with radiance 1): with the
 /// frame's dielectric specular (`F0 = 0.04`), equilibrium radiance is slightly
 /// above `1 / (1 - 1/2) = 2` (checked directly against `helio-pass-reference`).
-#[allow(dead_code)]
 const RADIANCE: f32 = 2.0;
 
 /// The mean of the radiance (rgb) of the texels of an `Rgba16Float` image
