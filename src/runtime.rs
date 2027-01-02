@@ -10,15 +10,21 @@ use pulsar_settings::project::rendering::SettingsGroupRegistration;
 /// streams by every kind's tracer) and the resolve that publishes the
 /// frame's indirect diffuse.
 fn render_features() -> helio_feature_api::FeatureSet {
-    helio_feature_api::FeatureSet::new().with(helio_pass_gi::GiFeature)
+    helio_feature_api::FeatureSet::new()
+        .with(helio_pass_gi::GiFeature)
+        .with(helio_pass_denoise::DenoiseFeature)
 }
 
-/// The feature's settings from the project's GI settings.
+/// The GI's and the denoiser's settings from the project's.
 fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfig {
     use engine_backend::subsystems::render::helio_renderer::project_settings;
-    config.with_feature(helio_pass_gi::GiSettings::from_settings(
-        &project_settings::resolved(&helio_pass_gi::GI),
-    ))
+    config
+        .with_feature(helio_pass_gi::GiSettings::from_settings(
+            &project_settings::resolved(&helio_pass_gi::GI),
+        ))
+        .with_feature(helio_pass_denoise::DenoiseSettings::from_settings(
+            &project_settings::resolved(&helio::helio_settings::DENOISE),
+        ))
 }
 
 /// Everything the plugin registers for a game (and the editor).
