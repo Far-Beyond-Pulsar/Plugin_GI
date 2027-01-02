@@ -15,7 +15,7 @@ Pulsar. The plugin comes with the engine and is on by default, so there is nothi
 "pulsar.gi" = false
 ```
 
-- A graphics card and driver with hardware ray tracing (ray queries). Without it this plugin adds nothing.
+- For light that bounces off meshes, a graphics card and driver with hardware ray tracing (ray queries). Voxel terrain is traced without it.
 
 ## For developers
 
