@@ -24,13 +24,12 @@ fn gi_sky_radiance(from_camera: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
 // where the cache has light for the hit. Elsewhere the hit is lit on the
 // spot (its direct light a light sample of the reader's own), and `indirect`
 // is, by why the cache had none (`miss`, RADIANCE_CACHE_MISS_*):
-// - the cell's own where its rays have not explored the way to the hit yet
-//   (it holds a value; whether something along its surface stands between
-//   its point and the hit is known within a few of its updates);
 // - the probes' irradiance at the hit where the cell is new or not claimed
-//   yet (the probes take in what their rays meet, never the lights' own
-//   light: DDGI's recursion), `waiting` where it is held without a value (a
-//   scene starting, the eye somewhere new);
+//   yet, or its rays have not explored the way to the hit (its own light may
+//   be the far side's of a wall between them; the way is known within a few of
+//   its updates). The probes take in what their rays meet, never the lights'
+//   own light (DDGI's recursion). `waiting` where the cell is held without a
+//   value (a scene starting, the eye somewhere new);
 //   as far as they hold the hit: one hidden from all but a tenth of the probes
 //   about it (GI_LEVEL_MIN_VISIBLE) takes that much less, not the few
 //   survivors' light in full;
@@ -84,7 +83,6 @@ fn gi_hit_cell(at: vec3<f32>, side: vec3<f32>, n: vec3<f32>, space: u32, footpri
     let finer = radiance_cache_present() && c.level < radiance_cache_read_level(p, footprint, leaf);
     let fine = c.found && radiance_cache_footprint_level(footprint) < i32(c.level);
     if c.found { return GiHitCell(c.direct / PI, c.indirect / PI, true, false, RADIANCE_CACHE_MISS_NONE, finer, fine, false, c.history.x, false); }
-    if c.miss == RADIANCE_CACHE_MISS_UNEXPLORED { return GiHitCell(vec3<f32>(0.0), c.indirect / PI, false, false, c.miss, finer, false, false, 0u, false); }
     if radiance_cache_miss_stays(c.miss) { return GiHitCell(vec3<f32>(0.0), vec3<f32>(0.0), false, false, c.miss, finer, false, false, 0u, false); }
     // Waiting: the cell the read went to is in the cache (this mark's claim,
     // or an earlier one) and has no value yet. A key the hash turned away

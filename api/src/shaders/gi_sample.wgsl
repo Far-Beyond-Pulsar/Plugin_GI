@@ -1,6 +1,6 @@
 // Irradiance from the probes at a point (README.md, "Deferred lighting"):
 // the finest level whose grid holds it, the 8 probes around it weighted by
-// position, by facing and by visibility (their nearness moments), blended
+// position, by facing and by visibility (their nearness), blended
 // into the next level near its grid's edge. Needs `gi_common`, and
 // `frame_gi` and `gi_probes` bound.
 //
@@ -63,36 +63,41 @@ fn gi_probe_irradiance(index: u32, n: vec3<f32>) -> vec3<f32> {
     return gi_light_irradiance(gi_probe_light(index, true), n);
 }
 
-// Probe `index`'s nearness moments toward unit direction `d` (bilinear over
-// its octahedral texels).
-fn gi_probe_moments(index: u32, d: vec3<f32>) -> vec2<f32> {
-    let side = f32(GI_MOMENTS_SIDE);
+// Probe `index`'s nearness toward unit direction `d` (bilinear over its
+// octahedral texels).
+fn gi_probe_nearness(index: u32, d: vec3<f32>) -> f32 {
+    let side = f32(GI_NEARNESS_SIDE);
     let uv = gi_oct_encode(d) * side - 0.5;
-    let i0 = clamp(vec2<i32>(floor(uv)), vec2<i32>(0), vec2<i32>(i32(GI_MOMENTS_SIDE) - 1));
-    let i1 = min(i0 + 1, vec2<i32>(i32(GI_MOMENTS_SIDE) - 1));
+    let i0 = clamp(vec2<i32>(floor(uv)), vec2<i32>(0), vec2<i32>(i32(GI_NEARNESS_SIDE) - 1));
+    let i1 = min(i0 + 1, vec2<i32>(i32(GI_NEARNESS_SIDE) - 1));
     let w = clamp(uv - vec2<f32>(i0), vec2<f32>(0.0), vec2<f32>(1.0));
-    let at = index * GI_PROBE_WORDS + GI_MOMENTS_WORD;
-    let m00 = gi_half2(gi_probes[at + u32(i0.y) * GI_MOMENTS_SIDE + u32(i0.x)]);
-    let m10 = gi_half2(gi_probes[at + u32(i0.y) * GI_MOMENTS_SIDE + u32(i1.x)]);
-    let m01 = gi_half2(gi_probes[at + u32(i1.y) * GI_MOMENTS_SIDE + u32(i0.x)]);
-    let m11 = gi_half2(gi_probes[at + u32(i1.y) * GI_MOMENTS_SIDE + u32(i1.x)]);
-    return mix(mix(m00, m10, w.x), mix(m01, m11, w.x), w.y);
+    let at = index * GI_PROBE_WORDS + GI_NEARNESS_WORD;
+    let n00 = bitcast<f32>(gi_probes[at + u32(i0.y) * GI_NEARNESS_SIDE + u32(i0.x)]);
+    let n10 = bitcast<f32>(gi_probes[at + u32(i0.y) * GI_NEARNESS_SIDE + u32(i1.x)]);
+    let n01 = bitcast<f32>(gi_probes[at + u32(i1.y) * GI_NEARNESS_SIDE + u32(i0.x)]);
+    let n11 = bitcast<f32>(gi_probes[at + u32(i1.y) * GI_NEARNESS_SIDE + u32(i1.x)]);
+    return mix(mix(n00, n10, w.x), mix(n01, n11, w.x), w.y);
 }
 
-// How likely probe `index` sees a point `distance` from it along unit `dir`
-// (Chebyshev's bound, cubed), on a grid `spacing` wide: 1 where nothing its
-// rays met that way is nearer than the point. Nearness, not distance: over the
-// directions a texel takes in, the nearness of a flat wall changes linearly,
-// so a wall met at a slant is as sharp as one met head on, where the mean and
-// the spread of its distances both grow without bound and let the points
+// How much nearer than a point what a probe's rays met must be to hide it: a
+// tenth. A texel takes in some 25 degrees, so beside an open room's corner its
+// mean is a little nearer than the wall along its middle, and the point on
+// that wall would lose a probe that sees it.
+const GI_HIDDEN_NEARER: f32 = 1.1;
+
+// Whether probe `index` sees a point `distance` from it along unit `dir`, on a
+// grid `spacing` wide: nothing its rays met that way is nearer, in the mean,
+// than the point (by GI_HIDDEN_NEARER). No share of a probe for a point behind
+// that: the probes' light feeds the cache's cells, which feed the probes, so
+// any share of a lit probe across a wall fills the dark side of it a little
+// more every frame (a bound on the chance that a point is seen, Chebyshev's,
+// is over zero behind every wall its rays met at a slant). Nearness, not
+// distance: over the directions a texel takes in, the nearness of a flat wall
+// changes linearly, so a wall met at a slant is as sharp as one met head on,
+// where the mean of its distances grows without bound and lets the points
 // behind it through.
-fn gi_probe_sees(index: u32, dir: vec3<f32>, distance: f32, spacing: f32) -> f32 {
-    let m = gi_probe_moments(index, dir);
-    let behind = m.x - spacing / distance;
-    if behind <= 0.0 { return 1.0; }
-    let variance = max(m.y - m.x * m.x, 0.0);
-    let likely = variance / (variance + behind * behind);
-    return likely * likely * likely;
+fn gi_probe_sees(index: u32, dir: vec3<f32>, distance: f32, spacing: f32) -> bool {
+    return gi_probe_nearness(index, dir) <= GI_HIDDEN_NEARER * spacing / distance;
 }
 
 // The share of a point's probe weight (position and facing alone, before
@@ -133,7 +138,7 @@ fn gi_level_irradiance(level: u32, p: vec3<f32>, n: vec3<f32>) -> GiLevelSample 
 }
 
 // `gi_level_irradiance`, with the probes' visibility of the point (their
-// nearness moments) counted or not: without it every active probe around the
+// nearness) counted or not: without it every active probe around the
 // point holds it by its position and facing alone.
 fn gi_level_irradiance_with(level: u32, p: vec3<f32>, n: vec3<f32>, visibility: bool) -> GiLevelSample {
     return gi_level_irradiance_turned(level, p, n, n, n, visibility, true);
@@ -175,8 +180,7 @@ fn gi_level_irradiance_turned(level: u32, p: vec3<f32>, n: vec3<f32>, f: vec3<f3
         let facing = (dot(-dir, f) + 1.0) * 0.5;
         w *= select(saturate(ahead) * (facing * facing + 0.2), 0.45, dot(f, f) < 0.5);
         placed += w;
-        if visibility { w *= gi_probe_sees(index, dir, distance, spacing); }
-        w = max(w, 0.0);
+        if visibility && !gi_probe_sees(index, dir, distance, spacing) { continue; }
         let light = gi_probe_light(index, glow);
         sum += max(about * light, vec3<f32>(0.0)) * w;
         turned += gi_light_irradiance(light, d) * w;
@@ -309,12 +313,13 @@ fn gi_point_light_filled(p: vec3<f32>) -> GiPointLight {
             let w = tri.x * tri.y * tri.z;
             let to_point = (f - vec3<f32>(o)) * spacing;
             let distance = max(length(to_point), 1e-4);
-            let sees = gi_probe_sees(index, to_point / distance, distance, spacing);
             let light = gi_probe_light(index, true);
             level_open += light * w;
-            level_seen += light * (w * sees);
             placed += w;
-            visible += w * sees;
+            if gi_probe_sees(index, to_point / distance, distance, spacing) {
+                level_seen += light * w;
+                visible += w;
+            }
         }
         if placed <= 1e-5 { continue; }
         let share = (1.0 - open_held) * clamp(edge / 2.0, 0.0, 1.0);

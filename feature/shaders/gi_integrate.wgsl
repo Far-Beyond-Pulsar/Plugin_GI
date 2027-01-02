@@ -10,7 +10,7 @@
 // inside. What its hit gives off, where light samples draw it, is the probe's
 // glow (`gi_probe_emission`, as `gi_shadow` left it), kept apart from the rest
 // (`gi_sample`). Every ray is projected, on L1 harmonics over the whole sphere, and
-// blended into the probe; how near its hits are into the probe's moments (a
+// blended into the probe; how near its hits are into the probe's nearness (a
 // lane a texel). The one hold is readiness: a probe never updated more than 1/32
 // of whose hits met cells still new (a scene loading, the eye somewhere
 // new) holds once: the schedule updates it again once the cache has lit
@@ -33,12 +33,12 @@
 @group(0) @binding(6) var<storage, read> probe_emission: array<vec2<u32>>;
 
 const PI: f32 = 3.14159265;
-// How closely a ray must follow a texel's direction for the texel's moments
+// How closely a ray must follow a texel's direction for the texel's nearness
 // (the cosine's power): half its weight within 10 degrees of a texel some 25
 // across (DDGI's own depth sharpness).
-const GI_MOMENTS_LOBE: f32 = 50.0;
-// The nearest a hit is told apart (in spacings over its distance): its square
-// still fits a half float.
+const GI_NEARNESS_LOBE: f32 = 50.0;
+// The nearest a hit is told apart (in spacings over its distance): one ray
+// beside a surface is not the whole of its texel's mean.
 const GI_NEAREST: f32 = 100.0;
 const LUMINANCE: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
@@ -155,26 +155,26 @@ fn gi_integrate(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     w_dir[li] = dir;
     w_near[li] = select(min(spacing / abs(pending.t), GI_NEAREST), 0.0, pending.t == 0.0);
     workgroupBarrier();
-    // Moments: a lane a texel, how near its rays' hits are. A ray counts by
+    // Nearness: a lane a texel, how near its rays' hits are. A ray counts by
     // how close it passes to the texel's direction, and the texel moves by the
     // rays it had of those it is due.
     {
-        let texel = vec2<f32>(f32(li % GI_MOMENTS_SIDE), f32(li / GI_MOMENTS_SIDE));
-        let d = gi_oct_decode((texel + 0.5) / f32(GI_MOMENTS_SIDE));
-        var sum = vec2<f32>(0.0);
+        let texel = vec2<f32>(f32(li % GI_NEARNESS_SIDE), f32(li / GI_NEARNESS_SIDE));
+        let d = gi_oct_decode((texel + 0.5) / f32(GI_NEARNESS_SIDE));
+        var sum = 0.0;
         var weights = 0.0;
         for (var k = 0u; k < GI_RAYS; k++) {
-            let w = pow(max(dot(d, w_dir[k]), 0.0), GI_MOMENTS_LOBE);
-            sum += vec2<f32>(w_near[k], w_near[k] * w_near[k]) * w;
+            let w = pow(max(dot(d, w_dir[k]), 0.0), GI_NEARNESS_LOBE);
+            sum += w_near[k] * w;
             weights += w;
         }
         if weights > 1e-6 {
             let fresh = sum / weights;
-            let old = gi_half2(gi_probes[at + GI_MOMENTS_WORD + li]);
-            let due = f32(GI_RAYS) / (2.0 * (GI_MOMENTS_LOBE + 1.0));
+            let old = bitcast<f32>(gi_probes[at + GI_NEARNESS_WORD + li]);
+            let due = f32(GI_RAYS) / (2.0 * (GI_NEARNESS_LOBE + 1.0));
             let step = max(1.0 / f32(updates + 1u), 1.0 - pow(0.95, turns));
             let alpha = select(min(step * weights / due, 1.0), 1.0, updates == 0u);
-            gi_probes[at + GI_MOMENTS_WORD + li] = gi_half2_pack(mix(old, fresh, alpha));
+            gi_probes[at + GI_NEARNESS_WORD + li] = bitcast<u32>(mix(old, fresh, alpha));
         }
     }
     if li != 0u { return; }

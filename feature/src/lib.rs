@@ -1447,7 +1447,7 @@ mod tests {
             ("GI_MAX_UPDATES", MAX_UPDATES),
             ("GI_PROBE_WORDS", PROBE_WORDS),
             ("GI_GLOW_WORD", helio_gi_api::GLOW_WORD),
-            ("GI_MOMENTS_WORD", helio_gi_api::MOMENTS_WORD),
+            ("GI_NEARNESS_WORD", helio_gi_api::NEARNESS_WORD),
         ] {
             assert!(
                 source.contains(&format!("const {name}: u32 = {value}u;")),

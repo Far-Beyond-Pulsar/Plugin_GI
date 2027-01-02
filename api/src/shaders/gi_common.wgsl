@@ -12,14 +12,14 @@ const GI_MAX_UPDATES: u32 = 2720u;
 // A probe's record in `gi_probes` (words): irradiance / pi as L1 spherical
 // harmonics (RGB, half floats in 6 words), its state, its glow (harmonics
 // again: the light straight from the surfaces that glow and that light samples
-// draw, which the first ones leave out), then its nearness moments (8x8 octahedral texels: the mean and the mean square of the spacing
-// over the distance to what its rays met, 0 where they met nothing, as half
-// floats).
+// draw, which the first ones leave out), then its nearness (8x8 octahedral
+// texels, a float each: the mean of the spacing over the distance to what its
+// rays met, 0 where they met nothing).
 const GI_PROBE_WORDS: u32 = 77u;
 const GI_STATE_WORD: u32 = 6u;
 const GI_GLOW_WORD: u32 = 7u;
-const GI_MOMENTS_WORD: u32 = 13u;
-const GI_MOMENTS_SIDE: u32 = 8u;
+const GI_NEARNESS_WORD: u32 = 13u;
+const GI_NEARNESS_SIDE: u32 = 8u;
 // State: bit 0 active (not inside solid ground), bit 1 its first update
 // held once for its cells (GI's readiness), bits 8.. the updates it has
 // taken (saturating); between them (GI_AWAY_*) how long no surface has read

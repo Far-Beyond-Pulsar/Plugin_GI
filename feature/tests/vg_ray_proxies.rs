@@ -4,7 +4,9 @@
 //! placeholder mesh (the VG asset's identity, as `vg_stress` places its
 //! statues), so without proxies the GI probes' rays and the light's shadow
 //! rays pass it and the other half fills with light; through its proxy the
-//! far half stays dark until the wall moves away. A wall of an
+//! far half stays dark until the wall moves away. No light the probes and the
+//! cache hold crosses a classic wall either, however many frames pass, where
+//! the camera sees both of its sides. A wall of an
 //! alpha-tested material (a cut-out, classic or VG) stops rays where its
 //! alpha is 1 and lets them through where it is 0. Needs hardware ray
 //! queries: without them each test returns at once.
@@ -337,7 +339,12 @@ const SPACING: f64 = 0.5;
 /// leaves a residue of order 1e-5 behind any wall; light that gets through
 /// is of the order of the lit side's.
 fn probe_light(words: &[u32], lo: DVec3, hi: DVec3) -> (usize, f32) {
-    let clipmap = Clipmap::around(EYE.as_dvec3(), SPACING);
+    probe_light_around(EYE, words, lo, hi)
+}
+
+/// [`probe_light`] of the probes around `eye`.
+fn probe_light_around(eye: Vec3, words: &[u32], lo: DVec3, hi: DVec3) -> (usize, f32) {
+    let clipmap = Clipmap::around(eye.as_dvec3(), SPACING);
     let (mut probes, mut sum) = (0, 0.0);
     for index in 0..LEVEL_PROBES {
         let p = clipmap.position(index);
@@ -651,6 +658,52 @@ fn a_vg_wall_blocks_probe_and_shadow_rays_through_its_proxy() {
     );
     let error = pollster::block_on(errors.pop());
     assert!(error.is_none(), "{error:?}");
+}
+
+/// Light held in the probes and the cache does not creep through a wall: the
+/// probes light the cache's cells and the cells the probes, so a share of a lit
+/// probe across the wall, however small, adds up frame after frame. The camera
+/// is inside the wall and sees along it into both halves, so the cache has
+/// cells on both of its sides (from one half it has none in the other, and
+/// nothing to add up). It crept through while a probe's visibility was a chance
+/// that is over zero behind any wall, and through the cache's cells seated within
+/// the wall, which lit both of its sides: the far half held 0.00034 on Vulkan and
+/// 0.00025 on DirectX 12 after as many frames.
+#[test]
+fn a_classic_wall_keeps_the_light_held_on_its_lit_side() {
+    let eye = Vec3::new(-1.0, 2.1, 0.02);
+    let Some(mut harness) = Harness::new(false, |world, _| {
+        room(world, true);
+        spawn_box(world, Vec3::new(0.0, 2.0, 0.0), WALL_HALF, [0.7; 3]);
+    }) else {
+        return;
+    };
+    harness.camera = Camera::perspective_look_at(
+        eye,
+        Vec3::new(4.0, 1.5, 0.02),
+        Vec3::Y,
+        1.0,
+        1.0,
+        0.1,
+        100.0,
+    );
+    // Every frame with all its passes: one whose shaders still compile adds
+    // nothing.
+    for _ in 0..4 * FRAMES {
+        let start = std::time::Instant::now();
+        while helio_core::compile::in_flight() > 0 {
+            assert!(start.elapsed().as_secs() < 300, "shaders still compile");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        harness.frame();
+    }
+    let words = harness.probes();
+    let (_, lit) = probe_light_around(eye, &words, LIT_LO, LIT_HI);
+    let (probes, far) = probe_light_around(eye, &words, DARK_LO, DARK_HI);
+    eprintln!("classic wall from inside it: lit half {lit:.4}, far half {far:.6}");
+    assert!(probes > 300, "{probes} probes in the far half");
+    assert!(lit > 1.0, "the lit half got {lit}");
+    assert!(far <= 1e-4, "the wall let {far} through of {lit}");
 }
 
 /// The proxies' error bound is authoritative and their memory is budgeted

@@ -412,9 +412,11 @@ fn cache_begin() {
     // The refresh's period: a full refresh of the cells in use within the
     // budget, never shorter than the finest probes' period. Odd, so a cell's
     // refreshes come on every one of the four turns its low rays take
-    // (`cell_dir`).
-    let lit = lit_at_most();
-    let full = max((kept + lit - 1u) / lit, 1u) | 1u;
+    // (`cell_dir`). Counted in frames of the budgets' rate, then in this
+    // frame's (`frame_pace`): rounded in a faster frame's alone, it was 3
+    // frames at 60 Hz and 5 at 165, for 1.7 times the updates a second.
+    let of_rate = max((kept + CACHE_CELLS - 1u) / CACHE_CELLS, 1u) | 1u;
+    let full = u32(round(f32(of_rate) / frame_gi.pace)) | 1u;
     let refresh = u32(round(f32(CACHE_REFRESH) / frame_gi.pace)) | 1u;
     atomicStore(&cache_plan[PLAN_REFRESH], max(refresh, full));
     // While the cells' bounced light still moves (a level just loaded, a lamp
@@ -809,8 +811,11 @@ fn fold_cell(i: u32, first_row: u32) {
         rays += 1u;
         // A ray that goes low (below 45 degrees over the cell's surface)
         // explores its way: a hit bounds it (a wall standing there), a miss
-        // leaves it open. A ray higher up says nothing of the surface (a
-        // ceiling over a floor is no occluder along it). Nor does a hit on
+        // leaves it open. A surface met from its inside bounds it too: a
+        // cell seated within a wall (where the wall goes into the ceiling)
+        // meets nothing else, and with its ways open it would light the
+        // ceiling on both sides of the wall. A ray higher up says nothing of
+        // the surface (a ceiling over a floor is no occluder along it). Nor does a hit on
         // the cell's own clutter, which bounded nearly every way in a forest
         // or a meadow a few centimetres from each cell's point and sent the
         // reads there to finer cells (on voxel_craft 60% of the new cells a
@@ -837,17 +842,18 @@ fn fold_cell(i: u32, first_row: u32) {
             var reach = RADIANCE_CACHE_FAR;
             let hit_row = ray_surfaces[first_row + r];
             let layer = radiance_cache_size(e.key.tag & 31u) / f32(RADIANCE_CACHE_LAYERS);
-            let leaf = pending.t > 0.0 && any(surface_transmission(scene_surface_unpack(hit_row)) > vec3<f32>(0.0));
-            let relief = pending.t > 0.0 && dot(dir, normal) * pending.t <= layer && flat.y * pending.t > layer;
+            let met = abs(pending.t);
+            let leaf = met > 0.0 && any(surface_transmission(scene_surface_unpack(hit_row)) > vec3<f32>(0.0));
+            let relief = met > 0.0 && dot(dir, normal) * met <= layer && flat.y * met > layer;
             let own = leaf || relief;
             clutter[w] = clutter[w] || leaf;
-            if pending.t > 0.0 && !own {
-                reach = flat.y * pending.t;
+            if met > 0.0 && !own {
+                reach = flat.y * met;
                 // The face's distance from the point, over how fast that
                 // distance changes along the cell's surface.
                 let face = scene_surface_face(hit_row);
                 let across = length(face - normal * dot(face, normal));
-                if across > 1e-3 { reach = min(reach, abs(dot(dir, face)) * pending.t / across); }
+                if across > 1e-3 { reach = min(reach, abs(dot(dir, face)) * met / across); }
             }
             if !own { clear[w] = select(min(clear[w], reach), reach, clear[w] == 0.0); }
         }
