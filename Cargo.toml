@@ -26,6 +26,8 @@ plugin_editor_api = { workspace = true, optional = true }
 pulsar_plugins = { workspace = true }
 # The plugin's feature crate.
 helio-pass-gi = { workspace = true }
+# The denoiser the gather's and the reflections' signals are filtered by.
+helio-pass-denoise = { workspace = true }
 helio = { workspace = true }
 helio-feature-api = { workspace = true }
 # The engine seams the plugin registers into: the game's slim feature set
