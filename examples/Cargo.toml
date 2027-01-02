@@ -52,7 +52,6 @@ helio-pass-perf-overlay = { workspace = true }
 helio-vg-stream = { workspace = true }
 helio-pass-sky = { workspace = true, features = ["host-rows"] }
 helio-presets = { workspace = true }
-image = { workspace = true, features = ["png", "jpeg"] }
 log = { workspace = true }
 pollster = { workspace = true }
 # `#[derive(SceneStore)]` expands to reflection paths.
