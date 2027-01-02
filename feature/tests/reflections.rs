@@ -665,9 +665,14 @@ fn compared_moving(
 /// reading the coarse radiance cache, matching `helio-pass-reference` on the
 /// same `SceneDb` and `Camera` (and a black-albedo dielectric mirror strip
 /// reflects via `bsdf_directional_albedo` without being treated as dark).
+/// The path tracer stops at the wall. Past it the lamp's own reflection in the
+/// mirror falls on the wall: a caustic the frame does not carry, brought by
+/// one path in some hundred thousand with up to ten thousand times the wall's
+/// light, so the mean of the shadow's box over [`FRAMES`] frames would spread by
+/// more than what is allowed here.
 #[test]
 fn mirror_reflects_a_shadowed_small_lamp_matching_reference() {
-    let Some(room) = mirror_room([0.8, 0.8, 0.8], 0.85, 0.0, DARK, 6) else {
+    let Some(room) = mirror_room([0.8, 0.8, 0.8], 0.85, 0.0, DARK, 2) else {
         return;
     };
     // Centre band of the silver mirror: the right quarter sees the unoccluded
