@@ -1,10 +1,11 @@
 //! The GPU cost of GI's own passes (generation, the radiance cache's
 //! selection and rays, the hits' light, the cache rays' shadow rays, the
 //! integration, the cache's fold) over the analytic tracer, from GPU timestamps of pipelined
-//! frames: the graph never waits for a frame, the test only polls. Ignored
-//! by default (a measurement, not a check):
-//! `cargo test -p helio-pass-gi --test cost -- --ignored --nocapture`.
+//! frames: the graph never waits for a frame, the bench only polls.
+//! A measurement, not a check:
+//! `cargo bench -p helio-pass-gi --bench cost`.
 
+#[path = "../tests/common/mod.rs"]
 mod common;
 
 use common::{gpu, Harness, Setup, Shape};
@@ -47,8 +48,6 @@ fn measure(h: &mut Harness, names: &[&str], warm: usize, frames: usize) -> Vec<(
         .collect()
 }
 
-#[test]
-#[ignore = "a GPU measurement: run it on its own"]
 fn gpu_cost_of_gi_passes() {
     let Some(gpu) = gpu() else { return };
     if !gpu
@@ -137,4 +136,8 @@ fn gpu_cost_of_gi_passes() {
             }
         }
     }
+}
+
+fn main() {
+    gpu_cost_of_gi_passes();
 }
