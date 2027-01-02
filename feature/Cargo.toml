@@ -46,3 +46,7 @@ pulsar_scenedb = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "cost"
+harness = false
