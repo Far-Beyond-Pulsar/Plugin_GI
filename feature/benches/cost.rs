@@ -139,5 +139,9 @@ fn gpu_cost_of_gi_passes() {
 }
 
 fn main() {
+    // `cargo bench` passes `--bench`; `cargo test --all-targets` runs this too, without it.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
     gpu_cost_of_gi_passes();
 }
