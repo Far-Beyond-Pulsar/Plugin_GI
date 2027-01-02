@@ -82,7 +82,6 @@ fn run(
     source: String,
     count: usize,
 ) -> Vec<[f32; 4]> {
-    #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(source.into()),

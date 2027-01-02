@@ -80,7 +80,6 @@ fn a_blended_history_is_not_drawn_toward_zero() {
         function(common, "gi_half2"),
         pack.replace(call, " pack_truncated(v)")
     );
-    #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(source.into()),

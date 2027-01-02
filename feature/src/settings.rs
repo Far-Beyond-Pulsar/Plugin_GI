@@ -536,7 +536,7 @@ mod tests {
     #[test]
     fn a_cache_is_no_larger_than_the_device_binds() {
         let limits = wgpu::Limits::default();
-        let most = u64::from(limits.max_storage_buffer_binding_size);
+        let most = limits.max_storage_buffer_binding_size;
         let asked = CacheConfig::new(24, 4096, 0);
         let given = asked.within(&limits);
         assert!(given.slots < asked.slots && given.slots.is_power_of_two());
