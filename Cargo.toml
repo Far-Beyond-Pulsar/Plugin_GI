@@ -2,6 +2,9 @@
 name = "gi_plugin"
 version = "0.1.1"
 edition = "2024"
+license = "MPL-2.0"
+authors = ["Far Beyond Pulsar"]
+repository = "https://github.com/Far-Beyond-Pulsar/Plugin_GI"
 publish = false
 description = "Global Illumination (`pulsar.gi`): the plugin's root crate, the one place it registers everything it contributes (runtime registrations always, the editor's with `editor`)"
 # `examples/` is the plugin's examples crate, not this package's examples.
